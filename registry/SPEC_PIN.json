@@ -5,11 +5,11 @@
     "commit": "695061f85c74c347e10ea158906f6d5efc818c8a",
     "checkout": "up-spec-lean4-work-v1",
     "lake_manifest_packages": [],
-    "scope": "Every G10 run that verifies a frozen spec checkout (run_g10_oracle.sh --mode slice, and --mode synthetic-smoke when --frozen-spec is supplied) requires HEAD == this commit."
+    "scope": "check-proofs (A02) and check-oracle (spec.pinned_origin) share one verifier: the read-only up-spec-lean4 checkout must be clean at this commit and every staged UPProtocol.lean / UPProtocol/**.lean must carry this commit's Git blob id; verify_slice.sh binds both receipts to it."
   },
   "frozen_baseline_legacy": {
     "commit": "7dc6a17dc39aadb85cccba660d90d0b6353d560f",
-    "scope": "Historical Bootstrap R3 template-smoke baseline ONLY. Never accepted by run_g10_oracle.sh in any mode; recorded so archived R3 evidence remains interpretable."
+    "scope": "Historical Bootstrap R3 template-smoke baseline ONLY. Never accepted by check-proofs or check-oracle; recorded so archived R3 evidence remains interpretable."
   },
   "next_pin": {
     "tag": "v0.7.0",
