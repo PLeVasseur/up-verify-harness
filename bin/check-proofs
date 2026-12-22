@@ -41,11 +41,18 @@ stage_lake_deps.py and check_lake_lockstep.py.)
                .lake/packages, recursively) is staged inside the project and ships nothing named
                UPProtocol at any depth; a slice-supplied dependency must be a lakefile.toml package
                with reviewed keys, contained srcDirs and no symlinks, while exactly the Aeneas
-               backend and the prebuilt packages this run staged from the pinned toolchain cache
+               backend and the prebuilt packages of the pinned toolchain cache
                (verified name, Git checkout at the manifest rev, no directory or escaping symlink)
                may keep their lakefile.lean), and every loaded UPProtocol.* module is in that
                blob-verified set (shared with check-oracle).
-6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh` on the
+6. lake        The Lean packages stay where they are: --aeneas-dir and --lean-packages name a store
+               without any write bit (bin/prepare-ro-cache), and Lake reads it through
+               `--packages <file>` ("type": "path", "copy": false), the same file for the build,
+               leanchecker and the sweep. Lake compares no revision then, so it starts only after
+               step 5 bound every package to the slice's manifest; a slice may not ship
+               .lake/package-overrides.json, and the store's fingerprint must be unchanged at the end.
+               --copy-packages stages a private copy (about 8 GiB) instead.
+               `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh` on the
                release root and the witness module; the build must not rewrite lake-manifest.json.
                After the build, leanchecker and the kernel sweep, lean.post_build_source_integrity
                re-hashes the built scratch copy: the whole proofs tree (only the Lean-specific
@@ -78,11 +85,12 @@ stage_lake_deps.py and check_lake_lockstep.py.)
 
 Usage: check-proofs --crate-dir <dir> --proofs-dir <dir> --namespace <NS> --generated-dir <D>
          --release-root <Mod> --obligations <json> --spec-checkout <dir> --aeneas-dir <dir>
-         --lean-packages <dir> --work <dir> [--cargo-lock <file>]... [--receipt <json>]
+         --lean-packages <dir> [--copy-packages] --work <dir> [--cargo-lock <file>]... [--receipt <json>]
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -449,8 +457,10 @@ def main() -> int:
     for opt in ("--crate-dir", "--proofs-dir", "--namespace", "--generated-dir", "--release-root", "--obligations",
                 "--spec-checkout", "--work"):
         ap.add_argument(opt, required=True)
-    ap.add_argument("--aeneas-dir", help="Aeneas+Charon toolchain dir (tc/aeneas); staged as ../tc/aeneas")
-    ap.add_argument("--lean-packages", help="prebuilt .lake/packages to stage (mathlib, ...)")
+    ap.add_argument("--aeneas-dir", help="Aeneas+Charon toolchain dir (tc/aeneas); its Lean backend is ../tc/aeneas/backends/lean")
+    ap.add_argument("--lean-packages", help="prebuilt .lake/packages (mathlib, ...)")
+    ap.add_argument("--copy-packages", action="store_true",
+                    help="copy the Lean packages into --work (about 8 GiB) instead of reading them from a read-only store")
     ap.add_argument("--cargo-lock", action="append", default=[])
     ap.add_argument("--receipt")
     ap.add_argument("--only", default="", help="comma list of stages (a03, a02...) for focused negative controls")
@@ -548,33 +558,62 @@ def main() -> int:
         lw = work / "lean"
         shutil.copytree(proofs, lw / "proofs", ignore=shutil.ignore_patterns(".lake"))
         pre = integrity(lw / "proofs", a.generated_dir)
-        if tc:
-            (lw / "tc").mkdir()
-            U.run(["cp", "-a", tc, lw / "tc" / "aeneas"], log=log)
-        if a.lean_packages:
-            (lw / "proofs" / ".lake").mkdir(exist_ok=True)
-            r, out = U.run(["cp", "-a", Path(a.lean_packages).resolve(), lw / "proofs" / ".lake" / "packages"], log=log)
-            rc.check("lean.stage_packages", r == 0, out.strip()[-200:])
         pdir = lw / "proofs"
+        shipped = [str(d / U.PACKAGE_OVERRIDES) for d in (proofs, pdir) if os.path.lexists(d / U.PACKAGE_OVERRIDES)]
+        if not rc.check("lean.no_slice_package_overrides", not shipped, f"Lake would load {shipped} by itself" if shipped else
+                        f"no {U.PACKAGE_OVERRIDES} in the proofs tree"):
+            return rc.finish(partial=bool(only))
+        backend = Path(a.aeneas_dir) / "backends" / "lean" if tc and (tc / "backends" / "lean").is_dir() else None
+        packages = Path(a.lean_packages) if a.lean_packages else None
+        if a.copy_packages:  # `cp -a` of a read-only store keeps its modes: make the copy deletable again
+            for src, dst in ((backend, lw / "tc" / "aeneas" / "backends" / "lean"), (packages, pdir / ".lake" / "packages")):
+                if src:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    r, out = U.run(["cp", "-a", src.resolve(), dst], log=log)
+                    r2, out2 = U.run(["chmod", "-R", "u+w", dst], log=log)
+                    rc.check("lean.stage_packages", r == 0 and r2 == 0, (out + out2).strip()[-200:] or str(dst))
+            store, trusted = None, [lw / "tc" / "aeneas" / "backends" / "lean" if tc else None, pdir / ".lake" / "packages" if packages else None]
+        else:
+            store, trusted = U.package_store(pdir, backend, packages), [backend, packages]
         why = U.lean_pin_problem(pdir)
         if not rc.check("toolchain.lean_pin", not why, why or "lean-toolchain equals the pinned toolchain"):
             return rc.finish(partial=bool(only))  # never let elan select or fetch another Lean
         rc.data["toolchain"]["lake"] = U.tool_record("lake", manager="elan", cwd=pdir)
-        # Trusted: exactly the packages this run staged itself from the pinned toolchain cache (the
-        # Aeneas Lean backend, and each prebuilt package below .lake/packages under its manifest name,
-        # verified as the Git checkout at its manifest rev). Every other dependency is a slice input.
-        redirects = U.lake_redirects(pdir, trusted=[p for p in (lw / "tc" / "aeneas" / "backends" / "lean" if tc else None,
-                                                                 pdir / ".lake" / "packages" if a.lean_packages else None) if p],
-                                     gen=a.generated_dir, pinned_git=True)
-        rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects))
+        # Trusted: exactly the packages of the pinned toolchain cache (the Aeneas Lean backend, and each
+        # prebuilt package under its manifest name, verified as the Git checkout at its manifest rev),
+        # read in place or copied by this run. Every other dependency is a slice input.
+        redirects = U.lake_redirects(pdir, trusted=[p for p in trusted if p], gen=a.generated_dir, pinned_git=True, store=store)
+        bound = rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects))
+        overrides = U.package_overrides(pdir, store) if store is not None and bound else []
+        shared = [d for d in (backend, packages) if d and any(Path(o["dir"]).is_relative_to(d.resolve()) for o in overrides)]
+        state = {str(d): U.read_only_tree(d) for d in shared}
+
+        def store_ok() -> bool:
+            why = [p for ps, _ in state.values() for p in ps]
+            why += [f"{o['name']}: no .lake/ directory, which Lake creates for a lakefile.lean package" for o in overrides
+                    if o["configFile"] != "lakefile.toml" and (Path(o["dir"]) / "lakefile.lean").is_file() and not (Path(o["dir"]) / ".lake").is_dir()]
+            return rc.check("lean.read_only_package_store", not why, "; ".join(why[:4]) + " (create a store with bin/prepare-ro-cache "
+                            "or pass --copy-packages)" if why else f"{len(overrides)} package(s) read in place from {sorted(state)}")
+
+        rc.data["inputs"]["lean_packages"] = {"mode": "copy" if a.copy_packages else "read-only-store", "overrides": overrides}
+        if store is not None:
+            # Lake compares no revision of an overridden package, so it runs only behind both checks.
+            named = [p for p in U.load_lake_manifest(pdir / "lake-manifest.json")[0].get("packages", []) if p.get("type") != "path"]
+            if (named and not bound) or not store_ok():
+                return rc.finish(partial=bool(only))
+        lake = ["lake"]
+        if store is not None:
+            over = work / "lake-packages.json"  # outside the project, so no hash or slice file changes
+            U.atomic_write_text(over, json.dumps({"schemaVersion": "1.3.0", "packages": overrides}, indent=1) + "\n")
+            lake += ["--packages", over]  # the same list for the build, leanchecker and the sweep
         man_before = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
-        r, out = U.run(["lake", "--no-cache", "--wfail", "build", *sweep_mods], cwd=pdir, env=U.base_env(), log=log,
+        r, out = U.run([*lake, "--no-cache", "--wfail", "build", *sweep_mods], cwd=pdir, env=U.base_env(), log=log,
                        timeout=7200)
         rc.check("lake.build_wfail", r == 0, out.strip()[-500:] if r else f"built {sweep_mods}")
         man_after = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
         rc.check("a03.lake_manifest_used_unchanged", man_before is not None and man_before == man_after,
                  f"lake-manifest.json before={man_before} after={man_after}")
-        fresh = [(m, *U.run(["lake", "env", "leanchecker", "--fresh", m], cwd=pdir, env=U.base_env(), log=log,
+        fresh = [(m, *U.run([*lake, "env", "leanchecker", "--fresh", m], cwd=pdir, env=U.base_env(), log=log,
                             timeout=7200)) for m in sweep_mods]
         rc.check("lean.leanchecker_fresh", all(x[1] == 0 for x in fresh),
                  "; ".join(f"{m}: exit {r_}" + (f" {o.strip()[-200:]}" if r_ else "") for m, r_, o in fresh))
@@ -585,7 +624,7 @@ def main() -> int:
             obligations=", ".join(f"(`{o['theorem']}, `{o['function']}, " + (f"`{o['spec']}" if o.get("spec") else "Name.anonymous")
                                   + f", `{o['witness']})" for o in rows))
         (pdir / "UvhSweep.lean").write_text(driver, encoding="utf-8")
-        r, out = U.run(["lake", "env", "lean", "--run", "UvhSweep.lean"], cwd=pdir, env=U.base_env(), log=log,
+        r, out = U.run([*lake, "env", "lean", "--run", "UvhSweep.lean"], cwd=pdir, env=U.base_env(), log=log,
                        timeout=3600)
         (work / "sweep.txt").write_text(out, encoding="utf-8")
         bad = [x for x in out.splitlines() if x.startswith("BAD\t")]
@@ -613,6 +652,13 @@ def main() -> int:
         rc.check("lean.post_build_source_integrity", not probs,
                  f"{len(post['files'])} spec/generated files and the proofs tree unchanged after lake build, leanchecker and "
                  f"the sweep" if not probs else "; ".join(probs[:6]), pre_build=pre, post_build=post)
+        if store is not None:
+            probs = [f"{d} changed during the Lean stage" for d, (_, was) in state.items() if U.read_only_tree(d)[1] != was]
+            probs += [f"{x} appeared in the project" for x in (".lake/packages", U.PACKAGE_OVERRIDES) if os.path.lexists(pdir / x)]
+            probs += [f"symlink in the work directory: {x}" for x in U.tree_symlinks(lw)[:3]]
+            rc.check("lean.package_store_unwritten", not probs, "; ".join(probs) if probs else
+                     "same type, mode, size, mtime and ctime of every store entry; no package copy, symlink or override file in the project",
+                     fingerprints={d: f for d, (_, f) in state.items()})
     return rc.finish(partial=bool(only))
 
 

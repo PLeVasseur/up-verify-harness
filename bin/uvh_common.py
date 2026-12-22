@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -224,6 +225,7 @@ def verify_spec_files(spec_checkout, root) -> dict:
 
 _DEFAULT_DIR = (".", "./", "")
 _PACKAGES = ".lake/packages"
+PACKAGE_OVERRIDES = ".lake/package-overrides.json"  # Lake/Config/Workspace.lean packageOverridesFile
 
 
 def _claims_spec(pattern) -> bool:
@@ -387,7 +389,7 @@ def _owns(lib: dict, mod: str) -> bool:
     return False
 
 
-def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
+def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> list[str]:
     """A02 Lake binding, shared by check-proofs and check-oracle: every way a Lake build of `pdir`
     could compile UPProtocol* (or, given `gen`, the generated `<gen>.Funs` / `<gen>.Types`) from
     files other than the verified ones in `pdir`. [] means bound.
@@ -395,7 +397,8 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
     Root package: only a lakefile.toml is accepted, and only its reviewed keys (no moreLeanArgs,
     buildDir, ...; leanOptions limited); it declares exactly one `[[lean_lib]] name = "UPProtocol"`
     and that entry is bare (Lake 5.0.0 resolves a module in the root package first, and a second
-    provider then fails the build as ambiguous); no package, lean_lib or lean_exe sets a srcDir; every
+    provider then fails the build as ambiguous); no .lake/package-overrides.json, which Lake would load
+    on its own; no package, lean_lib or lean_exe sets a srcDir; every
     lean_lib/lean_exe is inspected whatever its name, and only the bare UPProtocol lib may claim
     UPProtocol* through its name, roots, globs or root; packagesDir is the default; given `gen`, a
     root lean_lib owns both `<gen>.Funs` and `<gen>.Types`, so the byte-verified files are the providers.
@@ -415,16 +418,26 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
     nothing named `<gen>`. A toolchain package may keep its lakefile.lean, but its tree may hold no
     directory symlink and only file symlinks that stay inside the package (Git-tracked as symlinks
     under `pinned_git`), so the UPProtocol scan covers a symlink-free tree; nothing named `<gen>` at
-    its top level or among its top-level build artifacts."""
+    its top level or among its top-level build artifacts.
+
+    `store` (check-proofs with a read-only package store) maps the path at which a toolchain package
+    would be staged to its directory in the store. Nothing is staged then: `trusted` names the store
+    directories, a package is a toolchain package only when it is reached through `store`, and
+    `pdir` may hold no .lake/packages. Every rule above applies to the store directory itself."""
     pdir = Path(pdir)
     root = pdir.resolve()
     trusted = [Path(t).resolve() for t in trusted]
+    place = lambda p: (store or {}).get(os.path.abspath(p))  # noqa: E731
     if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
         return ["only a lakefile.toml (no lakefile.lean) is accepted, so the UPProtocol origin is reviewable"]
     cfg = lake_toml(pdir)
     if cfg is None:
         return ["lakefile.toml is unreadable or invalid TOML"]
     out = _config_problems(cfg, "root lakefile.toml")
+    if os.path.lexists(pdir / PACKAGE_OVERRIDES):
+        out.append(f"{PACKAGE_OVERRIDES} is present: Lake loads that file by itself and redirects packages with it")
+    if store is not None and os.path.lexists(pdir / _PACKAGES):
+        out.append(f"{_PACKAGES} is present although the packages come from the read-only store")
     if str(cfg.get("srcDir", ".")) not in _DEFAULT_DIR:
         out.append(f"package srcDir={cfg['srcDir']!r}")
     if str(cfg.get("packagesDir", _PACKAGES)).rstrip("/") != _PACKAGES:
@@ -476,7 +489,8 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
     def toolchain(rd: Path, name: str):
         """The manifest entry (or {}) when rd is exactly a harness-staged toolchain package, else None."""
         if rd in trusted and rd != pkgs.resolve():  # the caller staged exactly this package directory
-            entry = next((p for p in mpkgs if p.get("type") == "path" and (pdir / str(p.get("dir", ""))).resolve() == rd), None)
+            entry = next((p for p in mpkgs if p.get("type") == "path"
+                          and (place(d := pdir / str(p.get("dir", ""))) or d).resolve() == rd), None)
             return None if entry is not None and entry["name"] != name else (entry or {})
         if rd.parent in trusted and rd.name == name and name in by_name and by_name[name].get("type") != "path":
             return by_name[name]
@@ -493,6 +507,8 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
     seen = set()
     while todo:
         label, d, name = todo.pop(0)
+        via = place(d)
+        d = via or d
         if not d.is_dir():
             out.append(f"{label}: dependency directory {d} is not staged (an unavailable dependency could be "
                        f"fetched at build time)")
@@ -501,7 +517,7 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
         if (rd, name) in seen:
             continue
         seen.add((rd, name))
-        tc = toolchain(rd, name)
+        tc = toolchain(rd, name) if store is None or via else None
         if tc is None and not rd.is_relative_to(root):
             out.append(f"{label} ({d}) lies outside the slice's Lake project {root}: a slice dependency must be "
                        f"staged inside it (only the harness-staged toolchain packages may lie elsewhere)")
@@ -539,6 +555,62 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
         for req in _entries(dcfg.get("require", [])):
             todo += _require_dirs(rd, pkgs, req, label, out)
     return out
+
+
+def package_store(pdir, aeneas_lean=None, packages=None) -> dict:
+    """The `store` map of lake_redirects(): the path at which copy mode would stage each toolchain
+    package of the Lake project `pdir` -> its directory in the toolchain cache."""
+    out = {}
+    if aeneas_lean is not None:
+        out[os.path.abspath(Path(pdir) / "../tc/aeneas/backends/lean")] = Path(aeneas_lean).resolve()
+    if packages is not None:
+        for d in sorted(Path(packages).iterdir()):
+            if d.is_dir() and not d.is_symlink():
+                out[os.path.abspath(Path(pdir) / _PACKAGES / d.name)] = d.resolve()
+    return out
+
+
+def package_overrides(pdir, store: dict) -> list:
+    """Entries for `lake --packages <file>`: every lake-manifest.json package that `store` holds, as a
+    path package that is read in place ("copy": false). Name, scope, configFile, manifestFile and
+    inherited are the manifest's own, and no file of the slice is touched. With overrides Lake no
+    longer compares any revision, so they may only be used after lake_redirects(..., store=store)
+    returned []."""
+    pdir, out = Path(pdir), []
+    for p in load_lake_manifest(pdir / "lake-manifest.json")[0].get("packages", []):
+        path = p.get("type") == "path"
+        via = store.get(os.path.abspath(pdir / (str(p.get("dir", "")) if path else f"{_PACKAGES}/{p.get('name')}")))
+        if via:
+            out.append({"type": "path", "name": p["name"], "scope": p.get("scope", ""), "copy": False,
+                        "dir": str(via / ("" if path else str(p.get("subDir") or ""))),
+                        "configFile": p.get("configFile", "lakefile"), "inherited": p.get("inherited", False),
+                        "manifestFile": p.get("manifestFile", "lake-manifest.json")})
+    return out
+
+
+def read_only_tree(root) -> tuple[list, str]:
+    """(problems, fingerprint) of a directory that concurrent runs share. It must be a real directory
+    reached without a symlink, with no write bit on it or on anything below it, and this user must
+    not be root, so the kernel refuses every write. The fingerprint covers type, mode, size, mtime
+    and ctime of every entry: equal fingerprints around a run mean that nothing in it was written,
+    created, deleted or re-moded."""
+    if raw_path_has_symlink(root) is not None or not Path(root).is_dir():
+        return [f"{root} is not a directory reached without a symlink"], ""
+    problems = ["running as root, whom write permissions do not stop"] if os.geteuid() == 0 else []
+    h, writable, todo = hashlib.sha256(), [], [os.fspath(root)]
+    while todo:
+        cur = todo.pop()
+        with os.scandir(cur) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        todo += [e.path for e in entries if e.is_dir(follow_symlinks=False)]
+        own = [(cur, os.lstat(cur))] if cur == os.fspath(root) else []
+        for p, st in [*own, *((e.path, e.stat(follow_symlinks=False)) for e in entries)]:
+            if st.st_mode & 0o222 and not stat.S_ISLNK(st.st_mode):
+                writable.append(p)
+            h.update(os.fsencode(p[len(os.fspath(root)):]) + f"\0{st.st_mode} {st.st_size} {st.st_mtime_ns} {st.st_ctime_ns}\n".encode())
+    if writable:
+        problems.append(f"{root} is writable ({len(writable)} entries with a write bit, e.g. {writable[0]})")
+    return problems, h.hexdigest()
 
 
 def _toolchain_problems(label, d, rd: Path, entry: dict, gen, links, pinned_git) -> list:
