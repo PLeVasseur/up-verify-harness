@@ -7,7 +7,12 @@
 --offline` and the manifests, never from source-token regexes: ordinary identifiers such as
 `cell` or an enum variant `Atomic` are not policy violations. Unsafe code, `std`, panics and
 `Drop` are enforced by `#![forbid(unsafe_code)]`/`#![no_std]`, rustc/clippy, the LLBC audit in
-check-proofs and the ELF audit in check-target-elf.
+check-proofs and the ELF audit in check-target-elf. `#![no_std]` / `#![forbid(unsafe_code)]` are
+read with a Rust lexer (comments, strings, raw strings and chars removed) and only as crate-root
+inner attributes, never inside a module or `cfg_attr`; verify_slice.sh also compiles with
+`-F unsafe_code`. Package identity is (name, version, source or path); `up-rust` must have exactly
+one `up-core`, reached by a direct `default-features = false` edge to `safety-core/crates/up-core`.
+Trusted safety dependencies are accepted only from their reviewed `git+<url>?rev=<rev>#<rev>`.
 
 Profiles (--profile):
   pure-core        safety-core/ only (Edition 2021, no_std, forbid(unsafe_code), zero external deps)
@@ -18,7 +23,7 @@ Profiles (--profile):
 Every present workspace has its own Cargo.lock; there is never a top-level Cargo workspace.
 
 Usage: check-workspace-boundary --repo-root <dir> --profile <p> [--repo-role <role>]
-         [--trusted-dep <package>]... [--cargo <cargo>] [--receipt <out.json>]
+         [--trusted-dep <package>=<git_url>#<rev>]... [--cargo <cargo>] [--receipt <out.json>]
 """
 from __future__ import annotations
 
@@ -43,23 +48,58 @@ PROFILE_WS = {  # profile -> (required, optional)
 }
 REQUIRED_CLIPPY = ("arithmetic_side_effects", "indexing_slicing", "unwrap_used", "expect_used", "panic")
 ADVISORY_CLIPPY = ("todo", "unimplemented", "unreachable")
-PROTOBUF_CRATES = re.compile(r"^(protobuf|protobuf-.*|prost|prost-.*|protoc|protoc-.*|rust-protobuf.*|pbjson.*)$")
+PROTOBUF_CRATES = re.compile(r"^(protobuf|prost|protoc|pbjson|quick[-_]protobuf|micropb|femtopb|puroro|pb[-_]rs|"
+                             r"buffa|protox|rust[-_]protobuf|grpcio|tonic)([-_].*)?$")
 SKIP_DIRS = {"target", ".git", ".lake", "node_modules"}
 
 
-def strip_comments(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
-    return re.sub(r"//[^\n]*", "", src)
+TOKEN = re.compile(
+    r'(?P<raw>b?r(?P<h>#*)".*?"(?P=h))'
+    r'|(?P<str>[bc]?"(?:\\.|[^"\\])*")'
+    r"|(?P<chr>b?'(?:\\.|[^'\\\n])')"
+    r"|(?P<lc>//[^\n]*)|(?P<bc>/\*)", re.S)
+
+
+def lex_strip(src: str) -> str:
+    """Blank out comments (nested block comments too), string, byte/raw string and char literals."""
+    out, i = [], 0
+    while i < len(src):
+        m = TOKEN.search(src, i)
+        if not m:
+            out.append(src[i:])
+            break
+        out.append(src[i:m.start()])
+        if m.group("bc"):
+            depth, j = 1, m.end()
+            while depth and j < len(src):
+                step = 2 if src.startswith(("/*", "*/"), j) else 1
+                depth += 1 if src.startswith("/*", j) else -1 if src.startswith("*/", j) else 0
+                j += step
+            out.append(" ")
+            i = j
+        else:
+            out.append(" " if m.group("lc") else '""')
+            i = m.end()
+    return "".join(out)
 
 
 def inner_attrs(lib_rs: Path) -> set[str]:
-    text = strip_comments(lib_rs.read_text(encoding="utf-8"))
-    attrs = set()
-    for m in re.finditer(r"#!\[\s*([^\]]*?)\s*\]", text):
-        body = re.sub(r"\s+", "", m.group(1))
+    """Crate-root inner attributes only: the `#![...]` run at the very start of the crate root (an inner
+    attribute after the first item belongs to a module). `cfg_attr` wrappers are not unwrapped."""
+    text = lex_strip(lib_rs.read_text(encoding="utf-8"))
+    if text.startswith("#!") and not text.startswith("#!["):
+        text = text.split("\n", 1)[1] if "\n" in text else ""  # shebang line
+    attrs, pos, start = set(), 0, re.compile(r"\s*#!\[")
+    while m := start.match(text, pos):
+        depth, j = 1, m.end()
+        while depth and j < len(text):
+            depth += {"[": 1, "]": -1}.get(text[j], 0)
+            j += 1
+        body = re.sub(r"\s+", "", text[m.end():j - 1])
         attrs.add(body)
         if mm := re.fullmatch(r"(forbid|deny)\((.*)\)", body):
             attrs.update(f"{mm.group(1)}({x})" for x in mm.group(2).split(",") if x)
+        pos = j
     return attrs
 
 
@@ -85,13 +125,20 @@ def main() -> int:
     ap.add_argument("--repo-root", required=True)
     ap.add_argument("--profile", required=True, choices=U.PROFILES)
     ap.add_argument("--repo-role", default=None)
-    ap.add_argument("--trusted-dep", action="append", default=[])
+    ap.add_argument("--trusted-dep", action="append", default=[], help="<package>=<git_url>#<40-hex rev>")
     ap.add_argument("--cargo", default="cargo")
     ap.add_argument("--receipt", default=None)
     ap.add_argument("--log", default=None)
     a = ap.parse_args()
     root = U.checked_path(a.repo_root)
     log = Path(a.log) if a.log else None
+    trusted = {}
+    for t in a.trusted_dep:
+        name, _, src = t.partition("=")
+        url, _, rev = src.partition("#")
+        if not (name and U._GITHUB_FORK.fullmatch(url) and re.fullmatch(r"[0-9a-f]{40}", rev)):
+            raise SystemExit(f"UVH FAIL: --trusted-dep must be <package>=https://github.com/PLeVasseur/<repo>#<rev>: {t}")
+        trusted[name] = f"git+{url}?rev={rev}#{rev}"
     rc = U.Receipt("check-workspace-boundary", a.receipt, repo_root=str(root), profile=a.profile,
                    repo_role=a.repo_role, repo_tree_sha256=U.tree_sha256(root))
     required, optional = PROFILE_WS[a.profile]
@@ -128,7 +175,7 @@ def main() -> int:
                  meta["workspace_root"])
         metas[w] = meta
 
-    up_core_ids, all_names = set(), {}
+    up_core_ids, all_names, declared = set(), {}, {}
     for w, meta in metas.items():
         ws = (root / w).resolve()
         members = set(meta["workspace_members"])
@@ -139,17 +186,20 @@ def main() -> int:
             name, mpath = pkg["name"], Path(pkg["manifest_path"]).resolve()
             all_names.setdefault(name, set()).add(w)
             if name == "up-core":
-                up_core_ids.add(pkg["source"] or str(mpath))
+                up_core_ids.add((pkg["version"], pkg["source"] or mpath.parent.as_posix()))
             if pid not in members:
                 local = pkg["source"] is None
                 if w in ("safety-core", "safety-bindings"):
-                    ok = name in a.trusted_dep or (local and w == "safety-bindings" and "safety-core" in mpath.parts)
+                    ok = (name in trusted and pkg["source"] == trusted[name] and name != "up-core") or \
+                        (local and w == "safety-bindings" and mpath.is_relative_to((root / "safety-core").resolve()))
                     rc.check(f"{w}.dep.{name}", ok,
-                             f"{w} admits only workspace members and reviewed trusted safety deps "
-                             f"(source={pkg['source']}, manifest={mpath})")
+                             f"{w} admits only workspace members, safety-core path crates (bindings) and reviewed "
+                             f"trusted safety deps from their pinned git source (source={pkg['source']}, manifest={mpath})")
                 if local and w == "safety-core" and not mpath.is_relative_to(ws):
                     rc.check(f"{w}.direction.{name}", False, f"safety-core resolves an outside path crate {mpath}")
                 continue
+            for dep in pkg["dependencies"]:  # members' declared deps, incl. optional / dev / build / target
+                declared.setdefault(name, set()).add(dep["name"])
             mt = tomllib.loads(mpath.read_text(encoding="utf-8"))
             eds = sorted({t["edition"] for t in pkg["targets"]})
             rc.check(f"{w}.{name}.edition", eds == [want_ed], f"targets edition {eds}, required {want_ed}")
@@ -163,13 +213,15 @@ def main() -> int:
                 dpath = Path(dep["path"]).resolve() if dep.get("path") else None
                 if w == "safety-core" and dpath and not dpath.is_relative_to(ws):
                     rc.check(f"{w}.{name}.direction", False, f"safety-core -> outside edge {dep['name']} ({dpath})")
-                if w == "safety-bindings" and dpath and "shell" in dpath.relative_to(root).parts[:1]:
-                    rc.check(f"{w}.{name}.direction", False, f"safety-bindings -> shell edge {dep['name']}")
+                if w == "safety-bindings" and dpath and not (dpath.is_relative_to(ws) or
+                                                             dpath.is_relative_to((root / "safety-core").resolve())):
+                    rc.check(f"{w}.{name}.direction", False,
+                             f"safety-bindings path dependency {dep['name']} outside safety-bindings/ and safety-core/ ({dpath})")
                 if w == "shell" and dpath and dpath.is_relative_to(root / "safety-core"):
                     rc.check(f"shell.{name}.core_dep.{dep['name']}.no_default_features",
                              dep.get("uses_default_features") is False,
                              "shell -> safety-core path dependency must set default-features = false")
-            lib = next((Path(t["src_path"]) for t in pkg["targets"] if "lib" in t["kind"]), None)
+            lib = next((Path(t["src_path"]) for t in pkg["targets"] if {"lib", "rlib"} & set(t["kind"])), None)
             attrs = inner_attrs(lib) if lib and lib.is_file() else set()
             forbid_unsafe = "forbid(unsafe_code)" in attrs or lint_level(mt, wt[w], "rust", "unsafe_code") == "forbid"
             if w == "safety-core":
@@ -193,6 +245,13 @@ def main() -> int:
             elif w == "shell" and name == "up-rust":
                 rc.check("shell.up-rust.forbid_unsafe_code", forbid_unsafe,
                          "the QM facade shell/crates/up-rust must forbid unsafe_code (-F unsafe_code)")
+                core = (root / "safety-core" / "crates" / "up-core").resolve()
+                edges = [d for d in pkg["dependencies"] if d["name"] == "up-core" and d.get("kind") is None]
+                rc.check("shell.up-rust.direct_up_core_edge",
+                         len(edges) == 1 and bool(edges[0].get("path")) and Path(edges[0]["path"]).resolve() == core
+                         and edges[0].get("uses_default_features") is False and not edges[0].get("optional"),
+                         f"up-rust needs exactly one non-optional normal dependency on {core} with "
+                         f"default-features = false; found {[(d.get('path'), d.get('uses_default_features')) for d in edges]}")
         if w == "safety-core":
             prof = wt[w].get("profile", {}).get("release", {})
             rc.check("safety-core.release_profile",
@@ -216,12 +275,19 @@ def main() -> int:
         wires = sorted(by_id[i] for i in closure if by_id[i].startswith("up-wire") or PROTOBUF_CRATES.match(by_id[i]))
         rc.check(f"{w}.up-core.no_wire_dependency", not wires, f"up-core dependency closure contains {wires}")
 
+    wireish = lambda n: bool(PROTOBUF_CRATES.match(n)) or n.startswith(("up-wire", "up_wire"))  # noqa: E731
     if a.repo_role == "up-rust":
-        pb = sorted(n for n in all_names if PROTOBUF_CRATES.match(n) or n.startswith("up-wire"))
+        pb = sorted({n for n in all_names if wireish(n)} | {f"{k}->{d}" for k, ds in declared.items() for d in ds if wireish(d)})
         rc.check("up-rust.zero_wire_and_protobuf_crates", not pb,
-                 f"up-rust never depends on wire repos or Protobuf crates: {pb}")
-    rc.check("up-core.single_resolved_identity", len(up_core_ids) <= 1,
-             f"{len(up_core_ids)} distinct up-core identities: {sorted(up_core_ids)}")
+                 f"up-rust never resolves or declares (even optionally) wire repos or Protobuf crates: {pb}")
+    core_decl = sorted(declared.get("up-core", set()))
+    if "up-core" in all_names:
+        rc.check("up-core.zero_declared_dependencies", not core_decl,
+                 f"up-core declares no dependency of any kind (trusted list does not apply): {core_decl}")
+    need_one = a.repo_role == "up-rust" and a.profile in ("pure-core", "dual-workspace")
+    rc.check("up-core.single_resolved_identity", len(up_core_ids) == 1 if need_one else len(up_core_ids) <= 1,
+             f"{len(up_core_ids)} distinct up-core (version, source/path) identities: {sorted(map(str, up_core_ids))}"
+             + (" (up-rust requires exactly one)" if need_one else ""))
     return rc.finish(workspaces=sorted(metas))
 
 
