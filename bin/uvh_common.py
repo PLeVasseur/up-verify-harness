@@ -729,28 +729,74 @@ def trusted_dep_args(manifest, vendor=None) -> list:
     return out
 
 
-def dep_digest_binding(manifest, vendor, receipts: dict) -> list:
-    """verify_slice.sh binding of the reviewed trusted safety deps: check-oracle and check-target-elf
-    must each have compiled exactly the copies that offline_deps staged into `vendor`: the declared
-    crate names in declared order, each `src` = <vendor>/<package>/src/lib.rs, and each recorded
-    crate_tree_sha256 = the digest of that staged copy now. `receipts` maps oracle / target_elf to
-    its parsed receipt (an absent receipt is judged by the required-stage table). [] means bound."""
+def dep_records(deps) -> list:
+    """The receipt form of parse_deps() output for check-oracle and check-target-elf: an ORDERED JSON
+    array (never an object, whose keys Receipt.finish sorts) of {crate, src, path, crate_tree_sha256}
+    in exactly the declared and compiled order."""
+    return [{"crate": n, "src": str(p), "path": str(p.parent.parent), "crate_tree_sha256": tree_sha256(p.parent.parent)}
+            for n, p in deps]
+
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def dep_digest_binding(manifest, vendor, receipts: dict, staged=None, staged_sha256=None) -> list:
+    """verify_slice.sh binding of the reviewed trusted safety deps to the IMMUTABLE staging record of
+    stage_offline_deps.py (`staged`: the --record path or its parsed JSON; `staged_sha256`: the
+    record's digest captured by the orchestrator right after staging). The record must list the
+    manifest's trusted_safety_deps in declared order (package, rev, reviewed archive
+    crate_tree_sha256) with each vendor path and the post-checksum staged_tree_sha256 measured
+    when staging finished. check-oracle and check-target-elf must each have compiled exactly that
+    ordered list (an ordered JSON array of {crate, src, path, crate_tree_sha256 = staged digest}),
+    and the final vendor tree of every dep must still hash to its staged digest. A change made
+    after staging therefore fails even when both consumers measured the changed tree. `receipts`
+    maps oracle / target_elf to its parsed receipt (an absent receipt is judged by the
+    required-stage table). [] means bound."""
     deps = load_slice_manifest(manifest)["trusted_safety_deps"]
-    if deps and not vendor:
-        return [f"{len(deps)} trusted_safety_deps declared but no verified offline vendor copy was staged"]
-    want = {}
-    for d in deps:
-        src = (Path(vendor) / d["package"] / "src" / "lib.rs").resolve()
-        want[d["package"].replace("-", "_")] = {"src": str(src), "crate_tree_sha256": tree_sha256(src.parent.parent)}
-    probs = []
+    want, probs = [], []
+    if deps:
+        if not vendor:
+            return [f"{len(deps)} trusted_safety_deps declared but no verified offline vendor copy was staged"]
+        if staged is None:
+            return [f"{len(deps)} trusted_safety_deps declared but no stage_offline_deps.py staging record was given"]
+        rec = staged
+        if not isinstance(staged, dict):
+            if staged_sha256 is not None and sha256_file(staged) != staged_sha256:
+                return [f"staging record {staged} changed after staging (sha256 {sha256_file(staged)} != {staged_sha256})"]
+            try:
+                rec = load_json(staged)
+            except (OSError, ValueError) as exc:
+                return [f"staging record {staged} is unreadable: {exc}"]
+        rdeps = rec.get("deps") if isinstance(rec, dict) else None
+        if not (isinstance(rec, dict) and rec.get("schema") == "up-verify-harness-offline-deps-v2"
+                and isinstance(rdeps, list) and all(isinstance(r, dict) for r in rdeps)):
+            return [f"staging record is not an up-verify-harness-offline-deps-v2 ordered deps array: {str(rec)[:200]}"]
+        if [r.get("package") for r in rdeps] != [d["package"] for d in deps]:
+            return [f"staging record packages {[r.get('package') for r in rdeps]} != declared order "
+                    f"{[d['package'] for d in deps]}"]
+        for d, r in zip(deps, rdeps):
+            path = (Path(vendor) / d["package"]).resolve()
+            if r.get("rev") != d["rev"] or r.get("crate_tree_sha256") != d["crate_tree_sha256"] or r.get("path") != str(path):
+                probs.append(f"{d['package']}: staging record rev/archive pin/path {r.get('rev')} {r.get('crate_tree_sha256')} "
+                             f"{r.get('path')} != reviewed {d['rev']} {d['crate_tree_sha256']} {path}")
+            staged_digest = r.get("staged_tree_sha256")
+            if not (isinstance(staged_digest, str) and _HEX64.fullmatch(staged_digest)):
+                probs.append(f"{d['package']}: staging record has no post-checksum staged_tree_sha256")
+                continue
+            now = tree_sha256(path) if path.is_dir() else None
+            if now != staged_digest:
+                probs.append(f"{d['package']}: vendor tree {now} != post-checksum digest {staged_digest} recorded at "
+                             f"staging (the vendor copy changed after it was verified)")
+            want.append({"crate": d["package"].replace("-", "_"), "src": str(path / "src" / "lib.rs"),
+                         "path": str(path), "crate_tree_sha256": staged_digest})
     for k in ("oracle", "target_elf"):
         if k not in receipts:
             continue
-        got = receipts[k].get("inputs", {}).get("deps")
-        got = {n: {"src": v.get("src"), "crate_tree_sha256": v.get("crate_tree_sha256")} for n, v in got.items()} \
-            if isinstance(got, dict) and all(isinstance(v, dict) for v in got.values()) else got
-        if got != want or (isinstance(got, dict) and list(got) != list(want)):
-            probs.append(f"{k}: compiled deps {got} != staged vendor deps {want}")
+        got = receipts[k].get("inputs", {}).get("deps") if isinstance(receipts[k], dict) else None
+        if not isinstance(got, list):
+            probs.append(f"{k}: compiled deps are not an ordered JSON array: {got!r}")
+        elif got != want:
+            probs.append(f"{k}: compiled deps {got} != staged deps in declared order {want}")
     return probs
 
 

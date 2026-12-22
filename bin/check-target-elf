@@ -792,7 +792,7 @@ def cmd_audit(a) -> int:
     cname = re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
     deps = U.parse_deps(a.dep, own_crate=cname)
     work = U.fresh_work_dir(a.work, "elf", crate_dir)
-    rc_.data["inputs"]["deps"] = {n: {"src": str(p), "crate_tree_sha256": U.tree_sha256(p.parent.parent)} for n, p in deps}
+    rc_.data["inputs"]["deps"] = U.dep_records(deps)  # ordered JSON array: Receipt.finish sorts object keys
     rc_.data["inputs"]["crate_dir"] = str(crate_dir)
     rc_.data["inputs"]["crate_tree_sha256"] = U.tree_sha256(crate_dir)
     rc_.data["inputs"]["probe_sha256"] = U.sha256_file(a.probe)

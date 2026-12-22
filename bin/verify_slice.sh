@@ -141,7 +141,7 @@ fi
 
 # 2. reviewed cross-repo safety dependencies, staged offline into the scratch copy's .cargo/
 NDEPS=$(python3 -IB -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("trusted_safety_deps", [])))' "$M")
-TRUSTED=() DEPARGS=() VENDOR=""
+TRUSTED=() DEPARGS=() VENDOR="" STAGED_RECORD="" STAGED_SHA=""
 # dep_args [<vendor>]: uvh_common.trusted_dep_args, one argument per line. A failure here aborts the run
 # (never an empty argument list that silently drops the trusted dependencies).
 dep_args() { python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
@@ -160,6 +160,11 @@ if [[ $NDEPS -gt 0 ]]; then
       out=$(dep_args "$SCRATCH/vendor") || die "cannot build the --dep arguments from $MANIFEST"
       mapfile -t DEPARGS <<< "$out"
       VENDOR=$SCRATCH/vendor
+      # The staging record holds each dep's post-checksum staged_tree_sha256; its own digest is
+      # captured now, before any consumer runs, so the binding judges against the staged bytes.
+      STAGED_RECORD=$SD/offline_deps.json
+      STAGED_SHA=$(sha256sum "$STAGED_RECORD" | cut -d' ' -f1)
+      echo "STAGED_RECORD_SHA256 $STAGED_SHA" >> "$SD/offline_deps.log"
     fi
   fi
 fi
@@ -256,7 +261,7 @@ else record tck NOT_APPLICABLE "profile $PROFILE exposes no shell API for the Gh
 
 # 7. cross-stage binding: one harness, one crate, one pinned spec across proofs / oracle / ELF, and the
 # trusted deps that oracle and ELF compiled are exactly the staged, verified vendor copies
-run_stage binding python3 -IB - "$SD" "$BIN" "$M" "$VENDOR" <<'PY'
+run_stage binding python3 -IB - "$SD" "$BIN" "$M" "$VENDOR" "$STAGED_RECORD" "$STAGED_SHA" <<'PY'
 import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[2])
@@ -274,11 +279,17 @@ if "proofs" in rec and "oracle" in rec:
     pm = next((c.get("spec_modules", {}) for c in rec["proofs"]["checks"] if c["id"] == "a02.staged_spec_blob_identity"), {})
     om = next((c.get("spec_modules", {}) for c in rec["oracle"]["checks"] if c["id"] == "spec.pinned_origin"), {})
     probs += [f"{k}: oracle blob {om[k]} != proofs blob {pm[k]}" for k in sorted(set(pm) & set(om)) if pm[k] != om[k]]
-dprobs = U.dep_digest_binding(sys.argv[3], sys.argv[4] or None, rec)
+dprobs = U.dep_digest_binding(sys.argv[3], sys.argv[4] or None, rec, staged=sys.argv[5] or None,
+                              staged_sha256=sys.argv[6] or None)
 probs += dprobs
 ndeps = len(m.get("trusted_safety_deps", []))
-print(f"DEPS_BINDING {'FAIL' if dprobs else 'PASS'} {ndeps} trusted dep(s); oracle/target_elf deps = staged vendor digests: "
-      f"{ {k: rec[k]['inputs'].get('deps') for k in ('oracle', 'target_elf') if k in rec} }")
+try:  # report only; dep_digest_binding above already judged the record
+    staged = [d for d in U.load_json(sys.argv[5])["deps"] if isinstance(d, dict)] if sys.argv[5] else []
+except (OSError, ValueError, KeyError, TypeError):
+    staged = []
+print(f"DEPS_BINDING {'FAIL' if dprobs else 'PASS'} {ndeps} trusted dep(s); staging record sha256={sys.argv[6] or None} "
+      f"post-checksum staged digests={[(d.get('package'), d.get('rev'), d.get('staged_tree_sha256')) for d in staged]}; "
+      f"oracle/target_elf deps (ordered) = {[(k, rec[k]['inputs'].get('deps')) for k in ('oracle', 'target_elf') if k in rec]}")
 print(f"BINDING {'FAIL' if probs else 'PASS'} receipts={sorted(rec)} crates={crates} spec_pins={pins}; " + "; ".join(probs))
 sys.exit(1 if probs else 0)
 PY

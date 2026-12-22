@@ -45,7 +45,7 @@ Usage: check-oracle --manifest <oracle.json> --crate-dir <dir> --spec-checkout <
          staged by stage_offline_deps.py; uvh_common.parse_deps validates it). Deps are compiled in
          declared order with the same flags and -F unsafe_code, each seeing the earlier ones, and are
          linked with --extern and -L dependency= into the crate, the runner and the mutant, so direct
-         and transitive imports resolve; their tree digests are recorded in the receipt.
+         and transitive imports resolve; the receipt records them as an ordered JSON array.
 """
 from __future__ import annotations
 
@@ -296,7 +296,7 @@ def main() -> int:
     rc = U.Receipt("check-oracle", a.receipt, manifest_sha256=U.sha256_file(mpath), seed=str(m.get("seed")),
                    crate_dir=str(crate), crate_tree_sha256=U.tree_sha256(crate), spec_pin=U.spec_pin(),
                    rustc=U.run([a.rustc, "-Vv"])[1].strip(),
-                   deps={n: {"src": str(p), "crate_tree_sha256": U.tree_sha256(p.parent.parent)} for n, p in deps})
+                   deps=U.dep_records(deps))
 
     def done() -> int:  # the gate: every required check present and PASS
         st = {c["id"]: c["status"] for c in rc.data["checks"]}

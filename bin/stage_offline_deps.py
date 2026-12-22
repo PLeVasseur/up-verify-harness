@@ -14,6 +14,11 @@ Subcommands
       3. verify the sorted regular-file `crate_tree_sha256` equals the reviewed pin and the
          crate manifest is self-contained (no `workspace = true` inheritance);
       4. write `.cargo-checksum.json` (`{"files": {...}, "package": null}`);
+      5. measure the post-checksum staged tree (`staged_tree_sha256`, the exact bytes Cargo and the
+         consumers will read) and record it, IMMUTABLY, with the package, rev, archive pin and path
+         in the --record JSON (`up-verify-harness-offline-deps-v2`, `deps` an ordered array in
+         declared order); verify_slice.sh binds every consumer receipt and the final vendor tree to
+         that recorded value (uvh_common.dep_digest_binding);
     then emit `<cargo-home>/config.toml` with
         [source."git+<url>?rev=<rev>"]  git/rev/replace-with = "trusted-local-vendor"
         [source.trusted-local-vendor]   directory = "<vendor-dir>"
@@ -112,7 +117,7 @@ def cmd_stage(args) -> int:
         require(not LIB["overlaps"](p.resolve(), repo_root) and not LIB["overlaps"](p.resolve(), deps_root),
                 f"staging path overlaps inputs: {p}")
     vendor.mkdir(parents=True, exist_ok=True)
-    record = {"schema": "up-verify-harness-offline-deps-v1", "slice_id": manifest["slice_id"], "deps": []}
+    record = {"schema": "up-verify-harness-offline-deps-v2", "slice_id": manifest["slice_id"], "deps": []}
     config = []
     for dep in deps:
         repo = dep_repo(deps_root, registry, dep)
@@ -131,11 +136,15 @@ def cmd_stage(args) -> int:
             if p.is_file():
                 files[p.relative_to(dest).as_posix()] = LIB["sha256_file"](p)
         (dest / ".cargo-checksum.json").write_text(json.dumps({"files": files, "package": None}, sort_keys=True))
+        staged = LIB["tree_sha256"](dest)  # post-checksum: what Cargo, check-oracle and check-target-elf read
         config.append(f'[source."git+{dep["git_url"]}?rev={dep["rev"]}"]\n'
                       f'git = "{dep["git_url"]}"\nrev = "{dep["rev"]}"\nreplace-with = "trusted-local-vendor"\n')
-        record["deps"].append({"package": dep["package"], "repo": str(repo), "rev": dep["rev"], "subdir": dep["subdir"],
-                               "crate_tree_sha256": tree, "files": len(files)})
-        print(f"STAGED {dep['package']} {dep['git_url']}@{dep['rev']} tree={tree} files={len(files)}")
+        record["deps"].append({"order": len(record["deps"]), "package": dep["package"],
+                               "crate": dep["package"].replace("-", "_"), "repo": str(repo), "rev": dep["rev"],
+                               "subdir": dep["subdir"], "path": str(dest.resolve()),
+                               "src": str(dest.resolve() / "src" / "lib.rs"), "crate_tree_sha256": tree,
+                               "staged_tree_sha256": staged, "files": len(files)})
+        print(f"STAGED {dep['package']} {dep['git_url']}@{dep['rev']} tree={tree} staged_tree={staged} files={len(files)}")
     vend_str = str(vendor.resolve())
     require('"' not in vend_str and "\\" not in vend_str and not LIB["has_control"](vend_str), "unsupported vendor path")
     config.append(f'[source.trusted-local-vendor]\ndirectory = "{vend_str}"\n')
