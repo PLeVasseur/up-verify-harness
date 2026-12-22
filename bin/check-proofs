@@ -21,11 +21,13 @@ stage_lake_deps.py and check_lake_lockstep.py.)
 4. hygiene     hand-written modules reachable from the release root AND the witness module: no
                statement-level axiom,
                opaque, unsafe, extern/implemented_by, elab/macro/syntax/initialize/run_* or
-               `import Lean`. Generated files are never text-grepped (`.admit` is a method name).
-               EVERY .lean file of the proofs tree except the pinned UPProtocol spec (a glob lib
-               can build a module outside the import closure; generated files included) has no
-               `#eval` / `#eval!` (uvh_common.lean_build_eval: a Lean-faithful tokenizer; only a
-               plain comment is exempt), because Lean runs it with full IO during `lake build`.
+               `import Lean`, and no run_*/initialize/#guard/#eval anywhere in a line. Generated
+               files are never text-grepped (`.admit` is a method name). EVERY .lean file of the
+               proofs tree except the pinned UPProtocol spec (a glob lib can build a module outside
+               the import closure; generated files included) has no `#eval` / `#eval!`, run_*,
+               initialize or #guard token in ANY byte, comments and strings included
+               (uvh_common.lean_build_eval: unconditional and lexer-free), because Lean runs them
+               with full IO during `lake build`.
 5. A02         read-only up-spec-lean4: the checkout HEAD is the registry/SPEC_PIN.json commit,
                the root UPProtocol.lean (if staged) and every staged UPProtocol/** file has the
                pinned Git blob id, the Lake config cannot redirect UPProtocol or the generated
@@ -91,7 +93,11 @@ STATEMENT_BANS = re.compile(
     r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
     r"(axiom|opaque|unsafe|elab|elab_rules|macro|macro_rules|syntax|initialize|builtin_initialize|run_cmd|"
     r"run_elab|run_meta|run_tac|declare_syntax_cat)\b|@\[\s*(extern|implemented_by)\b|"
-    r"set_option\s+debug\.skipKernelTC|^\s*import\s+Lean\s*$|(?<![\w.'])(sorry|admit|native_decide)(?![\w.'])")
+    r"set_option\s+debug\.skipKernelTC|^\s*import\s+Lean\s*$|(?<![\w.'])(sorry|admit|native_decide)(?![\w.'])|"
+    # build-time execution commands anywhere in a line, not only at its start (`... := trivial run_cmd ...`);
+    # `<id>.initialize` (a generated method name) is one Lean identifier. uvh_common.lean_build_eval
+    # additionally scans every byte of every hand-written file, comments and strings included.
+    r"(?<![A-Za-z0-9_'!?]\.)(?:" + U.LEAN_BUILD_EXEC.pattern + ")")
 
 SWEEP = r"""import Lean
 -- up-verify-harness check-proofs kernel sweep (generated; runs out of process, imports only Lean).

@@ -28,8 +28,9 @@ The harness owns every step that decides credit:
             header with a comment-aware lexer (no commented-out or string `import` counts; sources
             are read without newline translation, and a lone CR or an escaped «...» component that
             is not one plain identifier fails closed), reaches >= 1 verified UPProtocol module and
-            no unverified one, and no staged .lean file outside the pinned spec has a build-time
-            `#eval` (uvh_common.lean_build_eval). After `lake build` the spec files must still carry
+            no unverified one, and no staged .lean file outside the pinned spec has `#eval`,
+            `#eval!`, run_*, initialize or #guard in any byte (uvh_common.lean_build_eval:
+            unconditional and lexer-free, comments and strings included). After `lake build` the spec files must still carry
             the pinned blob ids, or build.lean_runner fails.
 * gate      PASS only when every required check above ran and passed; an omitted, empty or
             malformed section (`"mutant": {}`, `false`, `[]`, `""`) fails closed.
