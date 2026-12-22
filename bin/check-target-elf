@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Contributors to the Eclipse uProtocol Project
+# SPDX-License-Identifier: Apache-2.0
+"""check-target-elf: multi-architecture zero-panic / zero-trap ELF audit, static stack bound,
+and optional QEMU smoke execution. (Evolved from R2b bin/elf_audit.py + check_elf_no_panic.sh
+and the up-wire-protobuf C2 R3 checker; closes PB-R4-1 and PB-R4-2.)
+
+`audit` builds, for every --target, the production crate as an rlib with the Ferrocene profile
+flags and the stack-size section, links a final image (bare-metal executable with a harness
+linker script, or a no_std cdylib on x86-64) whose entry drives the slice's probe, then scans
+BOTH the rlib objects and the linked image with llvm-objdump-21 / llvm-readelf-21:
+
+* every listing row is an instruction row (raw bytes + mnemonic), a data row inside a mapping
+  data region, a relocation row, or a label; a bytes-only row (PB-R4-1: a wrapped or malformed
+  continuation), `<unknown>`/`(bad)` bytes and address gaps fail closed;
+* every instruction is classified twice, from its encoding and from its mnemonic; traps
+  (x86 ud0/ud1/ud2/int*/hlt/sys*, ARM udf/bkpt/svc/hlt, AArch64 udf/brk/hlt/svc/hvc/smc,
+  RISC-V unimp/ebreak/ecall) and x86 div/idiv (#DE) are rejected;
+* function extents come from the symbol table (value + size). Bytes outside every function are
+  padding only if bounded (shorter than the next function's alignment, at most 64 bytes), x86
+  padding is int3/nop only, the preceding instruction is an unconditional terminator, no branch
+  targets it, and a function label follows at its end. Terminal padding with no following
+  label (PB-R4-2) and any int3 inside a function extent are rejected;
+* panic/unwind/std/alloc symbols and the soft 64/128-bit division builtins are rejected;
+* `.stack_sizes` + the direct call graph give a worst-case stack per root; recursion and
+  reachable indirect calls make the bound unknown and fail a declared --stack-budget.
+
+`--qemu` links a separate smoke image (slice smoke.rs + harness semihosting runtime) and runs it
+under qemu-system-arm (Cortex-M7, mps2-an500) or qemu-system-riscv32 (virt). Those results are
+stamped QEMU_EMULATED_ONLY. The receipt has two badges: HOST_VERIFICATION_PASS and
+PRODUCT_QUALIFICATION_PASS, which is always false (qualified Ferrocene 26.11.0, the final ECU
+image, hardware stack evidence and the safety case do not exist here).
+
+Usage:
+  check-target-elf audit --crate-dir <dir> --probe <probe.rs> [--smoke <smoke.rs>] --work <dir>
+      [--target <triple>]... [--qemu] [--stack-budget <bytes>] [--rustc <rustc>] [--receipt <json>]
+  check-target-elf scan <elf-or-object>... [--receipt <json>]
+  check-target-elf scan-listing --arch <x86_64|arm|aarch64|riscv> --listing <file> --symbols <file>
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import uvh_common as U  # noqa: E402
+
+OBJDUMP, READELF = "llvm-objdump-21", "llvm-readelf-21"
+PROFILE = ["--edition", "2021", "-C", "opt-level=2", "-C", "panic=abort", "-C", "overflow-checks=yes",
+           "-C", "codegen-units=1", "-C", "debuginfo=0"]
+STACK_FLAG = ["-Z", "emit-stack-sizes"]  # stable rustc needs RUSTC_BOOTSTRAP=1 (recorded; codegen unchanged)
+TARGETS = {  # triple -> (arch, link kind, rom, ram, qemu argv or None)
+    "x86_64-unknown-linux-gnu": ("x86_64", "cdylib", None, None, None),
+    "thumbv7em-none-eabihf": ("arm", "bare", 0x0, 0x20000000,
+                              ["qemu-system-arm", "-machine", "mps2-an500"]),
+    "armv7r-none-eabihf": ("arm", "bare", 0x0, 0x20000000, None),
+    "armv8r-none-eabihf": ("arm", "bare", 0x0, 0x20000000, None),
+    "aarch64-unknown-none": ("aarch64", "bare", 0x40000000, 0x40800000, None),
+    "riscv32imac-unknown-none-elf": ("riscv", "bare", 0x80000000, 0x80400000,
+                                     ["qemu-system-riscv32", "-machine", "virt", "-bios", "none"]),
+}
+FORMAT_ARCH = {"elf64-x86-64": "x86_64", "elf32-littlearm": "arm", "elf64-littleaarch64": "aarch64",
+               "elf32-littleriscv": "riscv"}
+TRAP_MNEMONICS = {
+    "x86_64": {"ud0": "ud0", "ud1": "ud1", "ud1l": "ud1", "ud2": "ud2", "int3": "int3", "int": "int",
+               "int1": "int1", "icebp": "int1", "into": "into", "hlt": "hlt", "syscall": "syscall",
+               "sysenter": "sysenter", "sysexit": "sysexit", "sysexitl": "sysexit", "sysexitq": "sysexit",
+               "sysret": "sysret", "sysretl": "sysret", "sysretq": "sysret",
+               **{m: "div" for m in ("div", "divb", "divw", "divl", "divq")},
+               **{m: "idiv" for m in ("idiv", "idivb", "idivw", "idivl", "idivq")}},
+    "arm": {"udf": "udf", "udf.w": "udf", "udf.n": "udf", "bkpt": "bkpt", "svc": "svc", "hlt": "hlt"},
+    "aarch64": {"udf": "udf", "brk": "brk", "hlt": "hlt", "svc": "svc", "hvc": "hvc", "smc": "smc"},
+    "riscv": {"unimp": "unimp", "c.unimp": "unimp", "ebreak": "ebreak", "c.ebreak": "ebreak",
+              "ecall": "ecall"},
+}
+UNCONDITIONAL = {
+    "x86_64": re.compile(r"^(retq?|jmpq?|ud2)$"),
+    "arm": re.compile(r"^(bx|b|b\.w|b\.n|pop|pop\.w|ldm|ldmia\.w|ldr|ldr\.w)$"),
+    "aarch64": re.compile(r"^(ret|b|br)$"),
+    "riscv": re.compile(r"^(ret|j|jr|tail|c\.j|c\.jr)$"),
+}
+CALLS = {"x86_64": {"call", "callq"}, "arm": {"bl", "blx"}, "aarch64": {"bl", "blr"},
+         "riscv": {"jal", "jalr", "call", "c.jal", "c.jalr"}}
+BRANCH = re.compile(r"^(j|b|call|bl|jal|c\.j|tail|cb|tb)")
+FORBIDDEN_SYMBOL = re.compile(
+    r"core::panicking::|core::panic::|rust_begin_unwind|rust_panic|_Unwind_|rust_eh_personality|"
+    r"core::option::(?:unwrap|expect)_failed|core::result::unwrap_failed|core::slice::index::\w*fail|"
+    r"core::str::slice_error_fail|core::cell::panic_|panic_bounds_check|panic_const_|\bstd::|\balloc::|"
+    r"__rust_alloc|__rust_dealloc|__rg_alloc")
+SOFT_DIVISION = re.compile(r"^(__aeabi_[u]?ldivmod|__[u]?(div|mod)[dt]i3|__[u]?divmod[dt]i4)$")
+X86_PAD = re.compile(r"^(int3|nop[wl]?|data16|xchg)$")
+LABEL = re.compile(r"^([0-9a-f]+) <(.+)>:$")
+ROW = re.compile(r"^\s*([0-9a-f]+):\s([0-9a-f]{2,8}(?: [0-9a-f]{2,8})*)\s*(?:\t(.*))?$")
+RELOC = re.compile(r"^\s+([0-9a-f]+):\s+(R_[A-Z0-9_]+)\s+(.*)$")
+ANNOT = re.compile(r"<(.+?)(?:\+0x([0-9a-f]+))?>$")
+NUMERIC_TARGET = re.compile(r"\b(?:0x)?([0-9a-f]+)\s+<")
+SYMROW = re.compile(r"^([0-9a-f]+)\s(.{7})\s(\S+)\s+([0-9a-f]+)\s(.*)$")
+
+
+def byte_class(arch: str, words: list[str]):
+    """Classify an instruction from its encoding alone (independent of the mnemonic)."""
+    if arch == "x86_64":
+        raw = bytes.fromhex("".join(words))
+        i = 0
+        while i < len(raw) and raw[i] in (0xF0, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65, 0x66, 0x67):
+            i += 1
+        if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+            i += 1
+        op = raw[i:]
+        if not op:
+            return None
+        if op[0] == 0x0F and len(op) > 1:
+            return {0x0B: "ud2", 0xB9: "ud1", 0xFF: "ud0", 0x05: "syscall", 0x34: "sysenter",
+                    0x35: "sysexit", 0x07: "sysret"}.get(op[1])
+        if op[0] in (0xF6, 0xF7) and len(op) > 1:
+            return {6: "div", 7: "idiv"}.get((op[1] >> 3) & 7)
+        return {0xCC: "int3", 0xCD: "int", 0xF1: "int1", 0xCE: "into", 0xF4: "hlt"}.get(op[0])
+    w = [int(x, 16) for x in words]
+    if arch == "arm" and len(words[0]) == 4:  # Thumb: one or two halfwords
+        h = w[0]
+        if len(w) == 1:
+            top = h >> 8
+            if top == 0xDE:
+                return "udf"
+            if top == 0xBE:
+                return "bkpt"
+            if top == 0xDF:
+                return "svc"
+            if h & 0xFFC0 == 0xBA80:
+                return "hlt"
+            return None
+        return "udf" if (h & 0xFFF0) == 0xF7F0 and (w[1] & 0xF000) == 0xA000 else None
+    if arch == "arm":  # A32 word
+        v = w[0]
+        if v & 0xFFF000F0 == 0xE7F000F0:
+            return "udf"
+        if v & 0xFFF000F0 == 0xE1200070:
+            return "bkpt"
+        if v & 0xFFF000F0 == 0xE1000070:
+            return "hlt"
+        return "svc" if v & 0x0F000000 == 0x0F000000 and v >> 28 != 0xF else None
+    if arch == "aarch64":
+        v = w[0]
+        if v >> 16 == 0:
+            return "udf"
+        return {0xD4200000: "brk", 0xD4400000: "hlt", 0xD4000001: "svc", 0xD4000002: "hvc",
+                0xD4000003: "smc"}.get(v & 0xFFE0001F)
+    if arch == "riscv":
+        if len(words) == 1 and len(words[0]) == 4:
+            return {0x0000: "unimp", 0x9002: "ebreak"}.get(w[0])
+        return {0xC0001073: "unimp", 0x00100073: "ebreak", 0x00000073: "ecall", 0: "unimp"}.get(w[0])
+    return None
+
+
+def dest(r, by_name):
+    """Absolute destination of a row's `<symbol+off>` annotation (name-resolved), or None."""
+    m = ANNOT.search(r["ops"])
+    if not m:
+        return None
+    starts = by_name.get(m.group(1), [])
+    if len(starts) == 1:
+        return starts[0] + int(m.group(2) or "0", 16)
+    mt = NUMERIC_TARGET.search(r["ops"])
+    return int(mt.group(1), 16) if mt else None
+
+
+def parse_symbols(text: str):
+    """`llvm-objdump -t` -> {section: [(start, size, name)]} for FUNC symbols, plus all names."""
+    funcs, names = {}, []
+    for line in text.splitlines():
+        m = SYMROW.match(line)
+        if not m:
+            continue
+        value, flags, section, size, name = m.groups()
+        name = re.sub(r"^\.(hidden|protected|internal) ", "", name.strip())
+        names.append((section, name))
+        if "F" in flags and section != "*UND*":
+            funcs.setdefault(section, []).append((int(value, 16), int(size, 16), name.strip()))
+    return funcs, names
+
+
+def parse_listing(text: str, arch: str, v: list):
+    """Split a listing into sections -> rows. Every row must classify; returns sections dict."""
+    sections, cur, label = {}, None, None
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or re.match(r"^\S.*:\s+file format \S+$", line):
+            continue
+        if line.startswith("Disassembly of section "):
+            cur = sections.setdefault(line[len("Disassembly of section "):].rstrip(":"), {"rows": [], "labels": {}})
+            continue
+        if m := LABEL.match(line):
+            if cur is None:
+                v.append(("unparsed_line", f"line {n}: label outside a section"))
+                continue
+            label = m.group(2)
+            cur["labels"][int(m.group(1), 16)] = label
+            continue
+        if RELOC.match(line):
+            continue
+        m = ROW.match(line)
+        if not m or cur is None:
+            v.append(("unparsed_line", f"line {n}: {line.strip()!r}"))
+            continue
+        addr, words, text_col = int(m.group(1), 16), m.group(2).split(), (m.group(3) or "").strip()
+        if not text_col:
+            v.append(("unwrapped_continuation", f"line {n}: bytes-only row {line.strip()!r} (PB-R4-1)"))
+            continue
+        nbytes = len(words) if arch == "x86_64" else sum(len(x) for x in words) // 2
+        toks = text_col.split("#")[0].split(None, 1) if arch == "x86_64" else text_col.split(None, 1)
+        mn = toks[0].lower() if toks else ""
+        ops = re.sub(r"\s+(?:@|//|#)\s.*$", "", toks[1].strip()) if len(toks) > 1 else ""
+        while arch == "x86_64" and mn in ("lock", "rep", "repe", "repz", "repne", "repnz", "data16", "cs", "ds",
+                                          "es", "fs", "gs", "ss", "notrack", "addr32") and ops:
+            nt = ops.split(None, 1)
+            mn, ops = nt[0].lower(), (nt[1] if len(nt) > 1 else "")
+        rows = cur["rows"]
+        if rows and addr != rows[-1]["end"]:
+            v.append(("address_discontinuity", f"line {n}: {addr:#x} where {rows[-1]['end']:#x} expected"))
+        rows.append({"addr": addr, "end": addr + nbytes, "words": words, "mn": mn, "ops": ops, "line": n,
+                     "text": line.strip(), "label": label})
+    return sections
+
+
+def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str, v: list, stats: dict):
+    funcs, names = parse_symbols(symtab)
+    sections = parse_listing(listing, arch, v)
+    if linked and (not sections or not any(s["rows"] for s in sections.values())):
+        v.append(("missing_disassembly", f"{name}: no instructions decoded"))
+    by_name = {}
+    for fl in funcs.values():
+        for f in fl:
+            by_name.setdefault(f[2], []).append(f[0])
+    targets = {d for sec in sections.values() for r in sec["rows"]
+               if BRANCH.match(r["mn"]) and (d := dest(r, by_name)) is not None}
+    for sname, sec in sections.items():
+        extents = sorted(funcs.get(sname, []))
+        rows = sec["rows"]
+        stats["instructions"] = stats.get("instructions", 0) + len(rows)
+        i = 0
+        while i < len(rows):
+            r = rows[i]
+            fn = next((f for f in extents if f[0] <= r["addr"] < f[0] + f[1]), None)
+            if fn is not None or not linked:
+                if fn is None and extents:
+                    v.append(("unattributed_code", f"{name}:{sname}: {r['text']} outside every FUNC extent"))
+                classify_row(arch, r, f"{name}:{sname}", v, stats)
+                i += 1
+                continue
+            j = i  # maximal run of rows outside every function extent
+            while j + 1 < len(rows) and not any(f[0] <= rows[j + 1]["addr"] < f[0] + f[1] for f in extents):
+                j += 1
+            run, start, end = rows[i:j + 1], rows[i]["addr"], rows[j]["end"]
+            nxt = next((f[0] for f in extents if f[0] >= end), None)
+            prev = rows[i - 1] if i else None
+            align = min(end & -end, 64) if end else 64
+            why = None
+            if prev is None:
+                why = "padding opens a section (no preceding function)"
+            elif nxt is None or nxt != end:
+                why = (f"terminal padding [{start:#x},{end:#x}) with no following function label (PB-R4-2)"
+                       if nxt is None else f"padding ends at {end:#x} but the next function starts at {nxt:#x}")
+            elif not UNCONDITIONAL[arch].match(prev["mn"]) or (arch == "arm" and prev["mn"].startswith(("pop", "ldm", "ldr"))
+                                                               and "pc" not in prev["ops"]) \
+                    or (arch == "arm" and prev["mn"] == "bx" and prev["ops"].strip() != "lr"):
+                why = f"padding follows non-terminator '{prev['mn']} {prev['ops']}' (fallthrough)"
+            elif end - start >= align:
+                why = f"padding [{start:#x},{end:#x}) is not shorter than the {align}-byte alignment"
+            elif any(start <= t < end for t in targets):
+                why = "a branch targets the padding"
+            elif arch == "x86_64" and any(not X86_PAD.match(x["mn"]) for x in run):
+                why = "x86 padding must be int3/nop only"
+            if why:
+                for x in run:
+                    v.append(("int3_in_code" if x["mn"] == "int3" else "unattributed_code",
+                              f"{name}:{sname}: {x['text']} ({why})"))
+            else:
+                stats["padding_bytes"] = stats.get("padding_bytes", 0) + end - start
+                stats["padding_runs"] = stats.get("padding_runs", 0) + 1
+            i = j + 1
+    syms = [n for _, n in names]
+    for s in syms:
+        if FORBIDDEN_SYMBOL.search(s):
+            v.append(("forbidden_symbol", f"{name}: {s}"))
+        if SOFT_DIVISION.match(s):
+            v.append(("soft_division_builtin", f"{name}: {s} (64/128-bit soft division)"))
+    for sec in sections.values():
+        for r in sec["rows"]:
+            if m := ANNOT.search(r["ops"]):
+                if FORBIDDEN_SYMBOL.search(m.group(1)) or SOFT_DIVISION.match(m.group(1)):
+                    v.append(("forbidden_call", f"{name}: {r['text']}"))
+    return sections, funcs
+
+
+def classify_row(arch, r, where, v, stats):
+    if r["mn"].startswith("."):
+        if arch == "x86_64":
+            v.append(("undecodable_instruction", f"{where}: {r['text']}"))
+        stats["data_rows"] = stats.get("data_rows", 0) + 1
+        return
+    if r["mn"] in ("<unknown>", "(bad)"):
+        v.append(("undecodable_instruction", f"{where}: {r['text']}"))
+        return
+    bcls, mcls = byte_class(arch, r["words"]), TRAP_MNEMONICS[arch].get(r["mn"])
+    if bcls != mcls:
+        v.append(("decode_disagreement", f"{where}: {r['text']} (bytes={bcls}, mnemonic={mcls})"))
+    elif bcls in ("div", "idiv"):
+        v.append(("division_instruction", f"{where}: {r['text']} (#DE)"))
+    elif bcls:
+        v.append(("trap_instruction", f"{where}: {r['text']}"))
+
+
+def call_graph(arch, sections, funcs):
+    """Direct call/tail-call edges and indirect-call sites per function (linked image)."""
+    starts = {f[0]: f[2] for fl in funcs.values() for f in fl}
+    by_name = {}
+    for fl in funcs.values():
+        for f in fl:
+            by_name.setdefault(f[2], []).append(f[0])
+    edges, indirect, body = {}, {}, {}
+    for sname, sec in sections.items():
+        ext = sorted(funcs.get(sname, []))
+        for r in sec["rows"]:
+            fn = next((f[2] for f in ext if f[0] <= r["addr"] < f[0] + f[1]), None)
+            if fn is None:
+                continue
+            body.setdefault(fn, []).append(r)
+            tgt = dest(r, by_name)
+            is_call = r["mn"] in CALLS[arch] and not (arch == "riscv" and r["mn"] in ("jal", "jalr")
+                                                      and r["ops"].startswith(("zero", "x0")))
+            if tgt is not None and tgt in starts and starts[tgt] != fn and (is_call or BRANCH.match(r["mn"])):
+                edges.setdefault(fn, set()).add(starts[tgt])
+            elif is_call and tgt is None:
+                indirect.setdefault(fn, []).append(r["text"])
+    return edges, indirect, body
+
+
+def leaf_frame(arch, rows):
+    """Own-frame bound from stack-pointer adjustments, for functions without .stack_sizes."""
+    total = 0
+    for r in rows:
+        mn, ops = r["mn"], r["ops"].replace(" ", "")
+        if arch == "arm" and (mn in ("push", "push.w", "vpush") or (mn.startswith("stmdb") and ops.startswith("sp!"))):
+            for reg in re.search(r"\{(.*)\}", ops).group(1).split(","):
+                lo, _, hi = reg.partition("-")
+                n = int(hi[1:]) - int(lo[1:]) + 1 if hi else 1
+                total += n * (8 if reg.startswith("d") else 4)
+        elif arch in ("arm", "aarch64") and mn.startswith("sub") and (m := re.match(r"sp,(?:sp,)?#(\w+)$", ops)):
+            total += int(m.group(1), 0)
+        elif arch == "aarch64" and mn == "stp" and (m := re.search(r"\[sp,#-(\w+)\]!", ops)):
+            total += int(m.group(1), 0)
+        elif arch == "riscv" and mn in ("addi", "c.addi16sp", "c.addi") and (m := re.match(r"sp,(?:sp,)?-(\w+)$", ops)):
+            total += int(m.group(1), 0)
+        elif arch == "x86_64" and mn in ("push", "pushq"):
+            total += 8
+        elif arch == "x86_64" and mn in ("sub", "subq") and (m := re.match(r"\$(\w+),%rsp$", ops)):
+            total += int(m.group(1), 0)
+    return total
+
+
+def stack_bound(edges, indirect, sizes, roots, derived=None):
+    memo, cycles, unknown = {}, set(), set()
+    sizes = {**(derived or {}), **sizes}
+
+    def walk(f, path):
+        if f in path:
+            cycles.add(" -> ".join(path[path.index(f):] + [f]))
+            return None
+        if f in memo:
+            return memo[f]
+        if f not in sizes:
+            unknown.add(f)
+        if f in indirect:
+            unknown.add(f"{f} (indirect call)")
+        best = 0
+        for c in sorted(edges.get(f, ())):
+            sub = walk(c, path + [f])
+            best = max(best, sub or 0)
+        memo[f] = sizes.get(f, 0) + best
+        return memo[f]
+
+    return {r: walk(r, []) for r in roots}, sorted(cycles), sorted(unknown)
+
+
+def read_stack_sizes(elf: Path, log) -> dict:
+    rc, out = U.run([READELF, "--stack-sizes", "--demangle", str(elf)], log=log)
+    sizes = {}
+    for line in out.splitlines():
+        m = re.match(r"^\s+(\d+)\s+(.+)$", line)
+        if m:
+            for name in m.group(2).split(", "):
+                sizes[name.strip()] = int(m.group(1))
+    return sizes
+
+
+def scan_file(path: Path, linked: bool, log, stats, v):
+    rc1, listing = U.run([OBJDUMP, "-d", "-r", "-z", "--demangle", str(path)], log=None)
+    rc2, symtab = U.run([OBJDUMP, "-t", "--demangle", str(path)], log=None)
+    if log:
+        Path(log).write_text(listing + "\n" + symtab, encoding="utf-8") if not Path(log).exists() else \
+            open(log, "a", encoding="utf-8").write(listing + "\n" + symtab)
+    fmt = re.search(r"file format (\S+)", listing)
+    arch = FORMAT_ARCH.get(fmt.group(1)) if fmt else None
+    if rc1 or rc2 or arch is None:
+        v.append(("missing_disassembly", f"{path}: objdump rc={rc1}/{rc2} format={fmt and fmt.group(1)}"))
+        return None, None, None
+    sections, funcs = audit_listing(arch, listing, symtab, linked, path.name, v, stats)
+    return arch, sections, funcs
+
+
+RUNTIME = r"""#![no_std]
+#![no_main]
+#![allow(unsafe_code)]
+//! Harness-generated {kind} root (outside the production crate's forbid(unsafe_code) boundary).
+#[allow(unused_imports)]
+use {crate_name} as _;
+mod {module};
+#[panic_handler]
+fn uvh_panic(_: &core::panic::PanicInfo) -> ! {{
+    loop {{}}
+}}
+{body}
+"""
+AUDIT_BODY = """#[no_mangle]
+pub extern "C" fn {entry}() {{
+    probe::uvh_audit_entry();
+}}
+"""
+SMOKE_BODY = r"""
+fn semi(op: u32, arg: usize) {
+    unsafe { SEMI(op, arg) }
+}
+fn put(s: &[u8]) {
+    let mut buf = [0u8; 96];
+    let n = s.len().min(95);
+    buf[..n].copy_from_slice(&s[..n]);
+    semi(0x04, buf.as_ptr() as usize);
+}
+fn num(mut n: u32) {
+    let mut d = [0u8; 11];
+    let mut i = 10;
+    loop {
+        i -= 1;
+        d[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    put(&d[i..10]);
+}
+#[no_mangle]
+pub extern "C" fn uvh_main() -> ! {
+    let (mut pass, mut fail) = (0u32, 0u32);
+    smoke::uvh_smoke(&mut |name: &'static str, ok: bool| {
+        if ok { pass += 1 } else { fail += 1; put(b"UVH_SMOKE_FAIL "); put(name.as_bytes()); put(b"\n"); }
+    });
+    put(b"UVH_SMOKE target=__TARGET__ passed="); num(pass); put(b" failed="); num(fail);
+    put(b" evidence=QEMU_EMULATED_ONLY\n");
+    semi(0x18, if fail == 0 && pass > 0 { 0x20026 } else { 0x20023 });
+    loop {}
+}
+"""
+SEMI = {
+    "arm": r"""unsafe fn SEMI(op: u32, arg: usize) {
+    core::arch::asm!("bkpt 0xab", inout("r0") op => _, in("r1") arg, options(nostack));
+}
+core::arch::global_asm!(
+    ".section .vector_table,\"a\",%progbits", ".word _stack_top", ".word _start",
+    ".section .text._start,\"ax\",%progbits", ".global _start", ".type _start,%function", ".thumb_func",
+    "_start:", "ldr r0, =0xE000ED88", "ldr r1, [r0]", "orr r1, r1, #(0xF << 20)", "str r1, [r0]",
+    "dsb", "isb", "ldr r0, =_stack_top", "mov sp, r0", "bl uvh_main", "1: b 1b", ".ltorg");
+""",
+    "riscv": r"""unsafe fn SEMI(op: u32, arg: usize) {
+    core::arch::asm!(".option push", ".option norvc", ".p2align 4", "slli zero, zero, 0x1f", "ebreak",
+                     "srai zero, zero, 0x7", ".option pop", inout("a0") op => _, in("a1") arg, options(nostack));
+}
+core::arch::global_asm!(".section .text._start,\"ax\",@progbits", ".global _start", "_start:",
+    ".option push", ".option norelax", "la sp, _stack_top", ".option pop", "call uvh_main", "1: j 1b");
+""",
+}
+LINK_SCRIPT = """ENTRY({entry})
+MEMORY {{ ROM (rx) : ORIGIN = {rom:#x}, LENGTH = 4M
+         RAM (rwx) : ORIGIN = {ram:#x}, LENGTH = 1M }}
+SECTIONS {{
+  .vector_table ORIGIN(ROM) : {{ KEEP(*(.vector_table)) }} > ROM
+  .text : {{ KEEP(*(.text._start)) *(.text .text.*) }} > ROM
+  .rodata : {{ *(.rodata .rodata.* .srodata .srodata.*) }} > ROM
+  .ARM.exidx : {{ *(.ARM.exidx .ARM.exidx.*) }} > ROM
+  .data : {{ *(.data .data.* .sdata .sdata.*) }} > RAM
+  .bss (NOLOAD) : {{ *(.bss .bss.* .sbss .sbss.* COMMON) }} > RAM
+  _stack_top = ORIGIN(RAM) + LENGTH(RAM);
+}}
+"""
+
+
+def build_image(rustc, triple, crate, rlib, module_src, module, kind, out_dir, log, rc_, extra_flags=()):
+    arch, link, rom, ram, _ = TARGETS[triple]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(module_src, out_dir / f"{module}.rs")
+    if kind == "audit":
+        body = AUDIT_BODY.format(entry="_start" if link == "bare" else "uvh_entry")
+    else:
+        body = SMOKE_BODY.replace("__TARGET__", triple) + SEMI[arch]
+    (out_dir / "root.rs").write_text(RUNTIME.format(kind=kind, crate_name=crate, module=module, body=body),
+                                     encoding="utf-8")
+    flags = [*PROFILE, "--target", triple, *STACK_FLAG, "--extern", f"{crate}={rlib}", "-L", str(rlib.parent),
+             *extra_flags]
+    if link == "bare":
+        (out_dir / "link.x").write_text(LINK_SCRIPT.format(entry="_start", rom=rom, ram=ram), encoding="utf-8")
+        flags += ["--crate-type", "bin", "-C", f"link-arg=-T{out_dir / 'link.x'}", "-C", "link-arg=--gc-sections"]
+        image = out_dir / f"{kind}.elf"
+    else:
+        flags += ["--crate-type", "cdylib", "-C", "link-arg=-nostartfiles"]
+        image = out_dir / f"{kind}.so"
+    rc, out = U.run([rustc, *flags, str(out_dir / "root.rs"), "-o", str(image)], log=log, env=BUILD_ENV)
+    rc_.check(f"{triple}.link_{kind}_image", rc == 0 and image.is_file(), out.strip()[-600:] if rc else str(image))
+    return image if rc == 0 else None
+
+
+BUILD_ENV = U.base_env(RUSTC_BOOTSTRAP=1)
+
+
+def cmd_audit(a) -> int:
+    rc_ = U.Receipt("check-target-elf", a.receipt, crate_dir=a.crate_dir, probe=a.probe, smoke=a.smoke,
+                    targets=a.target, stack_budget=a.stack_budget)
+    crate_dir = U.checked_path(a.crate_dir)
+    work = Path(a.work).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    rustc = a.rustc
+    cname = re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
+    rc_.data["inputs"]["crate_tree_sha256"] = U.tree_sha256(crate_dir)
+    rc_.data["inputs"]["probe_sha256"] = U.sha256_file(a.probe)
+    rc_.data["toolchain"] = {"rustc": U.run([rustc, "-Vv"])[1].strip(), "objdump": U.run([OBJDUMP, "--version"])[1].split("\n")[1:2],
+                             "stack_sizes_flag": " ".join(STACK_FLAG) + " (RUSTC_BOOTSTRAP=1, scoped to ELF builds)", "profile": " ".join(PROFILE)}
+    results = {}
+    for triple in a.target:
+        if triple not in TARGETS:
+            rc_.check(f"{triple}.supported", False, f"unclaimed target; supported: {sorted(TARGETS)}")
+            continue
+        arch, link, *_rest, qemu = TARGETS[triple]
+        tdir = work / triple
+        shutil.rmtree(tdir, ignore_errors=True)
+        (tdir / "obj").mkdir(parents=True)
+        log = tdir / "build.log"
+        rlib = tdir / f"lib{cname}.rlib"
+        rc, out = U.run([rustc, *PROFILE, "--target", triple, *STACK_FLAG, "-D", "warnings", "--crate-type", "rlib",
+                         "--crate-name", cname, str(crate_dir / "src" / "lib.rs"), "-o", str(rlib)], log=log,
+                        env=BUILD_ENV)
+        if not rc_.check(f"{triple}.build_rlib", rc == 0, out.strip()[-600:]):
+            continue
+        U.run(["ar", "x", str(rlib)], cwd=tdir / "obj")
+        objs = sorted((tdir / "obj").glob("*.o"))
+        stats, v_obj = {}, []
+        for o in objs:
+            scan_file(o, False, tdir / "objects.dis", stats, v_obj)
+        if not stats.get("instructions"):
+            rc_.check(f"{triple}.objects_have_code", "WARN", "rlib objects hold no code (all items inlined); "
+                      "the non-empty linked image carries the audit")
+        rc_.check(f"{triple}.objects_zero_trap_zero_panic", not v_obj and bool(objs),
+                  f"{len(objs)} object(s), {stats.get('instructions', 0)} rows; " + "; ".join(f"{c}: {d}" for c, d in v_obj[:12]),
+                  violations=len(v_obj))
+        image = build_image(rustc, triple, cname, rlib, Path(a.probe), "probe", "audit", tdir / "audit", log, rc_)
+        if image is None:
+            continue
+        lstats, v_img = {}, []
+        _arch, sections, funcs = scan_file(image, True, tdir / "linked.dis", lstats, v_img)
+        undef = re.findall(r"^\s+U (\S+)", U.run(["llvm-nm-21", "-u", str(image)])[1] if shutil.which("llvm-nm-21")
+                           else U.run(["nm", "-u", str(image)])[1], re.M)
+        bad_undef = [s for s in undef if link == "bare" or s.split("@")[0] not in ("memcpy", "memmove", "memset", "memcmp", "bcmp")]
+        rc_.check(f"{triple}.linked_image_zero_trap_zero_panic", not v_img and bool(sections),
+                  f"{lstats.get('instructions', 0)} rows, padding_runs={lstats.get('padding_runs', 0)} "
+                  f"padding_bytes={lstats.get('padding_bytes', 0)}; " + "; ".join(f"{c}: {d}" for c, d in v_img[:12]),
+                  violations=len(v_img))
+        rc_.check(f"{triple}.linked_image_undefined_symbols", not bad_undef, f"undefined: {undef}")
+        sizes = read_stack_sizes(image, log)
+        edges, indirect, body = call_graph(arch, sections or {}, funcs or {})
+        derived = {f: leaf_frame(arch, rows) for f, rows in body.items()
+                   if f not in sizes and f not in indirect}  # own frame; direct callees still summed
+        entry = "_start" if link == "bare" else "uvh_entry"
+        bounds, cycles, unknown = stack_bound(edges, indirect, sizes, [entry], derived)
+        rc_.check(f"{triple}.stack_sizes_section", bool(sizes), f"{len(sizes)} functions with .stack_sizes records")
+        rc_.check(f"{triple}.call_graph_no_recursion", not cycles, f"cycles: {cycles}")
+        worst = bounds.get(entry)
+        detail = f"worst-case stack from {entry} = {worst} bytes; unknown: {unknown}"
+        if a.stack_budget is not None and link == "bare":
+            rc_.check(f"{triple}.stack_budget", not unknown and not cycles and worst is not None and worst <= a.stack_budget,
+                      f"{detail}; budget {a.stack_budget}")
+        else:
+            rc_.check(f"{triple}.stack_report", "WARN" if unknown else "PASS",
+                      detail + (" (host image: report only)" if link != "bare" else " (no --stack-budget declared)"))
+        results[triple] = {"arch": arch, "image": str(image), "image_sha256": U.sha256_file(image),
+                           "frames_derived_from_prologue": derived,
+                           "worst_stack": worst, "stack_unknown": unknown, "objects": len(objs), **lstats}
+        if a.qemu:
+            if qemu is None:
+                rc_.not_applicable(f"{triple}.qemu_smoke", "no QEMU smoke machine is claimed for this target")
+            elif not a.smoke:
+                rc_.check(f"{triple}.qemu_smoke", False, "--qemu requires --smoke <smoke.rs>")
+            else:
+                smoke = build_image(rustc, triple, cname, rlib, Path(a.smoke), "smoke", "smoke", tdir / "smoke", log, rc_)
+                if smoke is not None:
+                    argv = [*qemu, "-display", "none", "-monitor", "none", "-serial", "null",
+                            "-semihosting-config", "enable=on,target=native", "-kernel", str(smoke)]
+                    q_rc, q_out = U.run(argv, log=tdir / "qemu.log", timeout=120)
+                    m = re.search(r"UVH_SMOKE target=(\S+) passed=(\d+) failed=(\d+) evidence=QEMU_EMULATED_ONLY", q_out)
+                    ok = q_rc == 0 and m is not None and m.group(1) == triple and int(m.group(3)) == 0 and int(m.group(2)) > 0
+                    rc_.check(f"{triple}.qemu_smoke", ok, f"rc={q_rc} {q_out.strip()[-400:]}",
+                              evidence_class="QEMU_EMULATED_ONLY", qemu=" ".join(argv[:3]),
+                              passed=int(m.group(2)) if m else 0, failed=int(m.group(3)) if m else None)
+                    results[triple]["qemu"] = {"evidence_class": "QEMU_EMULATED_ONLY", "rc": q_rc,
+                                               "summary": m.group(0) if m else None,
+                                               "smoke_image_sha256": U.sha256_file(smoke)}
+    host_ok = not rc_.failed and bool(results)
+    return rc_.finish(targets=results, HOST_VERIFICATION_PASS=host_ok, PRODUCT_QUALIFICATION_PASS=False,
+                      qualification_blockers=["unqualified rustc (Ferrocene 26.11.0 qualification PENDING)",
+                                              "no final ECU image / real silicon", "no hardware stack-budget evidence",
+                                              "emulation is QEMU_EMULATED_ONLY", "no safety case"])
+
+
+def cmd_scan(a) -> int:
+    rc_ = U.Receipt("check-target-elf", a.receipt, files=a.files)
+    for f in a.files:
+        stats, v = {}, []
+        text = U.run([READELF, "-h", f])[1]
+        linked = "REL (Relocatable" not in text
+        arch, *_ = scan_file(Path(f), linked, None, stats, v)
+        rc_.check(f"scan.{Path(f).name}", not v and arch is not None and stats.get("instructions", 0) > 0,
+                  f"arch={arch} linked={linked} rows={stats.get('instructions', 0)}; " +
+                  "; ".join(f"{c}: {d}" for c, d in v[:12]), classes=sorted({c for c, _ in v}))
+    return rc_.finish(HOST_VERIFICATION_PASS=not rc_.failed, PRODUCT_QUALIFICATION_PASS=False)
+
+
+def cmd_scan_listing(a) -> int:
+    rc_ = U.Receipt("check-target-elf", a.receipt, listing=a.listing)
+    stats, v = {}, []
+    audit_listing(a.arch, Path(a.listing).read_text(), Path(a.symbols).read_text(), a.linked, Path(a.listing).name, v, stats)
+    rc_.check("scan_listing", not v, "; ".join(f"{c}: {d}" for c, d in v[:12]), classes=sorted({c for c, _ in v}))
+    return rc_.finish(HOST_VERIFICATION_PASS=not rc_.failed, PRODUCT_QUALIFICATION_PASS=False)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    au = sub.add_parser("audit", allow_abbrev=False)
+    au.add_argument("--crate-dir", required=True)
+    au.add_argument("--probe", required=True)
+    au.add_argument("--smoke")
+    au.add_argument("--work", required=True)
+    au.add_argument("--target", action="append", default=None)
+    au.add_argument("--qemu", action="store_true")
+    au.add_argument("--stack-budget", type=int)
+    au.add_argument("--rustc", default="rustc")
+    au.add_argument("--receipt")
+    sc = sub.add_parser("scan", allow_abbrev=False)
+    sc.add_argument("files", nargs="+")
+    sc.add_argument("--receipt")
+    sl = sub.add_parser("scan-listing", allow_abbrev=False)
+    sl.add_argument("--arch", required=True, choices=sorted(TRAP_MNEMONICS))
+    sl.add_argument("--listing", required=True)
+    sl.add_argument("--symbols", required=True)
+    sl.add_argument("--linked", action="store_true")
+    sl.add_argument("--receipt")
+    a = ap.parse_args()
+    if a.cmd == "audit":
+        a.target = a.target or ["x86_64-unknown-linux-gnu"]
+        return cmd_audit(a)
+    return cmd_scan(a) if a.cmd == "scan" else cmd_scan_listing(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
