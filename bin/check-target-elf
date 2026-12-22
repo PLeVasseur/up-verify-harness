@@ -15,7 +15,7 @@ BOTH the rlib objects and the linked image with llvm-objdump-21 / llvm-readelf-2
   malformed continuation), `<unknown>`/`(bad)` bytes, data outside a `$d` region and address
   gaps fail closed;
 * every instruction is classified twice, from its encoding and from its mnemonic; traps
-  (x86 ud0/ud1/ud2/int*/hlt/sys*, ARM udf/bkpt/svc/hlt, AArch64 udf/brk/hlt/svc/hvc/smc,
+  (x86 ud0/ud1/ud2/int*/hlt/sys*, ARM udf/bkpt/svc/hlt/hvc/smc, AArch64 udf/brk/hlt/svc/hvc/smc/dcps1-3,
   RISC-V unimp/ebreak/ecall) and x86 div/idiv (#DE) are rejected;
 * function extents come from the symbol table (value + size). Bytes outside every function are
   padding only if bounded (shorter than the next function's alignment, at most 64 bytes), made of
@@ -24,25 +24,34 @@ BOTH the rlib objects and the linked image with llvm-objdump-21 / llvm-readelf-2
   terminator (ARM `ldr`/`pop` only when they load pc), no branch targets it, and an observed
   function label and instruction follow at its end. Terminal padding (PB-R4-2) and any int3
   inside a function extent are rejected;
-* panic/unwind/std/alloc symbols and the soft division/modulo runtime helpers of every width
+* panic/unwind/std/alloc symbols (with the libcore helpers named `panic*`, `*_panic`, `overflow_panic::*`,
+  `*_failed` and the slice/str `*_fail` ones) and the soft division/modulo runtime helpers of every width
   (32-bit `__aeabi_[u]idiv[mod]`, `__[u]{div,mod}si3`, 64/128-bit `__aeabi_[u]ldivmod`,
-  `__[u]{div,mod}{d,t}i3`, `__[u]divmod{s,d,t}i4`) are rejected, referenced or defined;
-* `.stack_sizes` + the call graph give a worst-case stack per root. Direct self-calls are edges
+  `__[u]{div,mod}{d,t}i3`, `__[u]divmod{s,d,t}i4`, `__aeabi_[il]div0` and their compiler_builtins::int
+  bodies) are rejected, referenced or defined;
+* `.stack_sizes` + the call graph give a worst-case stack per root. A graph node is one function start
+  address with all its symbol names (aliases), sized by the largest record of any of them, and an
+  instruction counts for every function extent that contains it. Direct self-calls are edges
   (recursion), register-indirect calls and tail jumps (`blx/bx rN`, `blr/br xN`, `blra*/bra*`,
-  `jalr`, `jr rN`, `call/jmp *`; a register operand is recognised before any `<symbol>` annotation,
-  so `blx r3 <callee>` stays indirect), Thumb table branches (`tbb`/`tbh`), calls or tail jumps to
-  non-function addresses, and reachable functions with no
-  `.stack_sizes` record make the bound unknown. ARM/Thumb condition suffixes and `.w`/`.n`
+  `c.jalr`, `jr rN`, `call/jmp *`; a register operand is recognised before any `<symbol>` annotation,
+  so `blx r3 <callee>` stays indirect), a RISC-V `jalr`/`jr` that an adjacent `auipc` does not
+  resolve to the annotated function start, Thumb table branches (`tbb`/`tbh`), branches without a
+  destination, calls or tail jumps to non-function addresses, and reachable functions with no
+  `.stack_sizes` record or no instructions make the bound unknown. ARM/Thumb condition suffixes and `.w`/`.n`
   qualifiers are normalised first (`blne <self>` is recursion, `blxne r3`/`bxne r3` are indirect).
   A bare-metal image fails on an unknown or cyclic bound whether or not --stack-budget is
   declared; only the host image's bound is report-only. The only
   exception is the precompiled compiler-builtins memory family (memcpy, memset, memmove, memcmp,
   bcmp, __aeabi_mem*), whose frame is derived from its prologue only when every stack-pointer
-  write is recognised (recorded in `frames_derived_from_prologue`).
+  write is recognised (recorded in `frames_derived_from_prologue`);
+* rustc must report the pinned stable release and commit, llvm-objdump-21 the pinned major version; the
+  paths and SHA-256 of rustc, the LLVM tools and QEMU are recorded for review (trusted inputs, not pinned digests).
 
 `--qemu` links a separate smoke image (slice smoke.rs + harness semihosting runtime) and runs it
 under qemu-system-arm (Cortex-M7, mps2-an500) or qemu-system-riscv32 (virt). Those results are
-stamped QEMU_EMULATED_ONLY. The receipt has two badges: HOST_VERIFICATION_PASS and
+stamped QEMU_EMULATED_ONLY. smoke.rs is compiled as a `#[forbid(unsafe_code)]` module that cannot reach
+the runtime's semihosting functions, and the output must hold exactly one summary line and no
+UVH_SMOKE_FAIL line. The receipt has two badges: HOST_VERIFICATION_PASS and
 PRODUCT_QUALIFICATION_PASS, which is always false (qualified Ferrocene 26.11.0, the final ECU
 image, hardware stack evidence and the safety case do not exist here).
 
@@ -52,7 +61,9 @@ Usage:
       [--dep <crate_name>=<src/lib.rs>]... [--receipt <json>]
   --dep is a reviewed trusted safety dependency (verify_slice.sh passes the verified offline vendor
   copy; uvh_common.parse_deps validates it). Per target, deps are built in declared order with the
-  same profile, stack-size and -F unsafe_code flags, each seeing the earlier ones, then linked with
+  same profile, stack-size and -F unsafe_code flags (with --audited-binding, a dependency whose
+  Cargo.toml declares the audited-binding classification gets -D unsafe_op_in_unsafe_fn instead;
+  the lint used is recorded in toolchain.dep_lints), each seeing the earlier ones, then linked with
   --extern and -L dependency= into the crate rlib, the probe image and the QEMU smoke image, so their
   code (with .stack_sizes records) is part of every audited image; tree digests are recorded.
   check-target-elf scan <elf-or-object>... [--receipt <json>]
@@ -65,13 +76,14 @@ import argparse
 import re
 import shutil
 import sys
+import tomllib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import uvh_common as U  # noqa: E402
 
-OBJDUMP, READELF = "llvm-objdump-21", "llvm-readelf-21"
+OBJDUMP, READELF, NM = "llvm-objdump-21", "llvm-readelf-21", "llvm-nm-21"
 PROFILE = ["--edition", "2021", "-C", "opt-level=2", "-C", "panic=abort", "-C", "overflow-checks=yes",
            "-C", "codegen-units=1", "-C", "debuginfo=0"]
 STACK_FLAG = ["-Z", "emit-stack-sizes"]  # stable rustc needs RUSTC_BOOTSTRAP=1 (recorded; codegen unchanged)
@@ -94,8 +106,10 @@ TRAP_MNEMONICS = {
                "sysret": "sysret", "sysretl": "sysret", "sysretq": "sysret",
                **{m: "div" for m in ("div", "divb", "divw", "divl", "divq")},
                **{m: "idiv" for m in ("idiv", "idivb", "idivw", "idivl", "idivq")}},
-    "arm": {"udf": "udf", "udf.w": "udf", "udf.n": "udf", "bkpt": "bkpt", "svc": "svc", "hlt": "hlt"},
-    "aarch64": {"udf": "udf", "brk": "brk", "hlt": "hlt", "svc": "svc", "hvc": "hvc", "smc": "smc"},
+    "arm": {"udf": "udf", "udf.w": "udf", "udf.n": "udf", "bkpt": "bkpt", "svc": "svc", "hlt": "hlt",
+            "hvc": "hvc", "hvc.w": "hvc", "smc": "smc", "smc.w": "smc"},
+    "aarch64": {"udf": "udf", "brk": "brk", "hlt": "hlt", "svc": "svc", "hvc": "hvc", "smc": "smc",
+                "dcps1": "dcps1", "dcps2": "dcps2", "dcps3": "dcps3"},
     "riscv": {"unimp": "unimp", "c.unimp": "unimp", "ebreak": "ebreak", "c.ebreak": "ebreak",
               "ecall": "ecall"},
 }
@@ -110,7 +124,11 @@ PAD_OK = {"x86_64": re.compile(r"^(int3|nop[wl]?|data16|xchg)$"), "arm": re.comp
 MEM_BUILTIN = re.compile(r"^(memcpy|memset|memmove|memcmp|bcmp|__aeabi_mem\w+|compiler_builtins::mem::\w+)$")
 CALLS = {"x86_64": {"call", "callq"}, "arm": {"bl", "blx"}, "aarch64": {"bl", "blr"},
          "riscv": {"jal", "jalr", "call", "c.jal", "c.jalr"}}
-BRANCH = re.compile(r"^(j|b|call|bl|jal|c\.j|tail|cb|tb)")
+# Every direct branch or jump of each architecture, matched on the whole (ARM: normalised) mnemonic, so
+# `bic`, `bfi`, `bx` or `jr` never count as one. A row of this table without a destination is unresolved.
+BRANCH = {"x86_64": re.compile(r"j[a-z]+|loop(n?e)?"), "arm": re.compile(r"b|bl|blx|cbn?z(\.n)?"),
+          "aarch64": re.compile(r"b|bl|bc?\.[a-z]+|cbn?z|tbn?z"),
+          "riscv": re.compile(r"j|jal|tail|call|c\.jal|c\.j|b(eq|ne|lt|ge|gt|le)(u|z)?|c\.b(eq|ne)z")}
 # ARM/Thumb transfers carry an optional condition code (A32, or Thumb inside an IT block) and an optional
 # .w/.n width qualifier; `blne`, `blxne r3`, `bxeq r0`, `bl.w` classify exactly like `bl`, `blx`, `bx`.
 # Alternation order plus backtracking keeps `bls`/`blt`/`ble`/`blo` as conditional `b`, never `bl`.
@@ -132,13 +150,17 @@ FORBIDDEN_SYMBOL = re.compile(
     r"core::panicking::|core::panic::|rust_begin_unwind|rust_panic|_Unwind_|rust_eh_personality|"
     r"core::option::(?:unwrap|expect)_failed|core::result::unwrap_failed|core::slice::index::\w*fail|"
     r"core::str::slice_error_fail|core::cell::panic_|panic_bounds_check|panic_const_|\bstd::|\balloc::|"
-    r"__rust_alloc|__rust_dealloc|__rg_alloc")
-SOFT_DIVISION = re.compile(r"^(__aeabi_u?(l?divmod|idiv|idivmod)|__u?(div|mod)[sdt]i3|__u?divmod[sdt]i4)$")
+    r"\bcore::(?:[^\s,]*::)?(?:panic\w*|\w+_panic|overflow_panic::\w+|len_mismatch_fail|slice_error_fail\w*|"
+    r"\w+_failed|\w*index_\w*fail)\b|"
+    r"__rust_alloc|__rust_dealloc|__rust_realloc|__rg_(?:alloc|dealloc|realloc)|__rdl_(?:alloc|dealloc|realloc)")
+SOFT_DIVISION = re.compile(r"^(__aeabi_u?(l?divmod|idiv|idivmod)|__aeabi_[il]div0|__u?(div|mod)[sdt]i3|__u?divmod[sdt]i4|"
+                           r"compiler_builtins::int::(?:[su]div::|specialized_div_rem::).*)$")
 LABEL = re.compile(r"^([0-9a-f]+) <(.+)>:$")
 ROW = re.compile(r"^\s*([0-9a-f]+):\s([0-9a-f]{2,8}(?: [0-9a-f]{2,8})*)\s*(?:\t(.*))?$")
 RELOC = re.compile(r"^\s+([0-9a-f]+):\s+(R_[A-Z0-9_]+)\s+(.*)$")
 ANNOT = re.compile(r"<(.+?)(?:\+0x([0-9a-f]+))?>$")
 NUMERIC_TARGET = re.compile(r"\b(?:0x)?([0-9a-f]+)\s+<")
+BARE_TARGET = re.compile(r"(?:^|[\s,])0x([0-9a-f]+)$")
 SYMROW = re.compile(r"^([0-9a-f]+)\s(.{7})\s(\S+)\s+([0-9a-f]+)\s(.*)$")
 
 
@@ -174,7 +196,7 @@ def byte_class(arch: str, words: list[str]):
             if h & 0xFFC0 == 0xBA80:
                 return "hlt"
             return None
-        return "udf" if (h & 0xFFF0) == 0xF7F0 and (w[1] & 0xF000) == 0xA000 else None
+        return {(0xF7F0, 0xA000): "udf", (0xF7E0, 0x8000): "hvc", (0xF7F0, 0x8000): "smc"}.get((h & 0xFFF0, w[1] & 0xF000))
     if arch == "arm":  # A32 word
         v = w[0]
         if v & 0xFFF000F0 == 0xE7F000F0:
@@ -183,13 +205,17 @@ def byte_class(arch: str, words: list[str]):
             return "bkpt"
         if v & 0xFFF000F0 == 0xE1000070:
             return "hlt"
+        if v & 0xFFF000F0 == 0xE1400070:
+            return "hvc"
+        if v & 0x0FF000F0 == 0x01600070 and v >> 28 != 0xF:
+            return "smc"
         return "svc" if v & 0x0F000000 == 0x0F000000 and v >> 28 != 0xF else None
     if arch == "aarch64":
         v = w[0]
         if v >> 16 == 0:
             return "udf"
         return {0xD4200000: "brk", 0xD4400000: "hlt", 0xD4000001: "svc", 0xD4000002: "hvc",
-                0xD4000003: "smc"}.get(v & 0xFFE0001F)
+                0xD4000003: "smc", 0xD4A00001: "dcps1", 0xD4A00002: "dcps2", 0xD4A00003: "dcps3"}.get(v & 0xFFE0001F)
     if arch == "riscv":
         if len(words) == 1 and len(words[0]) == 4:
             return {0x0000: "unimp", 0x9002: "ebreak"}.get(w[0])
@@ -198,15 +224,30 @@ def byte_class(arch: str, words: list[str]):
 
 
 def dest(r, by_name):
-    """Absolute destination of a row's `<symbol+off>` annotation (name-resolved), or None."""
+    """Absolute destination of a row: its `<symbol+off>` annotation (name-resolved), else its trailing
+    hex operand, else None."""
     m = ANNOT.search(r["ops"])
     if not m:
-        return None
+        mt = BARE_TARGET.search(r["ops"])
+        return int(mt.group(1), 16) if mt else None
     starts = by_name.get(m.group(1), [])
     if len(starts) == 1:
         return starts[0] + int(m.group(2) or "0", 16)
     mt = NUMERIC_TARGET.search(r["ops"])
     return int(mt.group(1), 16) if mt else None
+
+
+def function_starts(funcs) -> dict:
+    """{name: sorted distinct start addresses} over every section's FUNC symbols."""
+    by_name = {}
+    for fl in funcs.values():
+        for start, _, name in fl:
+            by_name.setdefault(name, set()).add(start)
+    return {k: sorted(v) for k, v in by_name.items()}
+
+
+def is_branch(arch, r) -> bool:
+    return BRANCH[arch].fullmatch(norm_mn(arch, r["mn"])) is not None
 
 
 def parse_symbols(text: str):
@@ -224,7 +265,8 @@ def parse_symbols(text: str):
             maps.setdefault(section, []).append((int(value, 16), mm.group(1) == "d"))
         if "F" in flags and section != "*UND*":
             funcs.setdefault(section, []).append((int(value, 16), int(size, 16), name.strip()))
-    return funcs, names, {k: sorted(v) for k, v in maps.items()}
+    # at one address a code symbol wins over a data symbol: sorted last, so in_data() reads it
+    return funcs, names, {k: sorted(v, key=lambda m: (m[0], not m[1])) for k, v in maps.items()}
 
 
 def in_data(maps: list, addr: int) -> bool:
@@ -291,12 +333,9 @@ def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str,
     sections = parse_listing(listing, arch, v)
     if linked and (not sections or not any(s["rows"] for s in sections.values())):
         v.append(("missing_disassembly", f"{name}: no instructions decoded"))
-    by_name = {}
-    for fl in funcs.values():
-        for f in fl:
-            by_name.setdefault(f[2], []).append(f[0])
+    by_name = function_starts(funcs)
     targets = {d for sec in sections.values() for r in sec["rows"]
-               if BRANCH.match(r["mn"]) and (d := dest(r, by_name)) is not None}
+               if (is_branch(arch, r) or r["mn"] in CALLS[arch]) and (d := dest(r, by_name)) is not None}
     for sname, sec in sections.items():
         extents = sorted(funcs.get(sname, []))
         rows = sec["rows"]
@@ -349,12 +388,12 @@ def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str,
     for s in syms:
         if FORBIDDEN_SYMBOL.search(s):
             v.append(("forbidden_symbol", f"{name}: {s}"))
-        if SOFT_DIVISION.match(s):
+        if SOFT_DIVISION.match(s.split("@")[0]):
             v.append(("soft_division_builtin", f"{name}: {s} (soft division/modulo runtime helper)"))
     for sec in sections.values():
         for r in sec["rows"]:
             if m := ANNOT.search(r["ops"]):
-                if FORBIDDEN_SYMBOL.search(m.group(1)) or SOFT_DIVISION.match(m.group(1)):
+                if FORBIDDEN_SYMBOL.search(m.group(1)) or SOFT_DIVISION.match(m.group(1).split("@")[0]):
                     v.append(("forbidden_call", f"{name}: {r['text']}"))
     return sections, funcs
 
@@ -402,82 +441,109 @@ def indirect_transfer(arch, r) -> bool:
     if arch == "aarch64":
         return (mn in ("blr", "br") or mn.startswith(("blra", "bra")) or (mn == "ret" and ops not in ("", "x30"))
                 or (mn in ("b", "bl") and reg_first))
-    # RISC-V `jr`/`c.jr` other than `jr ra`: indirect unless call_graph resolves it as a verified
-    # auipc+jr tail call to a unique function (riscv_tail_target)
-    return (mn in ("jalr", "c.jalr") and "<" not in r["ops"]) or (mn in ("jr", "c.jr") and first != "ra")
+    # RISC-V `jalr`, and `jr`/`c.jr` other than `jr ra`: indirect whatever the annotation says, unless
+    # call_graph resolves the row as a verified auipc pair first (riscv_tail_target); `c.jalr` always
+    return mn in ("jalr", "c.jalr") or (mn in ("jr", "c.jr") and first != "ra")
 
 
-def riscv_tail_target(r, prev, by_name):
+def riscv_tail_target(r, prev, by_name, call=False):
     """Start of the function a RISC-V `jr <off>(<rs>) <symbol>` tail call reaches, or None. Accepted
     only when the annotated symbol is exactly one FUNC start (no +offset, not ambiguous) AND the
     immediately preceding instruction is `auipc <rs>, <hi>` whose computed target
-    pc_auipc + (hi << 12) + off is that same address; anything else stays unknown (fail closed)."""
-    m = re.fullmatch(r"(-?(?:0x[0-9a-f]+|\d+))\((\w+)\)\s+(<.+>)", r["ops"].strip())
+    pc_auipc + (hi << 12) + off is that same address; anything else stays unknown (fail closed).
+    call=True is the `jalr [<rd>,] <off>(<rs>) <symbol>` call form: the computed address must be a
+    start of the annotated function, which may also be defined elsewhere."""
+    ops = re.sub(r"^\w+,\s*(?=-?\w+\()", "", r["ops"].strip()) if call else r["ops"].strip()
+    m = re.fullmatch(r"(-?(?:0x[0-9a-f]+|\d+))\((\w+)\)\s+(<.+>)", ops)
     if not m or prev is None or prev["mn"] != "auipc":
         return None
     a = ANNOT.fullmatch(m.group(3))
     starts = by_name.get(a.group(1), []) if a and a.group(2) is None else []
     pm = re.fullmatch(r"(\w+),\s*(0x[0-9a-f]+|\d+)", prev["ops"].strip())
-    if len(starts) != 1 or not pm or pm.group(1) != m.group(2) or prev["end"] != r["addr"]:
+    if not pm or pm.group(1) != m.group(2) or prev["end"] != r["addr"]:
         return None
     hi = int(pm.group(2), 0) & 0xFFFFF
     hi -= (1 << 20) if hi & 0x80000 else 0
     computed = (prev["addr"] + (hi << 12) + int(m.group(1), 0)) & 0xFFFFFFFF
-    return starts[0] if computed == starts[0] else None
+    return computed if computed in starts and (call or len(starts) == 1) else None
 
 
 def call_graph(arch, sections, funcs):
     """Call/tail-call edges per function, including direct self-calls (recursion), plus the sites that
-    make a bound unknown: register-indirect transfers and calls/jumps to non-function addresses."""
-    starts = {f[0]: f[2] for fl in funcs.values() for f in fl}
-    by_name = {}
-    for fl in funcs.values():
-        for f in fl:
-            by_name.setdefault(f[2], []).append(f[0])
+    make a bound unknown: register-indirect transfers, branches without a destination and calls/jumps
+    to non-function addresses. A node is one function start address, labelled by the smallest of its
+    symbol names (`alias` maps the label to all of them), and extends to the largest recorded size; a
+    row belongs to EVERY node that contains it (an enclosing or overlapping symbol hides nothing).
+    Returns (edges, indirect, body, alias)."""
+    by_name = function_starts(funcs)
+    label, alias, nodes = {}, {}, {}
+    for sname, fl in funcs.items():
+        groups = {}
+        for start, size, name in fl:
+            end, names = groups.get(start, (0, set()))
+            groups[start] = (max(end, start + size), names | {name})
+        for start, (end, names) in sorted(groups.items()):
+            rep = min(names)
+            label[start] = rep
+            alias.setdefault(rep, set()).update(names)
+            nodes.setdefault(sname, []).append((start, end, rep))
     edges, indirect, body = {}, {}, {}
+
+    def visit(lo, hi, fn, r, last):  # one row, seen as part of the function fn = [lo, hi)
+        rows = body.setdefault(fn, [])
+        prev = last if rows and rows[-1] is last else None
+        rows.append(r)
+        mn = norm_mn(arch, r["mn"])
+        if arch == "riscv" and (mn == "jalr" or (mn in ("jr", "c.jr") and r["ops"].replace(" ", "") != "ra")):
+            tgt = riscv_tail_target(r, prev, by_name, call=mn == "jalr")
+            if tgt is None or tgt not in label:
+                indirect.setdefault(fn, []).append(r["text"])  # rN, or an unresolved/ambiguous symbol
+            else:
+                edges.setdefault(fn, set()).add(label[tgt])  # resolved; a self call or self tail call is a cycle
+            return
+        if indirect_transfer(arch, r):
+            indirect.setdefault(fn, []).append(r["text"])
+            return
+        is_call = mn in CALLS[arch] and not (arch == "riscv" and mn == "jal" and r["ops"].startswith(("zero", "x0")))
+        if not (is_call or is_branch(arch, r)):
+            return
+        tgt = dest(r, by_name)
+        if tgt is not None and tgt in label and (is_call or label[tgt] != fn):
+            edges.setdefault(fn, set()).add(label[tgt])  # a call to self is recursion; a jump to self is a loop
+        elif is_call or tgt is None or not lo <= tgt < hi:
+            indirect.setdefault(fn, []).append(r["text"])  # unresolved, or a jump out of fn not to a function
+
     for sname, sec in sections.items():
-        ext = sorted(funcs.get(sname, []))
-        prev = None
+        last = None
         for r in sec["rows"]:
-            f = next((f for f in ext if f[0] <= r["addr"] < f[0] + f[1]), None)
-            last, prev = prev, r
-            if f is None:
-                continue
-            fn = f[2]
-            body.setdefault(fn, []).append(r)
-            if arch == "riscv" and r["mn"] in ("jr", "c.jr") and r["ops"].replace(" ", "") != "ra":
-                tgt = riscv_tail_target(r, last if len(body[fn]) > 1 and body[fn][-2] is last else None, by_name)
-                if tgt is None or tgt not in starts:
-                    indirect.setdefault(fn, []).append(r["text"])  # jr rN, or an unresolved/ambiguous symbol
-                else:
-                    edges.setdefault(fn, set()).add(starts[tgt])  # resolved tail call; a self tail call is a cycle
-                continue
-            if indirect_transfer(arch, r):
-                indirect.setdefault(fn, []).append(r["text"])
-                continue
-            tgt = dest(r, by_name)
-            mn = norm_mn(arch, r["mn"])
-            is_call = mn in CALLS[arch] and not (arch == "riscv" and mn in ("jal", "jalr")
-                                                 and r["ops"].startswith(("zero", "x0")))
-            if not (is_call or BRANCH.match(mn)):
-                continue
-            if tgt is not None and tgt in starts and (is_call or starts[tgt] != fn):
-                edges.setdefault(fn, set()).add(starts[tgt])  # a call to self is recursion; a jump to self is a loop
-            elif is_call or (tgt is not None and not f[0] <= tgt < f[0] + f[1]):
-                indirect.setdefault(fn, []).append(r["text"])  # unresolved call, or a jump out of fn not to a function
-    return edges, indirect, body
+            for lo, hi, fn in nodes.get(sname, []):
+                if lo <= r["addr"] < hi:
+                    visit(lo, hi, fn, r, last)
+            last = r
+    return edges, indirect, body, alias
 
 
-SP_WRITE = {"arm": re.compile(r"^(sub|add|mov|movs|ldr|ldm|pop|vpop|str|stm|push|vpush)\S*$"),
-            "aarch64": re.compile(r"^(sub|add|mov|stp|str|ldp|ldr)$"), "riscv": re.compile(r"^(c\.)?(addi|addi16sp|mv|add|sub)$"),
-            "x86_64": re.compile(r"^(push|pushq|pop|popq|sub|subq|add|addq|mov|movq|lea|leaq|and|andq)$")}
+def stack_analysis(arch, sections, funcs, sizes, root):
+    """(worst bytes or None, cycles, unknown, derived frames) from `root`, shared by `audit` and
+    `scan-listing`. A node's frame is the largest `.stack_sizes` record of any of its names. Only the
+    precompiled compiler-builtins memory family may lack a record; its frame is derived from the
+    prologue when every stack-pointer write is recognised. Any other missing frame stays unknown."""
+    edges, indirect, body, alias = call_graph(arch, sections, funcs)
+    frames = {rep: max(sizes[n] for n in names if n in sizes) for rep, names in alias.items() if names & set(sizes)}
+    derived = {f: fr for f, rows in body.items() if f not in frames and f not in indirect
+               and any(MEM_BUILTIN.match(n) for n in alias[f]) and (fr := leaf_frame(arch, rows)) is not None}
+    reps = [rep for rep, names in alias.items() if root in names]
+    if len(reps) != 1:
+        return None, [], [f"{root} (not exactly one function)"], derived
+    bounds, cycles, unknown = stack_bound(edges, indirect, frames, reps, derived, body)
+    return bounds[reps[0]], cycles, unknown, derived
 
 
 def leaf_frame(arch, rows):
     """Own-frame bound from stack-pointer decrements, or None when any stack-pointer write is not one of
     the recognised forms (that frame is then unknown). ARM also accepts a frame-pointer epilogue
-    `sub sp, rF, #k` / `mov sp, rF` (rF = r7 or r11) only when arm_frame_pointers() proves rF = sp + k
-    was set once from sp and never rewritten, and adds the full slack of a stack realignment
+    `sub sp, rF, #k` / `mov sp, rF` (rF = r7 or r11) only when arm_frame_pointers() reports that rF =
+    sp + k was set once from sp and not rewritten in this listing, and adds the full slack of a stack realignment
     (`bic sp, sp, #m` adds m, `bfc sp, #lsb, #w` adds ((1 << w) - 1) << lsb) so the bound never shrinks."""
     total = 0
     fps = arm_frame_pointers(rows) if arch == "arm" else {}
@@ -497,8 +563,8 @@ def leaf_frame(arch, rows):
         elif arch == "arm" and mn.startswith("bfc") and (m := re.fullmatch(r"sp,#(\w+),#(\w+)", ops)):
             total += ((1 << int(m.group(2), 0)) - 1) << int(m.group(1), 0)
         elif arch == "arm" and (m := ARM_FP_RESTORE.fullmatch(mn + " " + ops)):
-            if fps.get(m.group(2)) != int(m.group(3) or "0", 0) or (m.group(1) == "mov" and m.group(3)):
-                return None  # no proven frame pointer, or not the offset it was set with: unknown
+            if fps.get(m.group(1) or m.group(2)) != int(m.group(3) or "0", 0):
+                return None  # no frame pointer reported, or not the offset it was set with: unknown
         elif arch == "aarch64" and mn in ("stp", "str") and (m := re.search(r"\[sp,#-(\w+)\]!$", ops)):
             total += int(m.group(1), 0)
         elif arch == "riscv" and mn in ("addi", "c.addi16sp", "c.addi") and (m := re.match(r"sp,(?:sp,)?-(\w+)$", ops)):
@@ -509,13 +575,14 @@ def leaf_frame(arch, rows):
             total += int(m.group(1), 0)
         elif arch == "arm" and arm_writes(mn, ops, "sp") and not releases_sp(arch, mn, ops):
             return None
-        elif arch != "arm" and SP_WRITE[arch].match(mn) and writes_sp(arch, mn, ops) and not releases_sp(arch, mn, ops):
+        elif arch != "arm" and writes_sp(arch, mn, ops) and not releases_sp(arch, mn, ops):
             return None
     return total
 
 
 ARM_ALIAS = {"fp": "r11", "ip": "r12", "sl": "r10", "sb": "r9"}
-ARM_FP_RESTORE = re.compile(r"(sub|mov)(?:s|al)?(?:\.w)? sp,(r7|r11)(?:,#(\w+))?")
+# `mov sp, rF` or `sub sp, rF, #k`; the two-operand `sub sp, rF` is `sp = sp - rF`, not a restore.
+ARM_FP_RESTORE = re.compile(r"mov(?:s|al)?(?:\.w)? sp,(r7|r11)|sub(?:s|al)?(?:\.w)? sp,(r7|r11),#(\w+)")
 ARM_TWO_DEST = ("ldrd", "ldrexd", "ldaexd", "umull", "smull", "umlal", "smlal", "umaal", "vmov", "mrrc")
 
 
@@ -556,21 +623,22 @@ def arm_writes(mn: str, ops: str, reg: str) -> bool:
 
 def arm_frame_pointers(rows) -> dict:
     """{rF: k} for each rF in (r7, r11) that some row restores sp from (`sub sp, rF, #k`, `mov sp,
-    rF`) AND that is proven a frame pointer: exactly one write sets it from sp (`add rF, sp, #k` or
-    `mov rF, sp`, k = 0), every restore comes after that setup, and every other write to rF is a
-    returning pop/ldm (its list also loads pc). Registers failing any condition are omitted."""
+    rF`) AND that this listing uses as a frame pointer: exactly one write sets it from sp (`add rF, sp,
+    #k` or `mov rF, sp`, k = 0; the two-operand `add rF, sp` is `rF = rF + sp`, not a setup), every
+    restore comes later in the listing, and every other write to rF is a returning pop/ldm (its list
+    also loads pc). Registers failing any condition are omitted. Listing order, not dataflow."""
     norm = [(r["mn"], arm_alias(r["ops"].replace(" ", ""))) for r in rows]
     out = {}
     for reg in ("r7", "r11"):
         restores = [i for i, (mn, ops) in enumerate(norm) if (m := ARM_FP_RESTORE.fullmatch(mn + " " + ops))
-                    and m.group(2) == reg]
+                    and reg in (m.group(1), m.group(2))]
         if not restores:
             continue
         setups, other = [], []
         for i, (mn, ops) in enumerate(norm):
             if not arm_writes(mn, ops, reg):
                 continue
-            if m := re.fullmatch(rf"(?:add|mov)(?:s)?(?:\.w)? {reg},sp(?:,#(\w+))?", mn + " " + ops):
+            if m := re.fullmatch(rf"movs?(?:\.w)? {reg},sp|adds?(?:\.w)? {reg},sp,#(\w+)", mn + " " + ops):
                 setups.append((i, int(m.group(1) or "0", 0)))
             elif not (mn.startswith(("pop", "ldm")) and "pc" in arm_reglist(ops)):
                 other.append(i)
@@ -579,12 +647,22 @@ def arm_frame_pointers(rows) -> dict:
     return out
 
 
+# Rows that never write their first operand: compares, tests, stores (writeback is tested first) and
+# branches. Every other row whose destination is the stack pointer writes it, whatever its mnemonic.
+NO_DEST = {"x86_64": re.compile(r"(cmp|test|j|call|loop).*"),
+           "aarch64": re.compile(r"(cmp|cmn|tst|ccmp|ccmn|st|b\.|cb|tb).*|b|bl|br|blr|ret"),
+           "riscv": re.compile(r"(c\.)?(s[bhwd]|fs[wd]|b(eq|ne|lt|ge|gt|le).*|j|jal|jr|jalr|ret)(sp)?")}
+
+
 def writes_sp(arch, mn, ops) -> bool:
+    """Whether a row may write the stack pointer (x86-64, AArch64, RISC-V; arm_writes() for ARM)."""
     if arch == "x86_64":
-        return ops.endswith(("%rsp", "%esp")) or mn.startswith(("push", "pop"))
-    first = ops.split(",")[0]
-    return first in ("sp", "sp!") or "sp!" in ops or bool(re.search(r"\[sp(,[^\]]*)?\]!|\[sp\],#", ops)) \
-        or (arch == "arm" and mn.startswith(("push", "pop", "vpush", "vpop")))
+        if mn.startswith(("push", "pop", "leave", "enter")) or (mn.startswith("xchg") and "%rsp" in ops):
+            return True
+        return ops.endswith(("%rsp", "%esp")) and not NO_DEST[arch].fullmatch(mn)
+    if "sp!" in ops or re.search(r"\[sp(,[^\]]*)?\]!|\[sp\],", ops) or mn.startswith(("cm.push", "cm.pop")):
+        return True  # base-register writeback, or a RISC-V Zcmp push/pop
+    return ops.split(",")[0] == "sp" and not NO_DEST[arch].fullmatch(mn)
 
 
 def releases_sp(arch, mn, ops) -> bool:
@@ -600,9 +678,9 @@ def releases_sp(arch, mn, ops) -> bool:
     return mn.startswith("add") and bool(re.match(r"sp,(sp,)?#\w+$", ops))
 
 
-def stack_bound(edges, indirect, sizes, roots, derived=None):
+def stack_bound(edges, indirect, sizes, roots, derived, body):
     memo, cycles, unknown = {}, set(), set()
-    sizes = {**(derived or {}), **sizes}
+    sizes = {**derived, **sizes}
 
     def walk(f, path):
         if f in path:
@@ -612,6 +690,8 @@ def stack_bound(edges, indirect, sizes, roots, derived=None):
             return memo[f]
         if f not in sizes:
             unknown.add(f"{f} (no .stack_sizes record)")
+        if not body.get(f):
+            unknown.add(f"{f} (no disassembled instructions)")
         if f in indirect:
             unknown.add(f"{f} (indirect or unresolved transfer)")
         best = 0
@@ -674,7 +754,7 @@ RUNTIME = r"""#![no_std]
 //! Harness-generated {kind} root (outside the production crate's forbid(unsafe_code) boundary).
 #[allow(unused_imports)]
 use {crate_name} as _;
-mod {module};
+{lint}mod {module};
 #[panic_handler]
 fn uvh_panic(_: &core::panic::PanicInfo) -> ! {{
     loop {{}}
@@ -687,6 +767,7 @@ pub extern "C" fn {entry}() {{
 }}
 """
 SMOKE_BODY = r"""
+mod uvh_rt {
 fn semi(op: u32, arg: usize) {
     unsafe { SEMI(op, arg) }
 }
@@ -708,15 +789,17 @@ fn num(mut n: u32) {
     put(&d[i..10]);
 }
 #[no_mangle]
-pub extern "C" fn uvh_main() -> ! {
+extern "C" fn uvh_main() -> ! {
     let (mut pass, mut fail) = (0u32, 0u32);
-    smoke::uvh_smoke(&mut |name: &'static str, ok: bool| {
+    super::smoke::uvh_smoke(&mut |name: &'static str, ok: bool| {
         if ok { pass += 1 } else { fail += 1; put(b"UVH_SMOKE_FAIL "); put(name.as_bytes()); put(b"\n"); }
     });
     put(b"UVH_SMOKE target=__TARGET__ passed="); num(pass); put(b" failed="); num(fail);
     put(b" evidence=QEMU_EMULATED_ONLY\n");
     semi(0x18, if fail == 0 && pass > 0 { 0x20026 } else { 0x20023 });
     loop {}
+}
+__SEMI__
 }
 """
 SEMI = {
@@ -759,8 +842,11 @@ def build_image(rustc, triple, crate, rlib, module_src, module, kind, out_dir, l
     if kind == "audit":
         body = AUDIT_BODY.format(entry="_start" if link == "bare" else "uvh_entry")
     else:
-        body = SMOKE_BODY.replace("__TARGET__", triple) + SEMI[arch]
-    (out_dir / "root.rs").write_text(RUNTIME.format(kind=kind, crate_name=crate, module=module, body=body),
+        body = SMOKE_BODY.replace("__TARGET__", triple).replace("__SEMI__", SEMI[arch])
+    # smoke.rs reports only through its callback: no unsafe code, and uvh_rt's functions are private. A
+    # probe.rs may use #[no_mangle], which that lint denies; it is audited as machine code instead.
+    lint = "#[forbid(unsafe_code)]\n" if kind == "smoke" else ""
+    (out_dir / "root.rs").write_text(RUNTIME.format(kind=kind, crate_name=crate, module=module, body=body, lint=lint),
                                      encoding="utf-8")
     flags = [*PROFILE, "--target", triple, *STACK_FLAG, "--extern", f"{crate}={rlib}", "-L", str(rlib.parent),
              *extra_flags]
@@ -779,12 +865,35 @@ def build_image(rustc, triple, crate, rlib, module_src, module, kind, out_dir, l
 BUILD_ENV = U.base_env(RUSTC_BOOTSTRAP=1)
 
 
+SMOKE_LINE = re.compile(r"^UVH_SMOKE target=(\S+) passed=(\d+) failed=(\d+) evidence=QEMU_EMULATED_ONLY$", re.M)
+
+
+def smoke_summary(output: str):
+    """The match of the one UVH_SMOKE summary line, or None when there is not exactly one or when any
+    UVH_SMOKE_FAIL was printed (whatever the summary claims)."""
+    hits = list(SMOKE_LINE.finditer(output.replace("\r\n", "\n")))
+    return hits[0] if len(hits) == 1 and output.count("UVH_SMOKE target=") == 1 and "UVH_SMOKE_FAIL" not in output else None
+
+
+def dep_lint(dsrc: Path, audited_binding: bool) -> list:
+    """-F unsafe_code, except for a dependency of an audited binding that is itself classified as one."""
+    try:
+        doc = tomllib.loads((dsrc.parent.parent / "Cargo.toml").read_text(encoding="utf-8"))
+        cls = doc["package"]["metadata"]["up-verify-harness"]["classification"]
+    except (OSError, ValueError, KeyError, TypeError):
+        cls = None
+    return ["-D", "unsafe_op_in_unsafe_fn"] if audited_binding and cls == "audited-binding" else ["-F", "unsafe_code"]
+
+
 def first_line(argv) -> str:
     rc, out = U.run(argv)
     return out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else f"unavailable (exit {rc})"
 
 
 def cmd_audit(a) -> int:
+    if len(set(a.target)) != len(a.target):
+        raise SystemExit(f"UVH FAIL: --target given twice: {a.target}")
+    probe, smoke_rs = U.checked_path(a.probe), U.checked_path(a.smoke) if a.smoke else None
     rc_ = U.Receipt("check-target-elf", a.receipt, crate_dir=a.crate_dir, probe=a.probe, smoke=a.smoke,
                     targets=a.target, stack_budget=a.stack_budget, audited_binding=a.audited_binding)
     crate_dir = U.checked_path(a.crate_dir)
@@ -795,18 +904,25 @@ def cmd_audit(a) -> int:
     rc_.data["inputs"]["deps"] = U.dep_records(deps)  # ordered JSON array: Receipt.finish sorts object keys
     rc_.data["inputs"]["crate_dir"] = str(crate_dir)
     rc_.data["inputs"]["crate_tree_sha256"] = U.tree_sha256(crate_dir)
-    rc_.data["inputs"]["probe_sha256"] = U.sha256_file(a.probe)
-    pins = U.load_json(U.HARNESS / "registry" / "TOOLCHAIN_PINS.json")
+    rc_.data["inputs"]["probe_sha256"] = U.sha256_file(probe)
+    rc_.data["inputs"]["smoke_sha256"] = U.sha256_file(smoke_rs) if smoke_rs else None
+    pins = U.toolchain_pins()
     objdump_v = first_line([OBJDUMP, "--version"])
     rc_.data["toolchain"] = {"rustc": U.run([rustc, "-Vv"])[1].strip(), "objdump": objdump_v,
                              "readelf": first_line([READELF, "--version"]),
                              "stack_sizes_flag": " ".join(STACK_FLAG) + " (RUSTC_BOOTSTRAP=1, scoped to ELF builds)",
                              "profile": " ".join(PROFILE), "crate_lint": "-F unsafe_code" if not a.audited_binding else
-                             "audited-binding: unsafe_code not forbidden for this crate"}
+                             "audited-binding: unsafe_code not forbidden for this crate",
+                             "dep_lints": {n: " ".join(dep_lint(p, a.audited_binding)) for n, p in deps},
+                             "executables": {"rustc": U.tool_record(rustc, manager="rustup"),
+                                             **{t: U.tool_record(t) for t in (OBJDUMP, READELF, NM)}}}
+    why = U.rustc_pin_problem(rustc)
+    rc_.check("toolchain.rustc_pin", not why, why or "rustc -Vv reports the pinned stable release and commit")
     rc_.check("toolchain.llvm_pin", f"LLVM version {pins['llvm_tools']['major']}." in objdump_v, f"{OBJDUMP}: {objdump_v}")
     if a.qemu:
         qv = {q: first_line([q, "--version"]) for q in pins["qemu"]["systems"]}
         rc_.data["toolchain"]["qemu"] = qv
+        rc_.data["toolchain"]["executables"].update({q: U.tool_record(q) for q in qv})
         rc_.check("toolchain.qemu_pin", all(f"version {pins['qemu']['version']} " in v for v in qv.values()),
                   f"pinned QEMU {pins['qemu']['version']}: {qv}")
     results = {}
@@ -823,9 +939,9 @@ def cmd_audit(a) -> int:
         ext, dep_rc, dep_out, libdir = [], 0, "", ["-L", f"dependency={tdir}"]
         for dname, dsrc in deps:  # reviewed trusted safety deps, declared order, each seeing the earlier ones
             drlib = tdir / f"lib{dname}.rlib"
-            dep_rc, dep_out = U.run([rustc, *PROFILE, "--target", triple, *STACK_FLAG, "-F", "unsafe_code", "--crate-type",
-                                     "rlib", "--crate-name", dname, *ext, *libdir, str(dsrc), "-o", str(drlib)], log=log,
-                                    env=BUILD_ENV)
+            dep_rc, dep_out = U.run([rustc, *PROFILE, "--target", triple, *STACK_FLAG, *dep_lint(dsrc, a.audited_binding),
+                                     "--crate-type", "rlib", "--crate-name", dname, *ext, *libdir, str(dsrc), "-o",
+                                     str(drlib)], log=log, env=BUILD_ENV)
             if dep_rc:
                 dep_out = f"{dname}: {dep_out}"
                 break
@@ -849,32 +965,30 @@ def cmd_audit(a) -> int:
         rc_.check(f"{triple}.objects_zero_trap_zero_panic", not v_obj and bool(objs),
                   f"{len(objs)} object(s), {stats.get('instructions', 0)} rows; " + "; ".join(f"{c}: {d}" for c, d in v_obj[:12]),
                   violations=len(v_obj))
-        image = build_image(rustc, triple, cname, rlib, Path(a.probe), "probe", "audit", tdir / "audit", log, rc_, ext)
+        image = build_image(rustc, triple, cname, rlib, probe, "probe", "audit", tdir / "audit", log, rc_, ext)
         if image is None:
             continue
         lstats, v_img = {}, []
         _arch, sections, funcs = scan_file(image, True, tdir / "linked.dis", lstats, v_img)
-        undef = re.findall(r"^\s+U (\S+)", U.run(["llvm-nm-21", "-u", str(image)])[1] if shutil.which("llvm-nm-21")
-                           else U.run(["nm", "-u", str(image)])[1], re.M)
-        bad_undef = [s for s in undef if link == "bare" or s.split("@")[0] not in ("memcpy", "memmove", "memset", "memcmp", "bcmp")]
+        nm_rc, nm_out = U.run([NM, "-u", str(image)], log=log)
+        undef = re.findall(r"^\s+([Uwv]) (\S+)", nm_out, re.M)
+        # a weak undefined symbol resolves to address 0 on bare metal; the host loader may supply it
+        bad_undef = [s for k, s in undef if link == "bare"
+                     or (k == "U" and s.split("@")[0] not in ("memcpy", "memmove", "memset", "memcmp", "bcmp"))]
         rc_.check(f"{triple}.linked_image_zero_trap_zero_panic", not v_img and bool(sections),
                   f"{lstats.get('instructions', 0)} rows, padding_runs={lstats.get('padding_runs', 0)} "
                   f"padding_bytes={lstats.get('padding_bytes', 0)}; " + "; ".join(f"{c}: {d}" for c, d in v_img[:12]),
                   violations=len(v_img))
-        rc_.check(f"{triple}.linked_image_undefined_symbols", not bad_undef, f"undefined: {undef}")
+        rc_.check(f"{triple}.linked_image_undefined_symbols", nm_rc == 0 and not bad_undef,
+                  f"undefined: {[s for k, s in undef if k == 'U']} weak: {[s for k, s in undef if k != 'U']}"
+                  + (f"; {NM} failed (exit {nm_rc})" if nm_rc else ""))
         sizes = read_stack_sizes(image, log)
         rc_.check(f"{triple}.stack_sizes_section", bool(sizes), f"{len(sizes or {})} functions with .stack_sizes "
                   f"records{'' if sizes is not None else ' (llvm-readelf failed)'}")
         sizes = sizes or {}
-        edges, indirect, body = call_graph(arch, sections or {}, funcs or {})
-        # Only the precompiled compiler-builtins memory family may lack a record; its frame is derived from
-        # the prologue when every stack-pointer write is recognised. Any other missing frame stays unknown.
-        derived = {f: fr for f, rows in body.items() if f not in sizes and f not in indirect and MEM_BUILTIN.match(f)
-                   and (fr := leaf_frame(arch, rows)) is not None}
         entry = "_start" if link == "bare" else "uvh_entry"
-        bounds, cycles, unknown = stack_bound(edges, indirect, sizes, [entry], derived)
+        worst, cycles, unknown, derived = stack_analysis(arch, sections or {}, funcs or {}, sizes, entry)
         rc_.check(f"{triple}.call_graph_no_recursion", not cycles, f"cycles: {cycles}")
-        worst = bounds.get(entry)
         detail = f"worst-case stack from {entry} = {worst} bytes; unknown: {unknown}; cycles: {cycles}"
         if a.stack_budget is not None and link == "bare":
             rc_.check(f"{triple}.stack_budget", not unknown and not cycles and worst is not None and worst <= a.stack_budget,
@@ -893,12 +1007,12 @@ def cmd_audit(a) -> int:
             elif not a.smoke:
                 rc_.check(f"{triple}.qemu_smoke", False, "--qemu requires --smoke <smoke.rs>")
             else:
-                smoke = build_image(rustc, triple, cname, rlib, Path(a.smoke), "smoke", "smoke", tdir / "smoke", log, rc_, ext)
+                smoke = build_image(rustc, triple, cname, rlib, smoke_rs, "smoke", "smoke", tdir / "smoke", log, rc_, ext)
                 if smoke is not None:
                     argv = [*qemu, "-display", "none", "-monitor", "none", "-serial", "null",
                             "-semihosting-config", "enable=on,target=native", "-kernel", str(smoke)]
                     q_rc, q_out = U.run(argv, log=tdir / "qemu.log", timeout=120)
-                    m = re.search(r"UVH_SMOKE target=(\S+) passed=(\d+) failed=(\d+) evidence=QEMU_EMULATED_ONLY", q_out)
+                    m = smoke_summary(q_out)
                     ok = q_rc == 0 and m is not None and m.group(1) == triple and int(m.group(3)) == 0 and int(m.group(2)) > 0
                     rc_.check(f"{triple}.qemu_smoke", ok, f"rc={q_rc} {q_out.strip()[-400:]}",
                               evidence_class="QEMU_EMULATED_ONLY", qemu=" ".join(argv[:3]),
@@ -927,19 +1041,20 @@ def cmd_scan(a) -> int:
 
 
 def cmd_scan_listing(a) -> int:
+    if a.stack_root and not a.stack_sizes:
+        raise SystemExit("UVH FAIL: --stack-root needs --stack-sizes <file>")
     rc_ = U.Receipt("check-target-elf", a.receipt, listing=a.listing)
     stats, v = {}, []
     sections, funcs = audit_listing(a.arch, Path(a.listing).read_text(), Path(a.symbols).read_text(), a.linked,
                                     Path(a.listing).name, v, stats)
+    if not stats.get("instructions") and not v:
+        v.append(("missing_disassembly", "the listing holds no instruction"))
     rc_.check("scan_listing", not v, "; ".join(f"{c}: {d}" for c, d in v[:12]), classes=sorted({c for c, _ in v}))
     if a.stack_root:  # the same call-graph / stack-bound path as `audit`, on a given listing
         sizes = {n: int(b) for n, _, b in (l.rpartition("\t") for l in Path(a.stack_sizes).read_text().splitlines() if l)}
-        edges, indirect, body = call_graph(a.arch, sections, funcs)
-        derived = {f: fr for f, rows in body.items() if f not in sizes and f not in indirect and MEM_BUILTIN.match(f)
-                   and (fr := leaf_frame(a.arch, rows)) is not None}
-        bounds, cycles, unknown = stack_bound(edges, indirect, sizes, [a.stack_root], derived)
-        rc_.check("stack_bound", not cycles and not unknown and bounds.get(a.stack_root) is not None,
-                  f"worst={bounds.get(a.stack_root)} cycles={cycles} unknown={unknown} derived={derived}")
+        worst, cycles, unknown, derived = stack_analysis(a.arch, sections, funcs, sizes, a.stack_root)
+        rc_.check("stack_bound", not cycles and not unknown and worst is not None,
+                  f"worst={worst} cycles={cycles} unknown={unknown} derived={derived}")
     return rc_.finish(HOST_VERIFICATION_PASS=not rc_.failed, PRODUCT_QUALIFICATION_PASS=False)
 
 
