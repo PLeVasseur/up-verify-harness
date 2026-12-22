@@ -1,0 +1,19 @@
+{
+  "schema": "up-verify-harness-spec-pin-v1",
+  "repository": "up-spec-lean4",
+  "authoritative": {
+    "commit": "695061f85c74c347e10ea158906f6d5efc818c8a",
+    "checkout": "up-spec-lean4-work-v1",
+    "lake_manifest_packages": [],
+    "scope": "Every G10 run that verifies a frozen spec checkout (run_g10_oracle.sh --mode slice, and --mode synthetic-smoke when --frozen-spec is supplied) requires HEAD == this commit."
+  },
+  "frozen_baseline_legacy": {
+    "commit": "7dc6a17dc39aadb85cccba660d90d0b6353d560f",
+    "scope": "Historical Bootstrap R3 template-smoke baseline ONLY. Never accepted by run_g10_oracle.sh in any mode; recorded so archived R3 evidence remains interpretable."
+  },
+  "next_pin": {
+    "tag": "v0.7.0",
+    "status": "PENDING_GATE_2_SEAL",
+    "rule": "Replace authoritative.commit in a reviewed harness commit once Gate 2 seals; never run two authoritative pins side by side."
+  }
+}
