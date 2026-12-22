@@ -140,6 +140,7 @@ def verify_spec_files(spec_checkout, root) -> dict:
 
 
 _DEFAULT_DIR = (".", "./", "")
+_PACKAGES = ".lake/packages"
 
 
 def _claims_spec(pattern) -> bool:
@@ -149,30 +150,74 @@ def _claims_spec(pattern) -> bool:
     return base == "" or base.split(".")[0] == "UPProtocol"
 
 
-def lake_redirects(pdir) -> list[str]:
-    """A02 Lake binding, shared by check-proofs and check-oracle: every way a Lake build of `pdir`
-    could compile UPProtocol* from files other than the blob-verified `pdir/UPProtocol{.lean,/**}`.
-    Only a lakefile.toml is accepted; no package, lean_lib or lean_exe may set a srcDir; every
-    lean_lib/lean_exe is inspected whatever its name, and the only entry whose name, roots, globs or
-    root may claim UPProtocol* is a bare `[[lean_lib]] name = "UPProtocol"` (no other keys); no
-    required path package or fetched dependency may ship UPProtocol sources. [] means bound."""
+def lake_toml(pdir):
+    """The parsed root `lakefile.toml` of `pdir` (tomllib, so `[[require]]`, `[[ require ]]`,
+    `require = [...]` and `"require" = [...]` all decode alike), or None when it is absent,
+    unreadable or invalid, or a `lakefile.lean` is present."""
     import tomllib
     pdir = Path(pdir)
     if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
-        return ["only a lakefile.toml (no lakefile.lean) is accepted, so the UPProtocol origin is reviewable"]
+        return None
     try:
-        cfg = tomllib.loads((pdir / "lakefile.toml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        return [f"lakefile.toml is unreadable: {exc}"]
+        return tomllib.loads((pdir / "lakefile.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+
+
+def _entries(value) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+def _spec_named(root: Path) -> list[str]:
+    """Every path below `root` (symlinks not followed) whose name is `UPProtocol` or
+    `UPProtocol.<ext>`: a source, directory or build artifact that could supply UPProtocol*."""
+    hits = []
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        for n in (*dirs, *files):
+            if n == "UPProtocol" or n.startswith("UPProtocol."):
+                hits.append((Path(cur) / n).relative_to(root).as_posix())
+    return sorted(hits)
+
+
+def lake_redirects(pdir, trusted=()) -> list[str]:
+    """A02 Lake binding, shared by check-proofs and check-oracle: every way a Lake build of `pdir`
+    could compile UPProtocol* from files other than the blob-verified `pdir/UPProtocol{.lean,/**}`.
+    [] means bound.
+
+    Root package: only a lakefile.toml is accepted; it declares exactly one `[[lean_lib]] name =
+    "UPProtocol"` and that entry is bare (Lake 5.0.0 resolves a module in the root package first,
+    and a second provider then fails the build as ambiguous); no package, lean_lib or lean_exe sets
+    a srcDir; every lean_lib/lean_exe is inspected whatever its name, and only the bare UPProtocol
+    lib may claim UPProtocol* through its name, roots, globs or root; packagesDir is the default.
+
+    Dependencies (the parsed `require` entries of every lakefile.toml in the closure, the packages
+    of lake-manifest.json, and every directory below .lake/packages), followed recursively: each
+    must be staged (an unavailable dependency could be fetched later); no dependency tree may hold
+    anything named UPProtocol or UPProtocol.* at any depth (so a dependency srcDir cannot hide it);
+    and a dependency must itself be a lakefile.toml package whose srcDirs stay inside it, with no
+    symlinks, UNLESS it lies inside one of the `trusted` directories that the caller staged from
+    the pinned toolchain cache (Aeneas backend, prebuilt mathlib packages), whose lakefile.lean
+    configurations are harness inputs rather than slice inputs (still scanned for UPProtocol)."""
+    pdir = Path(pdir)
+    trusted = [Path(t).resolve() for t in trusted]
+    if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
+        return ["only a lakefile.toml (no lakefile.lean) is accepted, so the UPProtocol origin is reviewable"]
+    cfg = lake_toml(pdir)
+    if cfg is None:
+        return ["lakefile.toml is unreadable or invalid TOML"]
     out = []
     if str(cfg.get("srcDir", ".")) not in _DEFAULT_DIR:
         out.append(f"package srcDir={cfg['srcDir']!r}")
+    if str(cfg.get("packagesDir", _PACKAGES)).rstrip("/") != _PACKAGES:
+        out.append(f"package packagesDir={cfg['packagesDir']!r} (only the default {_PACKAGES} is accepted)")
+    spec_libs = []
     for kind in ("lean_lib", "lean_exe"):
-        entries = cfg.get(kind, [])
-        for e in entries if isinstance(entries, list) else [entries]:
+        for e in _entries(cfg.get(kind, [])):
             if not isinstance(e, dict) or not isinstance(e.get("name"), str):
                 out.append(f"{kind} entry is not a named table: {e!r}")
                 continue
+            if kind == "lean_lib" and e["name"] == "UPProtocol":
+                spec_libs.append(e)
             if "srcDir" in e and str(e["srcDir"]) not in _DEFAULT_DIR:
                 out.append(f"{kind} {e['name']} redirects its sources: srcDir={e['srcDir']!r}")
             if kind == "lean_lib":
@@ -188,18 +233,124 @@ def lake_redirects(pdir) -> list[str]:
             if claims and not (kind == "lean_lib" and e == {"name": "UPProtocol"}):
                 out.append(f"{kind} {e['name']} claims {claims} with {sorted(set(e) - {'name'}) or 'its name'}; "
                            f"only a bare lean_lib UPProtocol may own UPProtocol*: {e!r}")
-    reqs = cfg.get("require", [])
-    for req in reqs if isinstance(reqs, list) else [reqs]:
-        if isinstance(req, dict) and isinstance(req.get("path"), str):
-            d = pdir / req["path"]
-            if (d / "UPProtocol").exists() or (d / "UPProtocol.lean").exists():
-                out.append(f"required path package {req.get('name')} ({req['path']}) ships UPProtocol sources")
+    if len(spec_libs) != 1 or spec_libs[0] != {"name": "UPProtocol"}:
+        out.append(f"the root lakefile.toml must declare exactly one bare [[lean_lib]] name = \"UPProtocol\" "
+                   f"(found {len(spec_libs)}: {spec_libs!r}), so the staged pinned copy is the module provider")
+    pkgs = pdir / _PACKAGES
+    todo = []  # (label, directory)
+    for req in _entries(cfg.get("require", [])):
+        todo += _require_dirs(pdir, pkgs, req, "root", out)
     man = pdir / "lake-manifest.json"
-    for pkg in load_json(man).get("packages", []) if man.is_file() else []:
-        d = (pdir / pkg["dir"]) if pkg.get("type") == "path" else pdir / ".lake" / "packages" / pkg.get("name", "")
-        if (d / "UPProtocol").exists() or (d / "UPProtocol.lean").exists():
-            out.append(f"dependency package {pkg.get('name')} ships UPProtocol sources")
+    try:
+        mdoc = load_json(man) if man.is_file() else {}
+    except (OSError, ValueError) as exc:
+        mdoc = {}
+        out.append(f"lake-manifest.json is unreadable: {exc}")
+    if str(mdoc.get("packagesDir", _PACKAGES)).rstrip("/") != _PACKAGES:
+        out.append(f"lake-manifest.json packagesDir={mdoc.get('packagesDir')!r} (only {_PACKAGES} is accepted)")
+    for pkg in _entries(mdoc.get("packages", [])):
+        if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
+            out.append(f"lake-manifest.json package is not a named table: {pkg!r}")
+            continue
+        d = pdir / str(pkg.get("dir", "")) if pkg.get("type") == "path" else pkgs / pkg["name"] / str(pkg.get("subDir") or "")
+        todo.append((f"manifest package {pkg['name']}", d))
+    if pkgs.is_dir():
+        todo += [(f"staged package {d.name}", d) for d in sorted(pkgs.iterdir())]
+    seen = set()
+    while todo:
+        label, d = todo.pop(0)
+        if not d.is_dir():
+            out.append(f"{label}: dependency directory {d} is not staged (an unavailable dependency could be "
+                       f"fetched at build time)")
+            continue
+        rd = d.resolve()
+        if rd in seen:
+            continue
+        seen.add(rd)
+        if spec := _spec_named(rd):
+            out.append(f"{label} ({d}) ships UPProtocol sources or artifacts: {spec[:4]}")
+        if any(rd == t or rd.is_relative_to(t) for t in trusted):
+            continue  # harness-staged pinned toolchain package: scanned above, configuration not slice-supplied
+        if (rd / "lakefile.lean").exists() or not (rd / "lakefile.toml").is_file():
+            out.append(f"{label} ({d}): a slice-supplied dependency must be a lakefile.toml package "
+                       f"(lakefile.lean is not reviewable)")
+            continue
+        links = [p for p in rd.rglob("*") if p.is_symlink()]
+        if links:
+            out.append(f"{label} ({d}) contains symlinks: {[p.relative_to(rd).as_posix() for p in links[:4]]}")
+        dcfg = lake_toml(rd)
+        if dcfg is None:
+            out.append(f"{label} ({d}): lakefile.toml is unreadable or invalid TOML")
+            continue
+        for e in [dcfg] + [x for k in ("lean_lib", "lean_exe") for x in _entries(dcfg.get(k, []))]:
+            if isinstance(e, dict) and "srcDir" in e and not (rd / str(e["srcDir"])).resolve().is_relative_to(rd):
+                out.append(f"{label} ({d}): srcDir={e['srcDir']!r} escapes the dependency")
+        for req in _entries(dcfg.get("require", [])):
+            todo += _require_dirs(rd, pkgs, req, label, out)
     return out
+
+
+def _require_dirs(base: Path, pkgs: Path, req, owner: str, out: list) -> list:
+    """Directory a parsed `require` entry resolves to: a `path`/`source = {type = "path", dir}`
+    package relative to the requiring package, else the fetched copy in the root packagesDir."""
+    if not isinstance(req, dict) or not isinstance(req.get("name"), str):
+        out.append(f"{owner} require entry is not a named table: {req!r}")
+        return []
+    src = req.get("source") if isinstance(req.get("source"), dict) else {}
+    if isinstance(req.get("path"), str):
+        return [(f"{owner} requires {req['name']} (path)", base / req["path"])]
+    if src.get("type") == "path" and isinstance(src.get("dir"), str):
+        return [(f"{owner} requires {req['name']} (source path)", base / src["dir"])]
+    sub = req.get("subDir") or src.get("subDir") or ""
+    return [(f"{owner} requires {req['name']} (fetched)", pkgs / req["name"] / str(sub))]
+
+
+_LEAN_IDENT = re.compile(r"[A-Za-z_\u00ab][\w.'!?\u00ab\u00bb]*")
+_HEADER_WORDS = ("import", "module", "prelude", "public", "private", "meta")
+
+
+def lean_header_imports(text: str):
+    """Modules named by the import header of a Lean source, read with a comment-aware lexer: line
+    comments, nested `/- ... -/` block comments (doc comments included) and whitespace are skipped,
+    `module`/`prelude` and `public`/`private`/`meta` modifiers and `import all` are understood, each
+    `import` names exactly one module (the Lean 4.36 grammar), and the header ends at the first other
+    token, so a commented-out import, a string literal or any later text can never count.
+    Returns (modules, problem); an unterminated block comment is a problem (ambiguous input)."""
+    i, n, mods, state = 0, len(text), [], "start"
+    while True:
+        while i < n:
+            if text[i].isspace():
+                i += 1
+            elif text.startswith("--", i):
+                j = text.find("\n", i)
+                i = n if j < 0 else j + 1
+            elif text.startswith("/-", i):
+                depth, i = 1, i + 2
+                while i < n and depth:
+                    if text.startswith("/-", i):
+                        depth, i = depth + 1, i + 2
+                    elif text.startswith("-/", i):
+                        depth, i = depth - 1, i + 2
+                    else:
+                        i += 1
+                if depth:
+                    return mods, "unterminated /- block comment in the import header"
+            else:
+                break
+        m = _LEAN_IDENT.match(text, i)
+        word = m.group(0) if m else None
+        if state == "import" and word == "all":
+            state = "all"
+        elif state in ("import", "all"):
+            if word is None or word in _HEADER_WORDS:
+                return mods, f"`import` is not followed by a module name (at offset {i})"
+            mods.append(word.replace("\u00ab", "").replace("\u00bb", ""))
+            state = "start"
+        elif word in _HEADER_WORDS:
+            state = "import" if word == "import" else "start"
+        else:
+            return mods, None  # the first other token ends the header
+        i = m.end()
 
 
 def has_workspace_inheritance(doc) -> bool:

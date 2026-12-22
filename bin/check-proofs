@@ -25,17 +25,23 @@ stage_lake_deps.py and check_lake_lockstep.py.)
 5. A02         read-only up-spec-lean4: the checkout HEAD is the registry/SPEC_PIN.json commit,
                the root UPProtocol.lean (if staged) and every staged UPProtocol/** file has the
                pinned Git blob id, the Lake config cannot redirect UPProtocol (shared
-               uvh_common.lake_redirects: lakefile.toml only, no srcDir on the package or any
-               lean_lib/lean_exe, only a bare `name = "UPProtocol"` lib may claim UPProtocol*
-               through its name/roots/globs/root, no dependency ships UPProtocol), and every
-               loaded UPProtocol.* module is in that blob-verified set (shared with check-oracle).
+               uvh_common.lake_redirects: lakefile.toml only, exactly one bare root
+               `[[lean_lib]] name = "UPProtocol"`, no srcDir on the package or any lean_lib/lean_exe,
+               only that lib may claim UPProtocol* through its name/roots/globs/root, and the
+               parsed `require` closure (path, source and fetched packages, lake-manifest.json,
+               .lake/packages, recursively) is staged and ships nothing named UPProtocol at any depth;
+               a slice-supplied dependency must be a lakefile.toml package with contained srcDirs,
+               while the Aeneas backend and prebuilt packages this run staged from the pinned
+               toolchain cache may keep their lakefile.lean), and every loaded UPProtocol.* module is
+               in that blob-verified set (shared with check-oracle).
 6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh` on the
                release root and the witness module; the build must not rewrite lake-manifest.json.
 7. kernel      out-of-process sweep (`lake env lean --run`, importModules loadExts:=false):
                0 sorryAx / custom axioms in every transitive closure (local prefixes include the
                witness module, and every obligation/witness closure is walked explicitly),
                0 axiom/opaque/unsafe/partial declarations in local and spec modules.
-8. A01         per obligation {theorem, function, spec, witness}: `function` is a definition in the
+8. A01         --generated-dir is a single identifier (no '.', '/', '..'); per obligation
+               {theorem, function, spec, witness}: `function` is a definition in the
                byte-verified `<generated-dir>.Funs` module (nowhere else) and `spec` a declaration in a blob-verified UPProtocol.Spec
                module (function != spec); the STATEMENT mentions both; its conclusion is not
                `a = a`, `a <-> a` or `True`; the witness is a closed theorem whose proof term is
@@ -220,6 +226,9 @@ def pretty_items(text: str, crate: str):
 
 
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_'!?]*(\.[A-Za-z_][A-Za-z0-9_'!?]*)*")
+# The generated directory is one path component AND one Lean name component, so the byte-verified
+# <proofs>/<D>/{Types,Funs}.lean, the hygiene exemption and the A01 module <D>.Funs are the same files.
+GEN_DIR = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def llbc_audit(rc, llbc: Path, pretty_rc: int, pretty: str, crate: str):
@@ -309,8 +318,10 @@ def import_closure(proofs: Path, roots) -> list[Path]:
         f = proofs / (mod.replace(".", "/") + ".lean")
         if f.is_file():
             files.append(f)
-            for line in IMPORT.findall(f.read_text(encoding="utf-8")):
+            text = f.read_text(encoding="utf-8")
+            for line in IMPORT.findall(text):
                 todo += [t for t in re.findall(r"[A-Za-z_][\w.']*", line.split("--")[0]) if t != "all"]
+            todo += U.lean_header_imports(text)[0]  # superset: also an import after a same-line comment
     return files
 
 
@@ -374,13 +385,17 @@ def main() -> int:
     if not (isinstance(rows, list) and all(isinstance(o, dict) and all(o.get(k) for k in ("theorem", "function", "witness"))
                                            for o in rows)):
         raise SystemExit("UVH FAIL: obligations must be a list of {theorem, function, spec, witness}")
-    names = [*sweep_mods, a.namespace, a.generated_dir] + [str(o[k]) for o in rows for k in ("theorem", "function", "spec", "witness") if o.get(k)]
+    names = [*sweep_mods, a.namespace] + [str(o[k]) for o in rows for k in ("theorem", "function", "spec", "witness") if o.get(k)]
     if not all(NAME.fullmatch(n) for n in names):  # pasted into the Lean driver: plain names only
         raise SystemExit(f"UVH FAIL: not a plain Lean name: {[n for n in names if not NAME.fullmatch(n)][:3]}")
     rc = U.Receipt("check-proofs", a.receipt, crate_dir=str(crate_dir), crate_tree_sha256=U.tree_sha256(crate_dir),
                    proofs_tree_sha256=U.tree_sha256(proofs), spec_pin=pin, namespace=a.namespace,
                    release_root=a.release_root, witness_module=wmod, obligations_sha256=U.sha256_file(a.obligations),
                    only=sorted(only) or None)
+    if not rc.check("a01.generated_dir_single_identifier", bool(GEN_DIR.fullmatch(a.generated_dir)),
+                    f"--generated-dir {a.generated_dir!r} must match {GEN_DIR.pattern} (no '.', '/' or '..'), so the "
+                    "byte-verified Types/Funs files, the hygiene exemption and the A01 module are one location"):
+        return rc.finish(partial=bool(only))
     tc = Path(a.aeneas_dir).resolve() if a.aeneas_dir else None
     charon, aeneas = (tc / "charon", tc / "aeneas") if tc else (None, None)
     rustup_home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
@@ -456,7 +471,9 @@ def main() -> int:
             r, out = U.run(["cp", "-a", Path(a.lean_packages).resolve(), lw / "proofs" / ".lake" / "packages"], log=log)
             rc.check("lean.stage_packages", r == 0, out.strip()[-200:])
         pdir = lw / "proofs"
-        redirects = U.lake_redirects(pdir)
+        # Trusted: only the directories this run staged itself from the pinned toolchain cache.
+        redirects = U.lake_redirects(pdir, trusted=[p for p in (lw / "tc" if tc else None,
+                                                                 pdir / ".lake" / "packages" if a.lean_packages else None) if p])
         rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects))
         man_before = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
         r, out = U.run(["lake", "--no-cache", "--wfail", "build", *sweep_mods], cwd=pdir, env=U.base_env(), log=log,

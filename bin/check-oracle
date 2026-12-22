@@ -20,10 +20,13 @@ The harness owns every step that decides credit:
             a divergence elsewhere earns no credit.
 * spec      A02 binding: the staged Lean project's UPProtocol modules must carry the pinned
             up-spec-lean4 blob ids (same verifier and SPEC_PIN as check-proofs), the project
-            declares no Lake `require`, it passes the same Lake redirect guard as check-proofs
-            (uvh_common.lake_redirects: no lakefile.lean, no srcDir anywhere, no other
-            lean_lib/lean_exe claiming UPProtocol*), and the import closure of the manifest's own
-            [[lean_exe]] root reaches >= 1 verified UPProtocol module and no unverified one.
+            declares no Lake `require` in any TOML spelling (read from the parsed lakefile.toml), it
+            passes the same Lake redirect guard as check-proofs (uvh_common.lake_redirects: no
+            lakefile.lean, exactly one bare lean_lib UPProtocol, no srcDir anywhere, no other
+            lean_lib/lean_exe claiming UPProtocol*, no dependency shipping UPProtocol), and the
+            import closure of the manifest's own [[lean_exe]] root, read from each module's import
+            header with a comment-aware lexer (no commented-out or string `import` counts), reaches
+            >= 1 verified UPProtocol module and no unverified one.
 * gate      PASS only when every required check above ran and passed; an omitted, empty or
             malformed section (`"mutant": {}`, `false`, `[]`, `""`) fails closed.
 
@@ -53,7 +56,6 @@ REQUIRED = ("manifest.schema", "spec.pinned_origin", "vectors.splitmix64_unique_
             "build.lean_runner", "a05.mutant_patch_applies_and_compiles", "provenance.distinct_harness_built_binaries",
             "runners.executed", "observations.complete_unique_ordered", "differential.rust_equals_lean",
             "coverage.required_branch_hits", "a05.mutant_divergence")
-IMPORT = re.compile(r"^\s*(?:public\s+|private\s+)?(?:meta\s+)?import\s+(?:all\s+)?(.+)$", re.M)
 SYSTEM_TOOLS = ("/bin/cat", "/usr/bin/cat", "/bin/sed", "/usr/bin/sed", "/usr/bin/tee", "/bin/echo", "/usr/bin/awk")
 
 
@@ -166,9 +168,10 @@ def manifest_problems(m: dict) -> list[str]:
     return p
 
 
-def import_closure(root: Path, mod: str) -> tuple[set, set]:
-    """Modules reachable from `mod` by source imports below `root`: (found, unresolved)."""
-    seen, todo, missing = set(), [mod], set()
+def import_closure(root: Path, mod: str) -> tuple[set, set, list]:
+    """Modules reachable from `mod` through the Lean import headers of sources below `root`, read with
+    the shared comment-aware lexer (uvh_common.lean_header_imports): (found, unresolved, problems)."""
+    seen, todo, missing, problems = set(), [mod], set(), []
     while todo:
         cur = todo.pop()
         if cur in seen:
@@ -178,9 +181,11 @@ def import_closure(root: Path, mod: str) -> tuple[set, set]:
         if not f.is_file():
             missing.add(cur)
             continue
-        for line in IMPORT.findall(f.read_text(encoding="utf-8")):
-            todo += re.findall(r"[A-Za-z_][\w.']*", line.split("--")[0])
-    return seen - missing, missing
+        mods, problem = U.lean_header_imports(f.read_text(encoding="utf-8"))
+        if problem:
+            problems.append(f"{f.relative_to(root)}: {problem}")
+        todo += mods
+    return seen - missing, missing, problems
 
 
 def exe_root(lean_dir: Path, exe: str):
@@ -202,10 +207,11 @@ def spec_origin(rc, spec, lean_dir: Path, exe: str) -> dict:
     root = exe_root(lean_dir, exe)
     if root is None:
         redirects.append(f"no unique [[lean_exe]] name = {exe!r} with a module root in lakefile.toml")
-    lake_text = "".join(f.read_text(encoding="utf-8") for f in lean_dir.glob("lakefile.*"))
-    requires = bool(re.search(r"^\s*(\[\[require\]\]|require\s)", lake_text, re.M)) or \
+    cfg = U.lake_toml(lean_dir)  # parsed TOML: every spelling of `require` decodes to the same key
+    requires = cfg is None or "require" in cfg or \
         bool((lean_dir / "lake-manifest.json").is_file() and U.load_json(lean_dir / "lake-manifest.json").get("packages"))
-    found, missing = import_closure(lean_dir, root) if root else (set(), set())
+    found, missing, lex = import_closure(lean_dir, root) if root else (set(), set(), [])
+    redirects += lex
     used = sorted(m for m in found | missing if m == "UPProtocol" or m.startswith("UPProtocol."))
     unverified = [m for m in used if m not in res["verified"]]
     ok = (res["head"] == res["pin"] and res["dirty"] is False and not res["bad"] and not requires
