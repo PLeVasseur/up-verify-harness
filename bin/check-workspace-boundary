@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Contributors to the Eclipse uProtocol Project
+# SPDX-License-Identifier: Apache-2.0
+"""check-workspace-boundary: Cargo workspace, edition and dependency-boundary audit.
+
+(Evolved from R2b bin/check_edition_isolation.py.) Facts come from `cargo metadata --locked
+--offline` and the manifests, never from source-token regexes: ordinary identifiers such as
+`cell` or an enum variant `Atomic` are not policy violations. Unsafe code, `std`, panics and
+`Drop` are enforced by `#![forbid(unsafe_code)]`/`#![no_std]`, rustc/clippy, the LLBC audit in
+check-proofs and the ELF audit in check-target-elf.
+
+Profiles (--profile):
+  pure-core        safety-core/ only (Edition 2021, no_std, forbid(unsafe_code), zero external deps)
+  dual-workspace   safety-core/ + shell/ (Edition 2024) [+ safety-bindings/]
+  shell-only       shell/ only (QM repositories: transports, tck, streamer shells)
+  audited-binding  safety-bindings/ [+ safety-core/]: audited unsafe, separately locked
+  bootstrap-only   metadata-only repository state: no Cargo manifest anywhere
+Every present workspace has its own Cargo.lock; there is never a top-level Cargo workspace.
+
+Usage: check-workspace-boundary --repo-root <dir> --profile <p> [--repo-role <role>]
+         [--trusted-dep <package>]... [--cargo <cargo>] [--receipt <out.json>]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import uvh_common as U  # noqa: E402
+
+WORKSPACES = {"safety-core": "2021", "safety-bindings": "2021", "shell": "2024"}
+PROFILE_WS = {  # profile -> (required, optional)
+    "pure-core": ({"safety-core"}, set()),
+    "dual-workspace": ({"safety-core", "shell"}, {"safety-bindings"}),
+    "shell-only": ({"shell"}, set()),
+    "audited-binding": ({"safety-bindings"}, {"safety-core"}),
+    "bootstrap-only": (set(), set()),
+}
+REQUIRED_CLIPPY = ("arithmetic_side_effects", "indexing_slicing", "unwrap_used", "expect_used", "panic")
+ADVISORY_CLIPPY = ("todo", "unimplemented", "unreachable")
+PROTOBUF_CRATES = re.compile(r"^(protobuf|protobuf-.*|prost|prost-.*|protoc|protoc-.*|rust-protobuf.*|pbjson.*)$")
+SKIP_DIRS = {"target", ".git", ".lake", "node_modules"}
+
+
+def strip_comments(src: str) -> str:
+    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    return re.sub(r"//[^\n]*", "", src)
+
+
+def inner_attrs(lib_rs: Path) -> set[str]:
+    text = strip_comments(lib_rs.read_text(encoding="utf-8"))
+    attrs = set()
+    for m in re.finditer(r"#!\[\s*([^\]]*?)\s*\]", text):
+        body = re.sub(r"\s+", "", m.group(1))
+        attrs.add(body)
+        if mm := re.fullmatch(r"(forbid|deny)\((.*)\)", body):
+            attrs.update(f"{mm.group(1)}({x})" for x in mm.group(2).split(",") if x)
+    return attrs
+
+
+def lint_level(member_toml: dict, ws_toml: dict, table: str, name: str):
+    lints = member_toml.get("lints", {})
+    if lints.get("workspace") is True:
+        lints = ws_toml.get("workspace", {}).get("lints", {})
+    val = lints.get(table, {}).get(name)
+    return val.get("level") if isinstance(val, dict) else val
+
+
+def metadata(cargo: str, ws: Path, log: Path):
+    rc, out = U.run([cargo, "metadata", "--format-version", "1", "--locked", "--offline"],
+                    cwd=ws, env=U.base_env(), log=log)
+    if rc:
+        return None, out.strip().splitlines()[-1:] if out.strip() else ["cargo metadata failed"]
+    start = out.find("{")
+    return json.loads(out[start:out.rfind("}") + 1]), None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--repo-root", required=True)
+    ap.add_argument("--profile", required=True, choices=U.PROFILES)
+    ap.add_argument("--repo-role", default=None)
+    ap.add_argument("--trusted-dep", action="append", default=[])
+    ap.add_argument("--cargo", default="cargo")
+    ap.add_argument("--receipt", default=None)
+    ap.add_argument("--log", default=None)
+    a = ap.parse_args()
+    root = U.checked_path(a.repo_root)
+    log = Path(a.log) if a.log else None
+    rc = U.Receipt("check-workspace-boundary", a.receipt, repo_root=str(root), profile=a.profile,
+                   repo_role=a.repo_role, repo_tree_sha256=U.tree_sha256(root))
+    required, optional = PROFILE_WS[a.profile]
+    present = {w for w in WORKSPACES if (root / w / "Cargo.toml").is_file()}
+    rc.check("profile.required_workspaces", required <= present,
+             f"required={sorted(required)} present={sorted(present)}")
+    rc.check("profile.no_foreign_workspaces", present <= required | optional,
+             f"profile {a.profile} forbids {sorted(present - required - optional)}")
+    stray = []
+    for p in sorted(root.rglob("Cargo.toml")):
+        rel = p.relative_to(root)
+        if SKIP_DIRS & set(rel.parts):
+            continue
+        if not rel.parts[0] in present or len(rel.parts) == 1:
+            stray.append(rel.as_posix())
+    rc.check("layout.no_undeclared_cargo_manifests", not stray,
+             f"Cargo manifests outside the declared workspaces (incl. any top-level workspace): {stray}")
+    if a.profile == "bootstrap-only" or not present:
+        for cid in ("edition", "dependencies", "unsafe_policy"):
+            rc.not_applicable(cid, "bootstrap-only: no Cargo workspace exists")
+        return rc.finish()
+
+    metas, wt = {}, {}
+    for w in sorted(present):
+        ws = root / w
+        rc.check(f"{w}.separate_lockfile", (ws / "Cargo.lock").is_file() and not (ws / "Cargo.lock").is_symlink(),
+                 f"{w}/Cargo.lock must exist as its own file")
+        wt[w] = tomllib.loads((ws / "Cargo.toml").read_text(encoding="utf-8"))
+        rc.check(f"{w}.is_workspace_root", "workspace" in wt[w], f"{w}/Cargo.toml must declare [workspace]")
+        meta, err = metadata(a.cargo, ws, log)
+        if not rc.check(f"{w}.cargo_metadata_locked_offline", meta is not None, "; ".join(err or [])):
+            continue
+        rc.check(f"{w}.workspace_root", Path(meta["workspace_root"]).resolve() == ws.resolve(),
+                 meta["workspace_root"])
+        metas[w] = meta
+
+    up_core_ids, all_names = set(), {}
+    for w, meta in metas.items():
+        ws = (root / w).resolve()
+        members = set(meta["workspace_members"])
+        pkgs = {p["id"]: p for p in meta["packages"]}
+        want_ed = WORKSPACES[w]
+        rc.check(f"{w}.has_members", bool(members), f"{len(members)} member crate(s)")
+        for pid, pkg in sorted(pkgs.items()):
+            name, mpath = pkg["name"], Path(pkg["manifest_path"]).resolve()
+            all_names.setdefault(name, set()).add(w)
+            if name == "up-core":
+                up_core_ids.add(pkg["source"] or str(mpath))
+            if pid not in members:
+                local = pkg["source"] is None
+                if w in ("safety-core", "safety-bindings"):
+                    ok = name in a.trusted_dep or (local and w == "safety-bindings" and "safety-core" in mpath.parts)
+                    rc.check(f"{w}.dep.{name}", ok,
+                             f"{w} admits only workspace members and reviewed trusted safety deps "
+                             f"(source={pkg['source']}, manifest={mpath})")
+                if local and w == "safety-core" and not mpath.is_relative_to(ws):
+                    rc.check(f"{w}.direction.{name}", False, f"safety-core resolves an outside path crate {mpath}")
+                continue
+            mt = tomllib.loads(mpath.read_text(encoding="utf-8"))
+            eds = sorted({t["edition"] for t in pkg["targets"]})
+            rc.check(f"{w}.{name}.edition", eds == [want_ed], f"targets edition {eds}, required {want_ed}")
+            kinds = sorted({k for t in pkg["targets"] for k in t["kind"]})
+            if w != "shell":
+                rc.check(f"{w}.{name}.no_build_script_or_proc_macro",
+                         not {"custom-build", "proc-macro"} & set(kinds), f"target kinds {kinds}")
+                rc.check(f"{w}.{name}.rust_version", pkg.get("rust_version") == "1.88",
+                         f"rust-version={pkg.get('rust_version')!r} (MSRV is compiled by verify_slice.sh)")
+            for dep in pkg["dependencies"]:
+                dpath = Path(dep["path"]).resolve() if dep.get("path") else None
+                if w == "safety-core" and dpath and not dpath.is_relative_to(ws):
+                    rc.check(f"{w}.{name}.direction", False, f"safety-core -> outside edge {dep['name']} ({dpath})")
+                if w == "safety-bindings" and dpath and "shell" in dpath.relative_to(root).parts[:1]:
+                    rc.check(f"{w}.{name}.direction", False, f"safety-bindings -> shell edge {dep['name']}")
+                if w == "shell" and dpath and dpath.is_relative_to(root / "safety-core"):
+                    rc.check(f"shell.{name}.core_dep.{dep['name']}.no_default_features",
+                             dep.get("uses_default_features") is False,
+                             "shell -> safety-core path dependency must set default-features = false")
+            lib = next((Path(t["src_path"]) for t in pkg["targets"] if "lib" in t["kind"]), None)
+            attrs = inner_attrs(lib) if lib and lib.is_file() else set()
+            forbid_unsafe = "forbid(unsafe_code)" in attrs or lint_level(mt, wt[w], "rust", "unsafe_code") == "forbid"
+            if w == "safety-core":
+                rc.check(f"{w}.{name}.no_std", "no_std" in attrs, f"{lib}: #![no_std] required")
+                rc.check(f"{w}.{name}.forbid_unsafe_code", forbid_unsafe, "-F unsafe_code required")
+                missing = [c for c in REQUIRED_CLIPPY if lint_level(mt, wt[w], "clippy", c) not in ("deny", "forbid")]
+                rc.check(f"{w}.{name}.clippy_panic_family", not missing, f"clippy lints not denied: {missing}")
+                adv = [c for c in ADVISORY_CLIPPY if lint_level(mt, wt[w], "clippy", c) not in ("deny", "forbid")]
+                if adv:
+                    rc.check(f"{w}.{name}.clippy_advisory", "WARN",
+                             f"advisory: deny {adv} too (panics are still rejected at ELF level)")
+            elif w == "safety-bindings":
+                meta_cls = mt.get("package", {}).get("metadata", {}).get("up-verify-harness", {}).get("classification")
+                rc.check(f"{w}.{name}.audited_binding_classification", meta_cls == "audited-binding",
+                         "[package.metadata.up-verify-harness] classification = \"audited-binding\" required")
+                rc.check(f"{w}.{name}.no_std", "no_std" in attrs, f"{lib}: #![no_std] required")
+                rc.check(f"{w}.{name}.unsafe_op_in_unsafe_fn",
+                         "deny(unsafe_op_in_unsafe_fn)" in attrs or "forbid(unsafe_op_in_unsafe_fn)" in attrs
+                         or lint_level(mt, wt[w], "rust", "unsafe_op_in_unsafe_fn") in ("deny", "forbid"),
+                         "audited bindings deny unsafe_op_in_unsafe_fn")
+            elif w == "shell" and name == "up-rust":
+                rc.check("shell.up-rust.forbid_unsafe_code", forbid_unsafe,
+                         "the QM facade shell/crates/up-rust must forbid unsafe_code (-F unsafe_code)")
+        if w == "safety-core":
+            prof = wt[w].get("profile", {}).get("release", {})
+            rc.check("safety-core.release_profile",
+                     prof.get("opt-level") == 2 and prof.get("panic") == "abort" and prof.get("overflow-checks") is True,
+                     f"[profile.release] {prof} must set opt-level=2, panic=abort, overflow-checks=true")
+            if prof.get("codegen-units") != 1:
+                rc.check("safety-core.release_profile.codegen_units", "WARN",
+                         "advisory: codegen-units = 1 matches the Ferrocene profile flags")
+        # Resolve-level wire/protobuf boundary (Option A+C).
+        resolve = meta.get("resolve") or {"nodes": []}
+        by_id = {p["id"]: p["name"] for p in meta["packages"]}
+        nodes = {n["id"]: n for n in resolve["nodes"]}
+        core_ids = [i for i, n in by_id.items() if n == "up-core"]
+        closure, stack = set(), list(core_ids)
+        while stack:
+            i = stack.pop()
+            for d in nodes.get(i, {}).get("dependencies", []):
+                if d not in closure:
+                    closure.add(d)
+                    stack.append(d)
+        wires = sorted(by_id[i] for i in closure if by_id[i].startswith("up-wire") or PROTOBUF_CRATES.match(by_id[i]))
+        rc.check(f"{w}.up-core.no_wire_dependency", not wires, f"up-core dependency closure contains {wires}")
+
+    if a.repo_role == "up-rust":
+        pb = sorted(n for n in all_names if PROTOBUF_CRATES.match(n) or n.startswith("up-wire"))
+        rc.check("up-rust.zero_wire_and_protobuf_crates", not pb,
+                 f"up-rust never depends on wire repos or Protobuf crates: {pb}")
+    rc.check("up-core.single_resolved_identity", len(up_core_ids) <= 1,
+             f"{len(up_core_ids)} distinct up-core identities: {sorted(up_core_ids)}")
+    return rc.finish(workspaces=sorted(metas))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
