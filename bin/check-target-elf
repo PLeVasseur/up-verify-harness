@@ -29,8 +29,8 @@ BOTH the rlib objects and the linked image with llvm-objdump-21 / llvm-readelf-2
   (32-bit `__aeabi_[u]idiv[mod]`, `__[u]{div,mod}si3`, 64/128-bit `__aeabi_[u]ldivmod`,
   `__[u]{div,mod}{d,t}i3`, `__[u]divmod{s,d,t}i4`, `__aeabi_[il]div0` and their compiler_builtins::int
   bodies) are rejected, referenced or defined;
-* `.stack_sizes` + the call graph give a worst-case stack per root. A graph node is one function start
-  address with all its symbol names (aliases), sized by the largest record of any of them, and an
+* `.stack_sizes` + the call graph give a worst-case stack per root. A graph node is one function start,
+  keyed by (section, address), with all its symbol names (aliases), sized by the largest record of any of them, and an
   instruction counts for every function extent that contains it. Direct self-calls are edges
   (recursion), register-indirect calls and tail jumps (`blx/bx rN`, `blr/br xN`, `blra*/bra*`,
   `c.jalr`, `jr rN`, `call/jmp *`; a register operand is recognised before any `<symbol>` annotation,
@@ -223,26 +223,39 @@ def byte_class(arch: str, words: list[str]):
     return None
 
 
-def dest(r, by_name):
-    """Absolute destination of a row: its `<symbol+off>` annotation (name-resolved), else its trailing
-    hex operand, else None."""
+# An address names a place only together with its section: sections of a relocatable listing (`.text.a`,
+# `.text.b`) all start at offset 0. Every function start, branch target and call-graph node below is
+# therefore a (section, address) pair, never a bare address.
+def spans(sections) -> dict:
+    """{section: (first listed address, end)} of every section with rows."""
+    return {n: (s["rows"][0]["addr"], s["rows"][-1]["end"]) for n, s in sections.items() if s["rows"]}
+
+
+def dests(r, sname, by_name, where) -> list:
+    """Every (section, address) a row of section `sname` can name as its destination. Its
+    `<symbol+off>` annotation decides when one function has that name; else its numeric operand,
+    read in the row's own section when that holds the address, else in each section that does. A
+    linked image has one candidate; more than one is ambiguous and [] means no destination. An
+    operand that a relocation row overrides is a placeholder and names nothing."""
+    if r["reloc"]:
+        return []
     m = ANNOT.search(r["ops"])
-    if not m:
-        mt = BARE_TARGET.search(r["ops"])
-        return int(mt.group(1), 16) if mt else None
-    starts = by_name.get(m.group(1), [])
-    if len(starts) == 1:
-        return starts[0] + int(m.group(2) or "0", 16)
-    mt = NUMERIC_TARGET.search(r["ops"])
-    return int(mt.group(1), 16) if mt else None
+    mt = (NUMERIC_TARGET if m else BARE_TARGET).search(r["ops"])
+    addr = int(mt.group(1), 16) if mt else None
+    held = [n for n, (lo, hi) in where.items() if mt and lo <= addr < hi]
+    if m and len(starts := by_name.get(m.group(1), [])) == 1:
+        named = (starts[0][0], starts[0][1] + int(m.group(2) or "0", 16))
+        # `<name>` of another section on an address of this one: a local label may share the name
+        return [named] if named[0] == sname or sname not in held else [named, (sname, addr)]
+    return [(n, addr) for n in ([sname] if sname in held or not held else held)] if mt else []
 
 
 def function_starts(funcs) -> dict:
-    """{name: sorted distinct start addresses} over every section's FUNC symbols."""
+    """{name: sorted distinct (section, start)} over every section's FUNC symbols."""
     by_name = {}
-    for fl in funcs.values():
+    for sname, fl in funcs.items():
         for start, _, name in fl:
-            by_name.setdefault(name, set()).add(start)
+            by_name.setdefault(name, set()).add((sname, start))
     return {k: sorted(v) for k, v in by_name.items()}
 
 
@@ -302,7 +315,10 @@ def parse_listing(text: str, arch: str, v: list):
             label = m.group(2)
             cur["labels"][int(m.group(1), 16)] = label
             continue
-        if RELOC.match(line):
+        if m := RELOC.match(line):
+            rows = cur["rows"] if cur else []
+            if rows and rows[-1]["addr"] <= int(m.group(1), 16) < rows[-1]["end"]:
+                rows[-1]["reloc"] = True
             continue
         m = ROW.match(line)
         if not m or cur is None:
@@ -324,7 +340,7 @@ def parse_listing(text: str, arch: str, v: list):
         if rows and addr != rows[-1]["end"]:
             v.append(("address_discontinuity", f"line {n}: {addr:#x} where {rows[-1]['end']:#x} expected"))
         rows.append({"addr": addr, "end": addr + nbytes, "words": words, "mn": mn, "ops": ops, "line": n,
-                     "text": line.strip(), "label": label})
+                     "text": line.strip(), "label": label, "reloc": False})
     return sections
 
 
@@ -333,9 +349,9 @@ def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str,
     sections = parse_listing(listing, arch, v)
     if linked and (not sections or not any(s["rows"] for s in sections.values())):
         v.append(("missing_disassembly", f"{name}: no instructions decoded"))
-    by_name = function_starts(funcs)
-    targets = {d for sec in sections.values() for r in sec["rows"]
-               if (is_branch(arch, r) or r["mn"] in CALLS[arch]) and (d := dest(r, by_name)) is not None}
+    by_name, where = function_starts(funcs), spans(sections)
+    targets = {d for n, sec in sections.items() for r in sec["rows"]
+               if is_branch(arch, r) or r["mn"] in CALLS[arch] for d in dests(r, n, by_name, where)}
     for sname, sec in sections.items():
         extents = sorted(funcs.get(sname, []))
         rows = sec["rows"]
@@ -372,7 +388,7 @@ def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str,
                 why = f"padding follows non-terminator '{prev['mn']} {prev['ops']}' (fallthrough)"
             elif end - start >= align:
                 why = f"padding [{start:#x},{end:#x}) is not shorter than the {align}-byte alignment"
-            elif any(start <= t < end for t in targets):
+            elif any(s == sname and start <= t < end for s, t in targets):
                 why = "a branch targets the padding"
             elif any(not PAD_OK[arch].match(x["mn"]) for x in run):
                 why = f"{arch} padding must be {PAD_OK[arch].pattern} only"
@@ -447,15 +463,16 @@ def indirect_transfer(arch, r) -> bool:
 
 
 def riscv_tail_target(r, prev, by_name, call=False):
-    """Start of the function a RISC-V `jr <off>(<rs>) <symbol>` tail call reaches, or None. Accepted
+    """(section, start) of the function a RISC-V `jr <off>(<rs>) <symbol>` tail call reaches, or None. Accepted
     only when the annotated symbol is exactly one FUNC start (no +offset, not ambiguous) AND the
     immediately preceding instruction is `auipc <rs>, <hi>` whose computed target
     pc_auipc + (hi << 12) + off is that same address; anything else stays unknown (fail closed).
-    call=True is the `jalr [<rd>,] <off>(<rs>) <symbol>` call form: the computed address must be a
-    start of the annotated function, which may also be defined elsewhere."""
+    call=True is the `jalr [<rd>,] <off>(<rs>) <symbol>` call form: the computed address must be
+    exactly one start of the annotated function, which may also be defined elsewhere. A pair with a
+    relocation row computes from placeholders and stays unknown."""
     ops = re.sub(r"^\w+,\s*(?=-?\w+\()", "", r["ops"].strip()) if call else r["ops"].strip()
     m = re.fullmatch(r"(-?(?:0x[0-9a-f]+|\d+))\((\w+)\)\s+(<.+>)", ops)
-    if not m or prev is None or prev["mn"] != "auipc":
+    if not m or prev is None or prev["mn"] != "auipc" or r["reloc"] or prev["reloc"]:
         return None
     a = ANNOT.fullmatch(m.group(3))
     starts = by_name.get(a.group(1), []) if a and a.group(2) is None else []
@@ -465,17 +482,19 @@ def riscv_tail_target(r, prev, by_name, call=False):
     hi = int(pm.group(2), 0) & 0xFFFFF
     hi -= (1 << 20) if hi & 0x80000 else 0
     computed = (prev["addr"] + (hi << 12) + int(m.group(1), 0)) & 0xFFFFFFFF
-    return computed if computed in starts and (call or len(starts) == 1) else None
+    hits = [s for s in starts if s[1] == computed]
+    return hits[0] if len(hits) == 1 and (call or len(starts) == 1) else None
 
 
 def call_graph(arch, sections, funcs):
     """Call/tail-call edges per function, including direct self-calls (recursion), plus the sites that
     make a bound unknown: register-indirect transfers, branches without a destination and calls/jumps
-    to non-function addresses. A node is one function start address, labelled by the smallest of its
-    symbol names (`alias` maps the label to all of them), and extends to the largest recorded size; a
-    row belongs to EVERY node that contains it (an enclosing or overlapping symbol hides nothing).
+    to non-function addresses. A node is one (section, function start), labelled by the smallest of
+    its symbol names, plus its place when another node has that name too (`alias` maps the label to
+    all of its names), and extends to the largest recorded size; a row belongs to EVERY node of its
+    section that contains it (an enclosing or overlapping symbol hides nothing).
     Returns (edges, indirect, body, alias)."""
-    by_name = function_starts(funcs)
+    by_name, where = function_starts(funcs), spans(sections)
     label, alias, nodes = {}, {}, {}
     for sname, fl in funcs.items():
         groups = {}
@@ -484,12 +503,14 @@ def call_graph(arch, sections, funcs):
             groups[start] = (max(end, start + size), names | {name})
         for start, (end, names) in sorted(groups.items()):
             rep = min(names)
-            label[start] = rep
-            alias.setdefault(rep, set()).update(names)
+            if len(by_name[rep]) > 1:
+                rep += f" [{sname}+{start:#x}]"
+            label[sname, start] = rep
+            alias[rep] = names
             nodes.setdefault(sname, []).append((start, end, rep))
     edges, indirect, body = {}, {}, {}
 
-    def visit(lo, hi, fn, r, last):  # one row, seen as part of the function fn = [lo, hi)
+    def visit(sname, lo, hi, fn, r, last):  # one row, seen as part of the function fn = [lo, hi) of sname
         rows = body.setdefault(fn, [])
         prev = last if rows and rows[-1] is last else None
         rows.append(r)
@@ -507,10 +528,11 @@ def call_graph(arch, sections, funcs):
         is_call = mn in CALLS[arch] and not (arch == "riscv" and mn == "jal" and r["ops"].startswith(("zero", "x0")))
         if not (is_call or is_branch(arch, r)):
             return
-        tgt = dest(r, by_name)
-        if tgt is not None and tgt in label and (is_call or label[tgt] != fn):
+        found = dests(r, sname, by_name, where)
+        tgt = found[0] if len(found) == 1 else None
+        if tgt in label and (is_call or label[tgt] != fn):
             edges.setdefault(fn, set()).add(label[tgt])  # a call to self is recursion; a jump to self is a loop
-        elif is_call or tgt is None or not lo <= tgt < hi:
+        elif is_call or tgt is None or tgt[0] != sname or not lo <= tgt[1] < hi:
             indirect.setdefault(fn, []).append(r["text"])  # unresolved, or a jump out of fn not to a function
 
     for sname, sec in sections.items():
@@ -518,7 +540,7 @@ def call_graph(arch, sections, funcs):
         for r in sec["rows"]:
             for lo, hi, fn in nodes.get(sname, []):
                 if lo <= r["addr"] < hi:
-                    visit(lo, hi, fn, r, last)
+                    visit(sname, lo, hi, fn, r, last)
             last = r
     return edges, indirect, body, alias
 
@@ -1051,7 +1073,9 @@ def cmd_scan_listing(a) -> int:
         v.append(("missing_disassembly", "the listing holds no instruction"))
     rc_.check("scan_listing", not v, "; ".join(f"{c}: {d}" for c, d in v[:12]), classes=sorted({c for c, _ in v}))
     if a.stack_root:  # the same call-graph / stack-bound path as `audit`, on a given listing
-        sizes = {n: int(b) for n, _, b in (l.rpartition("\t") for l in Path(a.stack_sizes).read_text().splitlines() if l)}
+        sizes = {}
+        for n, _, b in (l.rpartition("\t") for l in Path(a.stack_sizes).read_text().splitlines() if l):
+            sizes[n] = max(sizes.get(n, 0), int(b))  # one name in two sections keeps the larger frame
         worst, cycles, unknown, derived = stack_analysis(a.arch, sections, funcs, sizes, a.stack_root)
         rc_.check("stack_bound", not cycles and not unknown and worst is not None,
                   f"worst={worst} cycles={cycles} unknown={unknown} derived={derived}")
