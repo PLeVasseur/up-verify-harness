@@ -25,8 +25,10 @@ The harness owns every step that decides credit:
             lakefile.lean, exactly one bare lean_lib UPProtocol, no srcDir anywhere, no other
             lean_lib/lean_exe claiming UPProtocol*, no dependency shipping UPProtocol), and the
             import closure of the manifest's own [[lean_exe]] root, read from each module's import
-            header with a comment-aware lexer (no commented-out or string `import` counts), reaches
-            >= 1 verified UPProtocol module and no unverified one.
+            header with a comment-aware lexer (no commented-out or string `import` counts; sources
+            are read without newline translation, and a lone CR or an escaped «...» component that
+            is not one plain identifier fails closed), reaches >= 1 verified UPProtocol module and
+            no unverified one.
 * gate      PASS only when every required check above ran and passed; an omitted, empty or
             malformed section (`"mutant": {}`, `false`, `[]`, `""`) fails closed.
 
@@ -186,7 +188,7 @@ def import_closure(root: Path, mod: str) -> tuple[set, set, list]:
         if not f.is_file():
             missing.add(cur)
             continue
-        mods, problem = U.lean_header_imports(f.read_text(encoding="utf-8"))
+        mods, problem = U.lean_header_imports(U.read_lean(f))  # no newline translation (lone CR)
         if problem:
             problems.append(f"{f.relative_to(root)}: {problem}")
         todo += mods
@@ -195,10 +197,8 @@ def import_closure(root: Path, mod: str) -> tuple[set, set, list]:
 
 def exe_root(lean_dir: Path, exe: str):
     """Root module of the manifest's `lean_exe`, read from its unique [[lean_exe]] table, else None."""
-    import tomllib
-    try:
-        cfg = tomllib.loads((lean_dir / "lakefile.toml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+    cfg = U.lake_toml(lean_dir)
+    if cfg is None:
         return None
     exes = cfg.get("lean_exe", [])
     hits = [e for e in (exes if isinstance(exes, list) else []) if isinstance(e, dict) and e.get("name") == exe]

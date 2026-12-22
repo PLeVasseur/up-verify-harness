@@ -158,8 +158,8 @@ def lake_toml(pdir):
     pdir = Path(pdir)
     if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
         return None
-    try:
-        return tomllib.loads((pdir / "lakefile.toml").read_text(encoding="utf-8"))
+    try:  # raw bytes as UTF-8 text, no newline translation: a lone CR is invalid TOML here too
+        return tomllib.loads(read_lean(pdir / "lakefile.toml"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return None
 
@@ -305,8 +305,46 @@ def _require_dirs(base: Path, pkgs: Path, req, owner: str, out: list) -> list:
     return [(f"{owner} requires {req['name']} (fetched)", pkgs / req["name"] / str(sub))]
 
 
-_LEAN_IDENT = re.compile(r"[A-Za-z_\u00ab][\w.'!?\u00ab\u00bb]*")
 _HEADER_WORDS = ("import", "module", "prelude", "public", "private", "meta")
+_NAME_PART = re.compile(r"[A-Za-z_][\w'!?]*")
+_PLAIN_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_'!?]*")
+LONE_CR = re.compile(r"\r(?!\n)")
+
+
+def read_lean(path) -> str:
+    """A Lean (or Lake TOML) source as UTF-8 text exactly as Lean reads it: `newline="\\n"` turns
+    off Python's universal newlines, which would split a lone CR into a line break that Lean does not
+    see (Lean ends a `--` comment at LF only)."""
+    with open(path, encoding="utf-8", newline="\n") as fh:
+        return fh.read()
+
+
+def _module_name(text: str, i: int):
+    """(name, end, problem) for the dotted name at offset i: plain components, or a «escaped»
+    component whose content is itself one plain identifier (`«Foo»` is `Foo`). An escaped component
+    holding anything else (`«UPProtocol.Spec.Prelude»` is ONE component with dots in it, `«B C»`)
+    or an unterminated escape is a problem: fail closed rather than guess the module."""
+    parts, j = [], i
+    while True:
+        if text.startswith("\u00ab", j):
+            k = text.find("\u00bb", j + 1)
+            if k < 0:
+                return None, j, f"unterminated \u00ab...\u00bb name at offset {j} in the import header"
+            inner = text[j + 1:k]
+            if not _PLAIN_PART.fullmatch(inner):
+                return None, j, (f"escaped name component \u00ab{inner[:40]}\u00bb at offset {j} is not one plain "
+                                 f"identifier (fail closed)")
+            parts.append(inner)
+            j = k + 1
+        elif m := _NAME_PART.match(text, j):
+            parts.append(m.group(0))
+            j = m.end()
+        else:
+            return (".".join(parts), j, None) if parts else (None, j, None)
+        if text.startswith(".", j) and (text.startswith("\u00ab", j + 1) or _NAME_PART.match(text, j + 1)):
+            j += 1
+        else:
+            return ".".join(parts), j, None
 
 
 def lean_header_imports(text: str):
@@ -315,7 +353,11 @@ def lean_header_imports(text: str):
     `module`/`prelude` and `public`/`private`/`meta` modifiers and `import all` are understood, each
     `import` names exactly one module (the Lean 4.36 grammar), and the header ends at the first other
     token, so a commented-out import, a string literal or any later text can never count.
-    Returns (modules, problem); an unterminated block comment is a problem (ambiguous input)."""
+    Returns (modules, problem). Fail closed (a problem) on ambiguous input: an unterminated block
+    comment, a lone CR anywhere (read the file with read_lean(); Lean ends a line comment at LF
+    only), or an escaped «...» module component that is not one plain identifier."""
+    if cr := LONE_CR.search(text):
+        return [], f"lone CR (U+000D not followed by LF) at offset {cr.start()}: line structure is ambiguous"
     i, n, mods, state = 0, len(text), [], "start"
     while True:
         while i < n:
@@ -337,20 +379,21 @@ def lean_header_imports(text: str):
                     return mods, "unterminated /- block comment in the import header"
             else:
                 break
-        m = _LEAN_IDENT.match(text, i)
-        word = m.group(0) if m else None
+        word, end, problem = _module_name(text, i)
+        if problem:
+            return mods, problem
         if state == "import" and word == "all":
             state = "all"
         elif state in ("import", "all"):
             if word is None or word in _HEADER_WORDS:
                 return mods, f"`import` is not followed by a module name (at offset {i})"
-            mods.append(word.replace("\u00ab", "").replace("\u00bb", ""))
+            mods.append(word)
             state = "start"
-        elif word in _HEADER_WORDS:
+        elif word in _HEADER_WORDS and not text.startswith("\u00ab", i):
             state = "import" if word == "import" else "start"
         else:
             return mods, None  # the first other token ends the header
-        i = m.end()
+        i = end
 
 
 def has_workspace_inheritance(doc) -> bool:
