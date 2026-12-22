@@ -24,7 +24,7 @@ import json, re, sys
 p = json.load(open(sys.argv[1], encoding="utf-8"))
 c, m = p.get("harness_commit", ""), p.get("slice_manifest", "")
 ok = p.get("schema") == "up-verify-harness-pin-v1" and re.fullmatch(r"[0-9a-f]{40}", c) and c != "0" * 40
-sys.exit(1) if not ok or not re.fullmatch(r"[A-Za-z0-9_./-]+", m) or ".." in m else print(c, m)
+sys.exit(1) if not ok or not re.fullmatch(r"[A-Za-z0-9_./-]+", m) or ".." in m or m.startswith("/") else print(c, m)
 ' "$PIN") || die "invalid HARNESS_PIN.json"
 HARNESS_DIR=${UP_VERIFY_HARNESS_DIR:-$REPO_ROOT/../up-verify-harness}
 [[ -d $HARNESS_DIR && ! -L $HARNESS_DIR ]] || die "harness checkout not found: $HARNESS_DIR"

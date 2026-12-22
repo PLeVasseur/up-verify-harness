@@ -4,96 +4,157 @@
 #
 # verify_slice.sh: thin orchestrator for the five shared checks plus native Rust tooling.
 #
-#   check-git-guard -> check-workspace-boundary -> cargo fmt / clippy -D warnings / test /
-#   counted doc tests / cargo +1.88.0 test (MSRV) / 4-target Miri -> check-proofs ->
-#   check-oracle -> check-target-elf -> optional TCK (Gherkin) command.
+#   check-git-guard -> [stage_offline_deps.py] -> check-workspace-boundary -> per workspace:
+#   cargo fmt / clippy -D warnings / counted tests / counted doc tests / rustc -F unsafe_code /
+#   counted cargo +1.88.0 test (MSRV) / counted 4-target Miri -> check-proofs -> check-oracle ->
+#   check-target-elf -> TCK (Gherkin, counted scenarios) -> cross-stage binding.
 #
-# Every stage is PASS, FAIL, NOT_APPLICABLE (with an explicit reason) or MISSING. The slice
-# receipt reports HOST_VERIFICATION_PASS=true only when every stage required by the profile
-# PASSED; a setup-only or pre-oracle run is incomplete. PRODUCT_QUALIFICATION_PASS is always
-# false and PRODUCTION / SILICON_QUALIFICATION / ASIL-B stay NO-GO.
+# Every stage is PASS, FAIL, NOT_APPLICABLE (with an explicit reason) or MISSING. The receipt lists
+# the stages each profile REQUIRES; a required stage that is absent, FAIL or MISSING, or
+# NOT_APPLICABLE where the profile does not allow it, withholds HOST_VERIFICATION_PASS.
+# bootstrap-only can at most reach SETUP_ONLY_PASS (never a host badge). PRODUCT_QUALIFICATION_PASS
+# is always false and PRODUCTION / SILICON_QUALIFICATION / ASIL-B stay NO-GO.
 #
 # Usage: verify_slice.sh --repo-root <dir> --slice-manifest <repo-relative json> --out <dir>
 #          [--spec-checkout <dir>] [--toolchain-cache <dir>] [--cores X,Y] [--commit-msg-file <f>]
-# The repository is copied into a private scratch tree; the original is never written.
+#          [--deps-root <dir>] [--staged-tree]
+#   --staged-tree  the input is a staged tree, not a Git checkout: git_guard is NOT_APPLICABLE and the
+#                  receipt says input_mode=staged-tree. Without it a non-Git root is git_guard MISSING.
+# Output: <out>/SLICE_RECEIPT.json (published atomically, last) and <out>/stages/ (harness-owned,
+# marked; recreated each run). Nothing else in <out> is touched. The repository is copied into a
+# private scratch tree; the original is never written and is re-hashed at the end.
 set -euo pipefail
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 BIN=$HARNESS/bin
-REPO="" MANIFEST="" OUT="" SPEC="" TC="" CORES=8,9 MSG=""
+REPO="" MANIFEST="" OUT="" SPEC="" TC="" CORES=8,9 MSG="" DEPS="" STAGED=0
+ARGS=("$@")
 die() { echo "VERIFY_SLICE FAIL: $*" >&2; exit 2; }
 while (($#)); do
-  [[ $# -ge 2 ]] || die "$1 requires a value"
+  if [[ $1 == --staged-tree ]]; then STAGED=1; shift; continue; fi
+  [[ $# -ge 2 && -n $2 ]] || die "$1 requires a value"
   case "$1" in
     --repo-root) REPO=$2 ;; --slice-manifest) MANIFEST=$2 ;; --out) OUT=$2 ;; --spec-checkout) SPEC=$2 ;;
-    --toolchain-cache) TC=$2 ;; --cores) CORES=$2 ;; --commit-msg-file) MSG=$2 ;;
+    --toolchain-cache) TC=$2 ;; --cores) CORES=$2 ;; --commit-msg-file) MSG=$2 ;; --deps-root) DEPS=$2 ;;
     *) die "unknown argument $1" ;;
   esac
   shift 2
 done
 [[ -n $REPO && -n $MANIFEST && -n $OUT ]] || die "--repo-root, --slice-manifest and --out are required"
 [[ $CORES =~ ^[0-9]+,[0-9]+$ ]] || die "--cores expects X,Y"
-if [[ ${UVH_PINNED:-} != "$CORES" ]]; then
-  exec taskset -c "$CORES" env -i UVH_PINNED="$CORES" HOME="$HOME" USER="${USER:-}" \
+CORES=$(tr ',' '\n' <<< "$CORES" | sort -n | paste -sd, -)
+[[ $MANIFEST =~ ^[A-Za-z0-9_./-]+$ && $MANIFEST != /* && $MANIFEST != *..* ]] || die "--slice-manifest must be repo-relative"
+
+# Clean launcher: re-exec under taskset + env -i unless this process is ALREADY pinned to exactly
+# CORES with exactly the clean environment (an inherited UVH_PINNED alone proves nothing).
+clean_env() {
+  local k
+  for k in $(compgen -e); do
+    case $k in HOME|USER|PATH|LC_ALL|LEAN_NUM_THREADS|CARGO_BUILD_JOBS|RAYON_NUM_THREADS|PYTHONDONTWRITEBYTECODE|\
+CARGO_TERM_COLOR|RUSTUP_HOME|TMPDIR|UVH_PINNED|UVH_REEXEC|PWD|SHLVL|OLDPWD|_) ;; *) return 1 ;; esac
+  done
+}
+affinity() { python3 -IB -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))'; }
+if ! { [[ ${UVH_PINNED:-} == "$CORES" && ${UVH_REEXEC:-} == 1 && $(affinity) == "$CORES" ]] && clean_env; }; then
+  [[ ${UVH_REEXEC:-} != 1 || ${UVH_PINNED:-} != "$CORES" ]] || die "clean pinned re-exec did not take effect"
+  exec taskset -c "$CORES" env -i UVH_PINNED="$CORES" UVH_REEXEC=1 HOME="$HOME" USER="${USER:-}" \
     PATH="$HOME/.cargo/bin:$HOME/.elan/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 \
-    LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1 \
-    CARGO_TERM_COLOR=never "$BASH" "${BASH_SOURCE[0]}" --repo-root "$REPO" --slice-manifest "$MANIFEST" \
-    --out "$OUT" --cores "$CORES" ${SPEC:+--spec-checkout "$SPEC"} ${TC:+--toolchain-cache "$TC"} \
-    ${MSG:+--commit-msg-file "$MSG"}
+    ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} ${TMPDIR:+TMPDIR="$TMPDIR"} LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 \
+    PYTHONDONTWRITEBYTECODE=1 CARGO_TERM_COLOR=never "$BASH" "${BASH_SOURCE[0]}" "${ARGS[@]}"
 fi
+
 REPO=$(cd "$REPO" && pwd -P)
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd -P)
-case "$OUT/" in "$REPO/"*|"$HARNESS/"*) die "--out must lie outside the repository and the harness" ;; esac
-# Stale-pass invalidation: no earlier receipt survives into this run.
-rm -f "$OUT"/*.json "$OUT"/*.log
-printf '{"schema":"up-verify-harness-slice-receipt-v2","verdict":"FAIL","HOST_VERIFICATION_PASS":false,"PRODUCT_QUALIFICATION_PASS":false,"reason":"run in progress or aborted"}\n' > "$OUT/SLICE_RECEIPT.json"
-SCRATCH=$(mktemp -d /var/tmp/ov-b2-harness-vs.XXXXXXXX)
+for p in "$REPO" "$HARNESS"; do
+  case "$OUT/" in "$p/"*) die "--out must lie outside the repository and the harness" ;; esac
+  case "$p/" in "$OUT/"*) die "--out must not contain the repository or the harness" ;; esac
+done
+RECEIPT=$OUT/SLICE_RECEIPT.json
+publish() {  # publish <file>: validate the NO-GO invariants, then atomically rename into place
+  "$BIN/check-git-guard" --receipt-file "$1" > "$SD/receipt_nogo.log" 2>&1 || die "receipt does not keep NO-GO"
+  mv -f "$1" "$RECEIPT"
+}
+# Stale-pass invalidation without touching user files: only the harness-owned receipt name and the
+# marked stages/ directory are ever replaced.
+SD=$OUT/stages
+if [[ -e $SD || -L $SD ]]; then
+  [[ -d $SD && ! -L $SD && -f $SD/.up-verify-harness-owned ]] || die "$SD exists and is not harness-owned; refusing to touch it"
+  rm -rf -- "$SD"
+fi
+mkdir "$SD" && : > "$SD/.up-verify-harness-owned"
+printf '{"schema":"up-verify-harness-slice-receipt-v3","verdict":"FAIL","HOST_VERIFICATION_PASS":false,"PRODUCT_QUALIFICATION_PASS":false,"reason":"run in progress or aborted","readiness":{"PRODUCTION":"NO-GO","SILICON_QUALIFICATION":"NO-GO","ASIL-B":"NO-GO"}}\n' \
+  > "$OUT/.SLICE_RECEIPT.json.$$.tmp"
+publish "$OUT/.SLICE_RECEIPT.json.$$.tmp"
+
+SCRATCH=$(mktemp -d "${TMPDIR:-/var/tmp}/uvh-vs.XXXXXXXX")
 trap 'rm -rf "$SCRATCH"' EXIT
-export TMPDIR=$SCRATCH/tmp CARGO_HOME=${CARGO_HOME_OVERRIDE:-$HOME/.cargo}
+export TMPDIR=$SCRATCH/tmp CARGO_HOME=$HOME/.cargo
 mkdir -p "$TMPDIR"
+digest() { python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U; print(U.tree_sha256(sys.argv[2]))' "$BIN" "$1"; }
+SRC_BEFORE=$(digest "$REPO")
 cp -a "$REPO" "$SCRATCH/repo"
 R=$SCRATCH/repo
 find "$R" -name target -type d -prune -exec rm -rf {} +
+SNAP=$(digest "$R")
 M=$R/$MANIFEST
 [[ -f $M ]] || die "slice manifest $MANIFEST not found"
-STAGES=$OUT/stages.tsv
+STAGES=$SD/stages.tsv
 : > "$STAGES"
 # record <stage> <status> <detail>
 record() { printf '%s\t%s\t%s\n' "$1" "$2" "${3//$'\n'/ }" >> "$STAGES"; echo "== $1: $2 ${3:0:300}"; }
-# run_stage <stage> <cmd...>: PASS/FAIL from the exit code, output in <stage>.log
+count_tests() { { grep -oE 'test result: ok\. [0-9]+ passed' "$1" || true; } | awk '{s+=$4} END {print s+0}'; }
+# run_stage <stage> <cmd...>: PASS/FAIL from the exit code, output in stages/<stage>.log.
+# With COUNT=1 a PASS also needs >= 1 passed test in the log ("0 tests" is a FAIL, never a skip).
 run_stage() {
-  local name=$1 rc=0; shift
-  "$@" > "$OUT/$name.log" 2>&1 || rc=$?
-  if [[ $rc == 0 ]]; then record "$name" PASS "$(tail -1 "$OUT/$name.log")"
-  else record "$name" FAIL "exit=$rc $(grep -m3 -E 'FAIL|error' "$OUT/$name.log" | tr '\n' ' ')"; fi
+  local name=$1 rc=0 n; shift
+  "$@" > "$SD/$name.log" 2>&1 || rc=$?
+  if [[ $rc != 0 ]]; then record "$name" FAIL "exit=$rc $(grep -m3 -E 'FAIL|error' "$SD/$name.log" | tr '\n' ' ')"
+  elif [[ ${COUNT:-0} == 1 ]]; then
+    n=$(count_tests "$SD/$name.log")
+    if [[ $n -gt 0 ]]; then record "$name" PASS "$n tests passed (counted)"; else record "$name" FAIL "0 tests ran"; fi
+  else record "$name" PASS "$(tail -1 "$SD/$name.log")"; fi
 }
 mf() { python3 -IB -c 'import json,sys; d=json.load(open(sys.argv[1]))
 v=d
 for k in sys.argv[2].split("."):
     v = v.get(k) if isinstance(v, dict) else None
 print("" if v is None else (json.dumps(v) if isinstance(v, (dict, list)) else v))' "$M" "$1"; }
+python3 -IB -c "import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U; U.load_slice_manifest(sys.argv[2])" \
+  "$BIN" "$M" || die "invalid slice manifest (schema, profile, slice_id, registered non-parked repo_role, elf.targets)"
 PROFILE=$(mf profile) ROLE=$(mf repo_role)
-python3 -IB -c "import sys; sys.path.insert(0, '$BIN'); import uvh_common as U; U.load_slice_manifest('$M')" \
-  || die "invalid slice manifest"
+[[ $SRC_BEFORE == "$SNAP" ]] && record source.snapshot PASS "tested snapshot $SNAP == source" \
+  || record source.snapshot FAIL "scratch copy $SNAP != source $SRC_BEFORE"
 
-# 1. check-git-guard
-if [[ -d $REPO/.git && -n $ROLE ]]; then
+# 1. check-git-guard (a .git file, i.e. a linked worktree, is a checkout too)
+if [[ -e $REPO/.git ]]; then
+  [[ $STAGED == 0 ]] || die "--staged-tree given but $REPO is a Git checkout"
   run_stage git_guard "$BIN/check-git-guard" --repo "$REPO" --repo-role "$ROLE" ${MSG:+--commit-msg-file "$MSG"} \
-    --receipt "$OUT/git_guard.json"
-elif [[ -n $MSG ]]; then
-  run_stage git_guard "$BIN/check-git-guard" --commit-msg-file "$MSG" --receipt "$OUT/git_guard.json"
+    --receipt "$SD/git_guard.json"
+elif [[ $STAGED == 1 ]]; then
+  record git_guard NOT_APPLICABLE "explicit --staged-tree input (not a Git checkout); role $ROLE validated against the registry"
+  [[ -z $MSG ]] || run_stage git_message "$BIN/check-git-guard" --commit-msg-file "$MSG" --receipt "$SD/git_message.json"
 else
-  record git_guard NOT_APPLICABLE "repository root is not a Git checkout and no --commit-msg-file was given"
+  record git_guard MISSING "repository root is not a Git checkout (pass --staged-tree for a staged input)"
 fi
 
-# 2. check-workspace-boundary
-TRUSTED=$(python3 -IB -c 'import json,sys; print(" ".join("--trusted-dep " + d["package"] for d in json.load(open(sys.argv[1])).get("trusted_safety_deps", [])))' "$M")
-# shellcheck disable=SC2086
+# 2. reviewed cross-repo safety dependencies, staged offline into the scratch copy's .cargo/
+NDEPS=$(python3 -IB -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("trusted_safety_deps", [])))' "$M")
+TRUSTED=()
+if [[ $NDEPS -gt 0 ]]; then
+  if [[ -z $DEPS ]]; then record offline_deps MISSING "$NDEPS trusted_safety_deps declared; --deps-root is required"
+  else
+    mkdir -p "$R/.cargo"
+    run_stage offline_deps python3 -IB "$BIN/stage_offline_deps.py" stage --slice-manifest "$M" --repo-root "$REPO" \
+      --deps-root "$DEPS" --vendor-dir "$SCRATCH/vendor" --cargo-home "$R/.cargo" --record "$SD/offline_deps.json"
+  fi
+  mapfile -t TRUSTED < <(python3 -IB -c 'import json,sys
+for d in json.load(open(sys.argv[1]))["trusted_safety_deps"]:
+    print("--trusted-dep"); print(f"{d[\"package\"]}={d[\"git_url\"]}#{d[\"rev\"]}")' "$M")
+fi
 run_stage workspace_boundary python3 -IB "$BIN/check-workspace-boundary" --repo-root "$R" --profile "$PROFILE" \
-  ${ROLE:+--repo-role "$ROLE"} $TRUSTED --receipt "$OUT/workspace_boundary.json"
+  --repo-role "$ROLE" "${TRUSTED[@]}" --receipt "$SD/workspace_boundary.json"
 
 # 3. native Rust checks per workspace
-count_tests() { grep -oE 'test result: ok\. [0-9]+ passed' "$1" | awk '{s+=$4} END {print s+0}'; }
 miri_env() {
   local sysroot rustlib
   sysroot=$(rustup run nightly-2026-12-01 rustc --print sysroot)
@@ -101,88 +162,158 @@ miri_env() {
   mkdir -p "$SCRATCH/miri-home"
   sed "s|= \"vendor\"|= \"$rustlib/vendor\"|" "$rustlib/.cargo/config.toml" > "$SCRATCH/miri-home/config.toml"
 }
+WSS=()
 for ws in safety-core safety-bindings shell; do
   [[ -f $R/$ws/Cargo.toml ]] || continue
+  WSS+=("$ws")
   W=$R/$ws
   run_stage "$ws.fmt" bash -c "cd '$W' && cargo fmt --all -- --check"
   run_stage "$ws.clippy" bash -c "cd '$W' && cargo clippy --workspace --all-targets --locked --offline -- -D warnings"
-  run_stage "$ws.test" bash -c "cd '$W' && cargo test --workspace --locked --offline"
-  n=$(count_tests "$OUT/$ws.test.log")
-  if [[ $n -gt 0 ]]; then record "$ws.test_count" PASS "$n tests passed"; else record "$ws.test_count" FAIL "0 tests ran"; fi
+  COUNT=1 run_stage "$ws.test" bash -c "cd '$W' && cargo test --workspace --all-targets --locked --offline"
   run_stage "$ws.doctest" bash -c "cd '$W' && cargo test --workspace --doc --locked --offline"
-  record "$ws.doctest_count" "$( [[ $(count_tests "$OUT/$ws.doctest.log") -gt 0 ]] && echo PASS || echo WARN)" \
-    "$(count_tests "$OUT/$ws.doctest.log") doc tests passed (counted)"
-  run_stage "$ws.msrv_1_88" bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/msrv-$ws' cargo +1.88.0 test --workspace --locked --offline"
+  record "$ws.doctest_count" "$( [[ $(count_tests "$SD/$ws.doctest.log") -gt 0 ]] && echo PASS || echo WARN)" \
+    "$(count_tests "$SD/$ws.doctest.log") doc tests passed (counted)"
+  if [[ $ws == safety-core ]]; then
+    run_stage "$ws.forbid_unsafe_rustc" bash -c "cd '$W' && RUSTFLAGS='-F unsafe_code' CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
+      cargo check --workspace --all-targets --locked --offline"
+  elif [[ $ws == shell && -f $W/crates/up-rust/Cargo.toml ]]; then
+    run_stage shell.up-rust.forbid_unsafe_rustc bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
+      cargo rustc -p up-rust --lib --locked --offline -- -F unsafe_code"
+  fi
   if [[ $ws == shell ]]; then
+    record "$ws.msrv_1_88" NOT_APPLICABLE "QM shell: the harness pins MSRV 1.88 for safety workspaces only"
     for t in x86_64 i686 s390x powerpc; do
       record "$ws.miri.$t" NOT_APPLICABLE "QM shell: Miri is mandatory for safety-core and audited bindings only"
     done
     continue
   fi
+  COUNT=1 run_stage "$ws.msrv_1_88" bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/msrv-$ws' cargo +1.88.0 test --workspace --all-targets --locked --offline"
   miri_env
+  [[ ! -f $R/.cargo/config.toml ]] || cat "$R/.cargo/config.toml" >> "$SCRATCH/miri-home/config.toml"
   for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc-unknown-linux-gnu; do
-    run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' \
+    COUNT=1 run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' \
       MIRIFLAGS='-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows' \
       CARGO_TARGET_DIR='$SCRATCH/miri-target' && rustup run nightly-2026-12-01 cargo miri setup --offline --target $t \
-      && rustup run nightly-2026-12-01 cargo miri test --locked --offline --target $t \
-      && ! grep -qiE 'Undefined Behavior|memory leak' '$OUT/$ws.miri.${t%%-*}.log'"
+      && rustup run nightly-2026-12-01 cargo miri test --workspace --locked --offline --target $t \
+      && ! grep -qiE 'Undefined Behavior|memory leak' '$SD/$ws.miri.${t%%-*}.log'"
   done
 done
-if [[ $PROFILE == bootstrap-only ]]; then
-  record rust.native NOT_APPLICABLE "bootstrap-only: no Cargo workspace (metadata-only commit)"
-fi
+[[ $PROFILE != bootstrap-only ]] || record rust.native NOT_APPLICABLE "bootstrap-only: no Cargo workspace (metadata-only commit)"
 
-# 4-6. proofs, oracle, target ELF (required for pure-core, dual-workspace, audited-binding)
-needs_core=1; [[ $PROFILE == shell-only || $PROFILE == bootstrap-only ]] && needs_core=0
-if [[ -n $(mf proofs) ]]; then
+# 4-6. proofs, oracle, target ELF: required whenever safety-core exists (ELF also for safety-bindings)
+has() { [[ " ${WSS[*]} " == *" $1 "* ]]; }
+LOCKS=(); for ws in "${WSS[@]}"; do LOCKS+=(--cargo-lock "$R/$ws/Cargo.lock"); done
+if [[ -n $(mf proofs) && -n $SPEC && -n $TC ]]; then
   run_stage proofs python3 -IB "$BIN/check-proofs" --crate-dir "$R/$(mf proofs.crate_dir)" \
     --proofs-dir "$R/$(mf proofs.proofs_dir)" --namespace "$(mf proofs.namespace)" \
     --generated-dir "$(mf proofs.generated_dir)" --release-root "$(mf proofs.release_root)" \
-    --obligations "$R/$(mf proofs.obligations)" --spec-checkout "${SPEC:?--spec-checkout required for proofs}" \
-    --aeneas-dir "${TC:?--toolchain-cache required for proofs}/tc/aeneas" --lean-packages "$TC/lean-template/.lake/packages" \
-    --work "$SCRATCH/proofs" --cargo-lock "$R/$(dirname "$(dirname "$(mf proofs.crate_dir)")")/Cargo.lock" \
-    --receipt "$OUT/proofs.json"
-elif [[ $needs_core == 1 ]]; then record proofs MISSING "profile $PROFILE requires check-proofs; manifest declares none"
-else record proofs NOT_APPLICABLE "profile $PROFILE extracts no safety-core proofs"; fi
-if [[ -n $(mf oracle) ]]; then
+    --obligations "$R/$(mf proofs.obligations)" --spec-checkout "$SPEC" --aeneas-dir "$TC/tc/aeneas" \
+    --lean-packages "$TC/lean-template/.lake/packages" --work "$SCRATCH/proofs" "${LOCKS[@]}" --receipt "$SD/proofs.json"
+elif [[ -n $(mf proofs) ]]; then record proofs MISSING "check-proofs needs --spec-checkout and --toolchain-cache"
+elif has safety-core; then record proofs MISSING "safety-core requires check-proofs; manifest declares none"
+else record proofs NOT_APPLICABLE "no safety-core workspace: nothing to extract (audited bindings are not Aeneas-extractable)"; fi
+if [[ -n $(mf oracle) && -n $SPEC ]]; then
   run_stage oracle python3 -IB "$BIN/check-oracle" --manifest "$R/$(mf oracle.manifest)" \
-    --crate-dir "$R/$(mf oracle.crate_dir)" --work "$SCRATCH/oracle" --receipt "$OUT/oracle.json"
-elif [[ $needs_core == 1 ]]; then record oracle MISSING "profile $PROFILE requires check-oracle (G10 + A05 mutant); manifest declares none"
-else record oracle NOT_APPLICABLE "profile $PROFILE has no safety-core operation to differentially test"; fi
+    --crate-dir "$R/$(mf oracle.crate_dir)" --spec-checkout "$SPEC" --work "$SCRATCH/oracle" --receipt "$SD/oracle.json"
+elif [[ -n $(mf oracle) ]]; then record oracle MISSING "check-oracle needs --spec-checkout (pinned spec origin)"
+elif has safety-core; then record oracle MISSING "safety-core requires check-oracle (G10 + A05 mutant); manifest declares none"
+else record oracle NOT_APPLICABLE "no safety-core operation to differentially test"; fi
 if [[ -n $(mf elf) ]]; then
   mapfile -t TARGETS < <(python3 -IB -c 'import json,sys; [print(t) for t in json.load(open(sys.argv[1]))["elf"]["targets"]]' "$M")
   args=(); for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
   [[ $(mf elf.qemu) == True ]] && args+=(--qemu --smoke "$R/$(mf elf.smoke)")
   [[ -n $(mf elf.stack_budget) ]] && args+=(--stack-budget "$(mf elf.stack_budget)")
+  [[ $(mf elf.crate_dir) == safety-bindings/* ]] && args+=(--audited-binding)
   run_stage target_elf python3 -IB "$BIN/check-target-elf" audit --crate-dir "$R/$(mf elf.crate_dir)" \
     --probe "$R/$(mf elf.probe)" --work "$SCRATCH/elf" --rustc "$(rustup run stable rustc --print sysroot)/bin/rustc" \
-    "${args[@]}" --receipt "$OUT/target_elf.json"
-elif [[ $needs_core == 1 ]]; then record target_elf MISSING "profile $PROFILE requires check-target-elf"
-else record target_elf NOT_APPLICABLE "profile $PROFILE ships no safety-core image"; fi
+    "${args[@]}" --receipt "$SD/target_elf.json"
+elif has safety-core || has safety-bindings; then record target_elf MISSING "safety workspaces require check-target-elf"
+else record target_elf NOT_APPLICABLE "no safety workspace ships an image"; fi
 if [[ -n $(mf tck_command) ]]; then
   run_stage tck bash -c "cd '$R' && $(mf tck_command)"
+  # A TCK earns credit only for a counted, all-passing run: "N scenarios (N passed)" with N > 0.
+  summary=$(grep -oE '[0-9]+ scenarios? \([0-9]+ passed\)' "$SD/tck.log" | tail -1 || true)
+  read -r n_sc n_ok < <(sed -E 's/^([0-9]+) scenarios? \(([0-9]+) passed\)$/\1 \2/' <<< "${summary:-0 scenarios (0 passed)}")
+  if [[ $(tail -1 "$STAGES" | cut -f2) == PASS && ( $n_sc -eq 0 || $n_sc -ne $n_ok ) ]]; then
+    record tck FAIL "TCK exited 0 but reported '${summary:-no scenario summary}' (needs N scenarios (N passed), N > 0)"
+  fi
 elif [[ $PROFILE == shell-only || $PROFILE == dual-workspace ]]; then
   record tck MISSING "profile $PROFILE requires the fail-closed Gherkin TCK command (tck_command)"
 else record tck NOT_APPLICABLE "profile $PROFILE exposes no shell API for the Gherkin TCK"; fi
 
-# 7. receipt
-python3 -IB - "$STAGES" "$OUT/SLICE_RECEIPT.json" "$M" "$REPO" "$BIN" "$PROFILE" <<'PY'
+# 7. cross-stage binding: one harness, one crate, one pinned spec across proofs / oracle / ELF
+run_stage binding python3 -IB - "$SD" "$BIN" "$M" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+import uvh_common as U
+sd, m = Path(sys.argv[1]), U.load_json(sys.argv[3])
+rec = {k: U.load_json(sd / f"{k}.json") for k in ("proofs", "oracle", "target_elf") if (sd / f"{k}.json").is_file()}
+dirs = {m[k]["crate_dir"] for k in ("proofs", "oracle", "elf") if isinstance(m.get(k), dict) and "crate_dir" in m[k]}
+probs = [f"{k}: receipt from another harness" for k, r in rec.items() if r.get("harness_sha256") != U.harness_digest()]
+probs += [f"proofs/oracle/ELF audit different crates {sorted(dirs)}"] if len(dirs) > 1 else []
+crates = {k: r["inputs"].get("crate_tree_sha256") for k, r in rec.items()}
+probs += [f"crate digests differ {crates}"] if len(set(crates.values())) > 1 else []
+pins = {k: rec[k]["inputs"].get("spec_pin") for k in ("proofs", "oracle") if k in rec}
+probs += [f"spec pins differ from SPEC_PIN {U.spec_pin()}: {pins}"] if any(v != U.spec_pin() for v in pins.values()) else []
+if "proofs" in rec and "oracle" in rec:
+    pm = next((c.get("spec_modules", {}) for c in rec["proofs"]["checks"] if c["id"] == "a02.staged_spec_blob_identity"), {})
+    om = next((c.get("spec_modules", {}) for c in rec["oracle"]["checks"] if c["id"] == "spec.pinned_origin"), {})
+    probs += [f"{k}: oracle blob {om[k]} != proofs blob {pm[k]}" for k in sorted(set(pm) & set(om)) if pm[k] != om[k]]
+print(f"BINDING {'FAIL' if probs else 'PASS'} receipts={sorted(rec)} crates={crates} spec_pins={pins}; " + "; ".join(probs))
+sys.exit(1 if probs else 0)
+PY
+SRC_AFTER=$(digest "$REPO")
+[[ $SRC_AFTER == "$SRC_BEFORE" ]] && record source.unchanged PASS "source digest unchanged during the run" \
+  || record source.unchanged FAIL "source changed during the run: $SRC_BEFORE -> $SRC_AFTER"
+
+# 8. receipt: required-stage table per profile; published only after it is complete and NO-GO-checked
+CAND=$OUT/.SLICE_RECEIPT.json.$$.tmp
+python3 -IB - "$STAGES" "$CAND" "$M" "$SNAP" "$BIN" "$PROFILE" "$STAGED" "$NDEPS" "${WSS[*]:-}" <<'PY'
 import json, sys
 sys.path.insert(0, sys.argv[5])
 import uvh_common as U
 stages = [dict(zip(("stage", "status", "detail"), l.rstrip("\n").split("\t", 2))) for l in open(sys.argv[1]) if l.strip()]
-bad = [s["stage"] for s in stages if s["status"] in ("FAIL", "MISSING")]
-host = not bad and any(s["status"] == "PASS" for s in stages)
-d = {"schema": "up-verify-harness-slice-receipt-v2", "profile": sys.argv[6], "manifest_sha256": U.sha256_file(sys.argv[3]),
-     "repo_tree_sha256": U.tree_sha256(sys.argv[4]), "harness_sha256": U.harness_digest(), "stages": stages,
-     "failed_or_missing": bad, "verdict": "PASS" if host else "FAIL", "HOST_VERIFICATION_PASS": host,
-     "PRODUCT_QUALIFICATION_PASS": False, "readiness": dict(U.READINESS),
+profile, staged, ndeps, wss = sys.argv[6], sys.argv[7] == "1", int(sys.argv[8]), sys.argv[9].split()
+last = {}
+for s in stages:  # a later record of the same stage (e.g. the TCK scenario count) overrides
+    last[s["stage"]] = s if s["status"] != "PASS" or s["stage"] not in last else last[s["stage"]]
+MIRI = ("x86_64", "i686", "s390x", "powerpc")
+need = ["source.snapshot", "git_guard", "workspace_boundary", "source.unchanged"] + (["offline_deps"] if ndeps else [])
+na_ok = {"git_guard"} if staged else set()
+if profile != "bootstrap-only":
+    need += ["proofs", "oracle", "target_elf", "tck", "binding"]
+    for ws in wss:
+        need += [f"{ws}.{x}" for x in ("fmt", "clippy", "test", "doctest", "doctest_count", "msrv_1_88")]
+        need += [f"{ws}.miri.{t}" for t in MIRI]
+    need += ["safety-core.forbid_unsafe_rustc"] if "safety-core" in wss else []
+    na_ok |= {"shell.msrv_1_88", *(f"shell.miri.{t}" for t in MIRI)}
+    na_ok |= {"proofs", "oracle"} if "safety-core" not in wss else set()
+    na_ok |= {"target_elf"} if not {"safety-core", "safety-bindings"} & set(wss) else set()
+    na_ok |= {"tck"} if profile not in ("shell-only", "dual-workspace") else set()
+problems = [f"{n}: required stage absent" for n in need if n not in last]
+for n, s in last.items():
+    st = s["status"]
+    if st in ("FAIL", "MISSING") or st not in ("PASS", "NOT_APPLICABLE", "WARN"):
+        problems.append(f"{n}: {st}")
+    elif st == "NOT_APPLICABLE" and n in need and n not in na_ok:
+        problems.append(f"{n}: NOT_APPLICABLE is not allowed for profile {profile}")
+    elif st == "WARN" and not n.endswith(".doctest_count"):
+        problems.append(f"{n}: WARN is not an accepted outcome")
+ok = not problems
+host = ok and profile != "bootstrap-only"
+verdict = "PASS" if host else ("SETUP_ONLY_PASS" if ok else "FAIL")
+d = {"schema": "up-verify-harness-slice-receipt-v3", "profile": profile,
+     "input_mode": "staged-tree" if staged else "git-checkout", "manifest_sha256": U.sha256_file(sys.argv[3]),
+     "repo_tree_sha256": sys.argv[4], "harness_sha256": U.harness_digest(), "required_stages": need,
+     "stages": list(last.values()), "problems": problems, "failed_or_missing": [p.split(":")[0] for p in problems],
+     "verdict": verdict, "HOST_VERIFICATION_PASS": host, "PRODUCT_QUALIFICATION_PASS": False,
+     "readiness": dict(U.READINESS),
      "qualification_blockers": ["Ferrocene 26.11.0 qualified toolchain not used", "no final ECU image on real silicon",
                                 "QEMU results are QEMU_EMULATED_ONLY", "no safety case"]}
 U.atomic_write_text(sys.argv[2], json.dumps(d, indent=2) + "\n")
-print(f"VERIFY_SLICE {d['verdict']} HOST_VERIFICATION_PASS={host} PRODUCT_QUALIFICATION_PASS=False "
-      f"failed_or_missing={bad} PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO")
+print(f"VERIFY_SLICE {verdict} HOST_VERIFICATION_PASS={host} PRODUCT_QUALIFICATION_PASS=False "
+      f"problems={problems} PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO")
 PY
-"$BIN/check-git-guard" --receipt-file "$OUT/SLICE_RECEIPT.json" > "$OUT/receipt_nogo.log" 2>&1 \
-  || die "slice receipt does not keep the NO-GO readiness values"
-python3 -IB -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["HOST_VERIFICATION_PASS"] else 1)' "$OUT/SLICE_RECEIPT.json"
+publish "$CAND"
+python3 -IB -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["verdict"] in ("PASS", "SETUP_ONLY_PASS") else 1)' "$RECEIPT"
