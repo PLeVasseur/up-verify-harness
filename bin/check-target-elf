@@ -28,8 +28,10 @@ BOTH the rlib objects and the linked image with llvm-objdump-21 / llvm-readelf-2
   (32-bit `__aeabi_[u]idiv[mod]`, `__[u]{div,mod}si3`, 64/128-bit `__aeabi_[u]ldivmod`,
   `__[u]{div,mod}{d,t}i3`, `__[u]divmod{s,d,t}i4`) are rejected, referenced or defined;
 * `.stack_sizes` + the call graph give a worst-case stack per root. Direct self-calls are edges
-  (recursion), register-indirect calls and tail jumps (`blx/bx rN`, `blr/br xN`, `jalr`, `jr rN`,
-  `call/jmp *`), calls or tail jumps to non-function addresses, and reachable functions with no
+  (recursion), register-indirect calls and tail jumps (`blx/bx rN`, `blr/br xN`, `blra*/bra*`,
+  `jalr`, `jr rN`, `call/jmp *`; a register operand is recognised before any `<symbol>` annotation,
+  so `blx r3 <callee>` stays indirect), Thumb table branches (`tbb`/`tbh`), calls or tail jumps to
+  non-function addresses, and reachable functions with no
   `.stack_sizes` record make the bound unknown. ARM/Thumb condition suffixes and `.w`/`.n`
   qualifiers are normalised first (`blne <self>` is recursion, `blxne r3`/`bxne r3` are indirect).
   A bare-metal image fails on an unknown or cyclic bound whether or not --stack-budget is
@@ -113,6 +115,12 @@ BRANCH = re.compile(r"^(j|b|call|bl|jal|c\.j|tail|cb|tb)")
 # .w/.n width qualifier; `blne`, `blxne r3`, `bxeq r0`, `bl.w` classify exactly like `bl`, `blx`, `bx`.
 # Alternation order plus backtracking keeps `bls`/`blt`/`ble`/`blo` as conditional `b`, never `bl`.
 ARM_COND_XFER = re.compile(r"^(blx|bx|bl|b)(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?(?:\.w|\.n)?$")
+# Thumb table branches (any condition inside an IT block, any width): the target is loaded from a
+# runtime-indexed table, so they are never a resolved transfer.
+ARM_TABLE_BRANCH = re.compile(r"^tb[bh](eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?(?:\.w|\.n)?$")
+# A register operand. It is recognised BEFORE any `<symbol>` annotation is read, so an annotated
+# register transfer (`blx r3 <callee>`) stays indirect: the annotation never names its target.
+TRANSFER_REG = re.compile(r"(?:r(?:1[0-5]|[0-9])|sp|lr|pc|ip|fp|sl|sb|[xw](?:30|[12][0-9]|[0-9])|wsp|xzr|wzr)(?![\w.])")
 
 
 def norm_mn(arch, mn: str) -> str:
@@ -371,23 +379,29 @@ def classify_row(arch, r, where, v, stats, maps=()):
 
 
 def indirect_transfer(arch, r) -> bool:
-    """Register-indirect call or tail jump (returns excluded)."""
+    """Register-indirect call or tail jump (returns excluded). A register first operand is
+    recognised before any `<symbol>` annotation, so an annotation never turns a register transfer
+    into a direct one."""
     mn, ops = norm_mn(arch, r["mn"]), r["ops"].replace(" ", "")
     first = ops.split(",")[0]
+    reg_first = bool(TRANSFER_REG.match(first))
     if arch == "x86_64":
         return mn in ("call", "callq", "jmp", "jmpq") and ops.startswith("*")
     if arch == "arm":
         if mn == "bx":  # only `bx lr` (any condition) returns; bx sp, bx pc and bx rN are transfers
             return ops != "lr"
-        if mn == "blx":  # a register blx (lr, sp and pc included) has no resolved target
-            return "<" not in ops
-        if mn.startswith("bxj"):
-            return True
+        if mn == "blx":  # a register blx (lr, sp and pc included, annotated or not) has no resolved target
+            return reg_first or "<" not in ops
+        if mn in ("b", "bl") and reg_first:
+            return True  # never valid encodings; a listing claiming one fails closed
+        if mn.startswith("bxj") or ARM_TABLE_BRANCH.match(r["mn"]):
+            return True  # bxj, and tbb/tbh table branches (target loaded from a runtime-indexed table)
         if mn.startswith("ldm") and re.search(r"[{,]pc[},]", ops) and first not in ("sp", "sp!"):
             return True  # ldm rN, {..., pc} loads pc from a non-stack address
         return first == "pc" and not mn.startswith(("cmp", "cmn", "tst", "teq", "str", "stm", "push", "pld", "vst"))
     if arch == "aarch64":
-        return mn in ("blr", "br") or mn.startswith(("blra", "bra")) or (mn == "ret" and ops not in ("", "x30"))
+        return (mn in ("blr", "br") or mn.startswith(("blra", "bra")) or (mn == "ret" and ops not in ("", "x30"))
+                or (mn in ("b", "bl") and reg_first))
     # RISC-V `jr`/`c.jr` other than `jr ra`: indirect unless call_graph resolves it as a verified
     # auipc+jr tail call to a unique function (riscv_tail_target)
     return (mn in ("jalr", "c.jalr") and "<" not in r["ops"]) or (mn in ("jr", "c.jr") and first != "ra")
