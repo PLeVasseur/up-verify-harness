@@ -38,26 +38,50 @@ def sha256_file(path) -> str:
     return h.hexdigest()
 
 
-def tree_sha256(root, skip=("target", ".lake", ".git")) -> str:
-    """Digest of every regular file below `root` (sorted relative path + content digest)."""
+def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False) -> str:
+    """Digest of every regular file below `root` (sorted relative path + content digest). The `skip`
+    names are ignored ONLY as top-level entries of `root` (root/target, root/.lake and root/.git:
+    build output and VCS data), so a nested source directory such as src/target/mod.rs is always
+    hashed. nested_skip=True skips them at any depth; only the repository snapshot of verify_slice.sh
+    (whose scratch copy deletes every target/ directory) and the harness digest use it. A symlink in
+    the hashed part fails closed."""
     root = Path(root)
     h = hashlib.sha256()
-    for p in sorted(root.rglob("*")):
-        rel = p.relative_to(root)
-        if any(part in skip for part in rel.parts):
-            continue
-        if p.is_symlink():
-            raise SystemExit(f"UVH FAIL: symlink inside audited tree: {p}")
-        if p.is_file():
-            h.update(f"{rel.as_posix()}\0{sha256_file(p)}\n".encode())
+    files = []
+    for cur, dirs, names in os.walk(root, followlinks=False):
+        rel_cur = Path(cur).relative_to(root)
+        for n in sorted(dirs):
+            rel = rel_cur / n
+            if n in skip and (nested_skip or rel_cur == Path(".")):
+                dirs.remove(n)
+            elif (root / rel).is_symlink():
+                raise SystemExit(f"UVH FAIL: symlink inside audited tree: {root / rel}")
+        for n in names:
+            rel = rel_cur / n
+            if n in skip and (nested_skip or rel_cur == Path(".")):
+                continue
+            if (root / rel).is_symlink():
+                raise SystemExit(f"UVH FAIL: symlink inside audited tree: {root / rel}")
+            if (root / rel).is_file():
+                files.append(rel)
+    for rel in sorted(files):  # Path order (by component), exactly as before
+        h.update(f"{rel.as_posix()}\0{sha256_file(root / rel)}\n".encode())
     return h.hexdigest()
+
+
+def tree_symlinks(root) -> list:
+    """Every symlink anywhere below `root`, skipped directories included (never followed)."""
+    out = []
+    for cur, dirs, names in os.walk(root, followlinks=False):
+        out += [Path(cur) / n for n in (*dirs, *names) if (Path(cur) / n).is_symlink()]
+    return sorted(out)
 
 
 canonical_tree_sha256 = tree_sha256
 
 
 def harness_digest() -> str:
-    return tree_sha256(HARNESS, skip=(".git", "__pycache__"))
+    return tree_sha256(HARNESS, skip=(".git", "__pycache__"), nested_skip=True)
 
 
 def load_json(path):
@@ -85,10 +109,18 @@ def checked_path(p) -> Path:
 
 
 def raw_path_has_symlink(p):
-    cur = Path(os.path.abspath(p))
-    for part in (cur, *cur.parents):
-        if part.is_symlink():
-            return part
+    """The first symlink among the components of `p` exactly as written (a relative path is taken
+    from the working directory), checked BEFORE any `..` is collapsed: `link/../x` reports `link`,
+    where os.path.abspath would have dropped it. None when no component is a symlink."""
+    raw = os.fspath(p)
+    cur = raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw)
+    walked = os.sep
+    for part in cur.split(os.sep):
+        if part in ("", "."):
+            continue
+        walked = os.path.join(walked, part)
+        if os.path.islink(walked):
+            return Path(walked)
     return None
 
 
@@ -621,8 +653,9 @@ def parse_deps(values, own_crate=None) -> list:
     """`--dep <crate_name>=<path to src/lib.rs>` (repeatable, used by check-oracle and check-target-elf)
     -> [(crate_name, resolved src/lib.rs)] in declared order. Fails closed (UVH FAIL) on bad syntax,
     a crate name outside [a-z_][a-z0-9_]*, a duplicate name or the audited crate's own name, a path
-    with a symlink component or that is not a regular `<crate>/src/lib.rs`, or a symlink anywhere in
-    the dependency crate tree (whose digest the receipts record)."""
+    with a symlink component (every component as written, before `..` is collapsed) or that is not
+    a regular `<crate>/src/lib.rs`, or a symlink anywhere in the dependency crate tree, its target/,
+    .git/ and .lake/ directories included (the receipts record the crate's tree digest)."""
     deps, seen = [], set()
     for v in values:
         name, sep, src = str(v).partition("=")
@@ -637,7 +670,8 @@ def parse_deps(values, own_crate=None) -> list:
         p = p.resolve()
         if p.name != "lib.rs" or p.parent.name != "src":
             raise SystemExit(f"UVH FAIL: --dep {name}: {src} is not a crate's src/lib.rs")
-        tree_sha256(p.parent.parent)  # raises on any symlink inside the dependency crate
+        if links := tree_symlinks(p.parent.parent):
+            raise SystemExit(f"UVH FAIL: --dep {name}: symlink inside the dependency crate: {links[0]}")
         seen.add(name)
         deps.append((name, p))
     return deps
@@ -655,6 +689,31 @@ def trusted_dep_args(manifest, vendor=None) -> list:
         else:
             out += ["--dep", d["package"].replace("-", "_") + "=" + str(Path(vendor) / d["package"] / "src" / "lib.rs")]
     return out
+
+
+def dep_digest_binding(manifest, vendor, receipts: dict) -> list:
+    """verify_slice.sh binding of the reviewed trusted safety deps: check-oracle and check-target-elf
+    must each have compiled exactly the copies that offline_deps staged into `vendor`: the declared
+    crate names in declared order, each `src` = <vendor>/<package>/src/lib.rs, and each recorded
+    crate_tree_sha256 = the digest of that staged copy now. `receipts` maps oracle / target_elf to
+    its parsed receipt (an absent receipt is judged by the required-stage table). [] means bound."""
+    deps = load_slice_manifest(manifest)["trusted_safety_deps"]
+    if deps and not vendor:
+        return [f"{len(deps)} trusted_safety_deps declared but no verified offline vendor copy was staged"]
+    want = {}
+    for d in deps:
+        src = (Path(vendor) / d["package"] / "src" / "lib.rs").resolve()
+        want[d["package"].replace("-", "_")] = {"src": str(src), "crate_tree_sha256": tree_sha256(src.parent.parent)}
+    probs = []
+    for k in ("oracle", "target_elf"):
+        if k not in receipts:
+            continue
+        got = receipts[k].get("inputs", {}).get("deps")
+        got = {n: {"src": v.get("src"), "crate_tree_sha256": v.get("crate_tree_sha256")} for n, v in got.items()} \
+            if isinstance(got, dict) and all(isinstance(v, dict) for v in got.values()) else got
+        if got != want or (isinstance(got, dict) and list(got) != list(want)):
+            probs.append(f"{k}: compiled deps {got} != staged vendor deps {want}")
+    return probs
 
 
 class Receipt:

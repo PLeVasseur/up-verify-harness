@@ -90,7 +90,9 @@ SCRATCH=$(mktemp -d "${TMPDIR:-/var/tmp}/uvh-vs.XXXXXXXX")
 trap 'rm -rf "$SCRATCH"' EXIT
 export TMPDIR=$SCRATCH/tmp CARGO_HOME=$HOME/.cargo
 mkdir -p "$TMPDIR"
-digest() { python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U; print(U.tree_sha256(sys.argv[2]))' "$BIN" "$1"; }
+# Repository snapshot digest: target/, .lake/ and .git/ are skipped at any depth, matching the scratch
+# copy (which deletes every target/ directory). The tool receipts hash crates strictly (root-level only).
+digest() { python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U; print(U.tree_sha256(sys.argv[2], nested_skip=True))' "$BIN" "$1"; }
 SRC_BEFORE=$(digest "$REPO")
 cp -a "$REPO" "$SCRATCH/repo"
 R=$SCRATCH/repo
@@ -139,7 +141,7 @@ fi
 
 # 2. reviewed cross-repo safety dependencies, staged offline into the scratch copy's .cargo/
 NDEPS=$(python3 -IB -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("trusted_safety_deps", [])))' "$M")
-TRUSTED=() DEPARGS=()
+TRUSTED=() DEPARGS=() VENDOR=""
 # dep_args [<vendor>]: uvh_common.trusted_dep_args, one argument per line. A failure here aborts the run
 # (never an empty argument list that silently drops the trusted dependencies).
 dep_args() { python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
@@ -157,6 +159,7 @@ if [[ $NDEPS -gt 0 ]]; then
     if [[ $(tail -1 "$STAGES" | cut -f1,2) == $'offline_deps\tPASS' ]]; then
       out=$(dep_args "$SCRATCH/vendor") || die "cannot build the --dep arguments from $MANIFEST"
       mapfile -t DEPARGS <<< "$out"
+      VENDOR=$SCRATCH/vendor
     fi
   fi
 fi
@@ -251,8 +254,9 @@ elif [[ $PROFILE == shell-only || $PROFILE == dual-workspace ]]; then
   record tck MISSING "profile $PROFILE requires the fail-closed Gherkin TCK command (tck_command)"
 else record tck NOT_APPLICABLE "profile $PROFILE exposes no shell API for the Gherkin TCK"; fi
 
-# 7. cross-stage binding: one harness, one crate, one pinned spec across proofs / oracle / ELF
-run_stage binding python3 -IB - "$SD" "$BIN" "$M" <<'PY'
+# 7. cross-stage binding: one harness, one crate, one pinned spec across proofs / oracle / ELF, and the
+# trusted deps that oracle and ELF compiled are exactly the staged, verified vendor copies
+run_stage binding python3 -IB - "$SD" "$BIN" "$M" "$VENDOR" <<'PY'
 import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[2])
@@ -270,6 +274,11 @@ if "proofs" in rec and "oracle" in rec:
     pm = next((c.get("spec_modules", {}) for c in rec["proofs"]["checks"] if c["id"] == "a02.staged_spec_blob_identity"), {})
     om = next((c.get("spec_modules", {}) for c in rec["oracle"]["checks"] if c["id"] == "spec.pinned_origin"), {})
     probs += [f"{k}: oracle blob {om[k]} != proofs blob {pm[k]}" for k in sorted(set(pm) & set(om)) if pm[k] != om[k]]
+dprobs = U.dep_digest_binding(sys.argv[3], sys.argv[4] or None, rec)
+probs += dprobs
+ndeps = len(m.get("trusted_safety_deps", []))
+print(f"DEPS_BINDING {'FAIL' if dprobs else 'PASS'} {ndeps} trusted dep(s); oracle/target_elf deps = staged vendor digests: "
+      f"{ {k: rec[k]['inputs'].get('deps') for k in ('oracle', 'target_elf') if k in rec} }")
 print(f"BINDING {'FAIL' if probs else 'PASS'} receipts={sorted(rec)} crates={crates} spec_pins={pins}; " + "; ".join(probs))
 sys.exit(1 if probs else 0)
 PY
