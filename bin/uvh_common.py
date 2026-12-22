@@ -1095,6 +1095,43 @@ def run(cmd, cwd=None, env=None, log=None, timeout=None, stdin=None):
     return rc, out
 
 
+def toolchain_pins() -> dict:
+    return load_json(HARNESS / "registry" / "TOOLCHAIN_PINS.json")
+
+
+def rustc_pin_problem(rustc) -> str:
+    """"" when `rustc -Vv` reports exactly the pinned stable release and commit-hash, else why not.
+    This checks what the executable says about itself; it does not authenticate the executable."""
+    pin = toolchain_pins()["stable"]
+    rc, out = run([rustc, "-Vv"])
+    said = dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
+    want = {"release": pin["release"], "commit-hash": pin["commit"]}
+    got = {k: said.get(k) for k in want}
+    return "" if rc == 0 and got == want else f"{rustc} reports {got} (exit {rc}), pinned {want}"
+
+
+def lean_pin_problem(project) -> str:
+    """"" when the project's lean-toolchain file names exactly the pinned Lean toolchain, else why not."""
+    pin, path = toolchain_pins()["lean"]["toolchain"], Path(project) / "lean-toolchain"
+    try:
+        have = path.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError) as exc:
+        return f"lean-toolchain is unreadable: {exc}"
+    return "" if have == pin else f"lean-toolchain names {have!r}, pinned {pin!r}"
+
+
+def tool_record(tool, manager=None, cwd=None) -> dict:
+    """{path, sha256} of the executable a check runs, for the receipt. `manager` (rustup, elan)
+    resolves a proxy to the executable it selects in `cwd`. Recorded for review, not pinned."""
+    path, mgr = shutil.which(str(tool)), shutil.which(manager) if manager else None
+    if path and mgr and Path(path).parent == Path(mgr).parent:  # a proxy lives beside its manager
+        rc, out = run([mgr, "which", Path(path).name], cwd=cwd)
+        path = out.strip() if rc == 0 else path
+    if not path or not Path(path).is_file():
+        return {"path": None, "sha256": None}
+    return {"path": str(Path(path).resolve()), "sha256": sha256_file(path)}
+
+
 def base_env(**extra) -> dict:
     env = {k: os.environ[k] for k in ("PATH", "HOME", "RUSTUP_HOME", "CARGO_HOME", "TMPDIR",
                                       "LEAN_NUM_THREADS", "CARGO_BUILD_JOBS", "RAYON_NUM_THREADS")
