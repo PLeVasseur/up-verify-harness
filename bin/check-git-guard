@@ -13,20 +13,28 @@
 #                eclipse-uprotocol/<repo>, upstream push URL = DISABLED; commit1 parent = base.
 #   independent  remote {origin} = PLeVasseur/<repo>; branch proven-from-scratch.
 #   net-new      remote {origin} = PLeVasseur/<repo>; branch main; commit1 is the only root.
-#   All: Git top-level; full history; no url.*.pushInsteadOf; insteadOf only to PLeVasseur;
-#   no push refspecs/mirrors; push routing only to origin; no grafts or refs/replace.
+#   All: Git top-level; full history; exactly the remotes above, by exact name; a verified origin push
+#   URL; no url.*.pushInsteadOf; insteadOf only to PLeVasseur/ or one non-parked PLeVasseur/<repo> (no
+#   `..`); no push refspecs/mirrors; push routing only to origin; no grafts, refs/replace or legacy
+#   .git/remotes and .git/branches entries; core.commentChar / core.commentString unset or `#`.
 #   remote.origin.gh-resolved is OPTIONAL (a fresh clone is valid) but, when set, must be exactly
 #   `base`; any other value (e.g. eclipse-uprotocol/<repo>) would retarget `gh pr create`. gh-resolved
 #   on any other remote is rejected.
 # Message rules (every commit in range, and --commit-msg-file before committing), on raw lines:
 #   the last non-empty line is exactly `Signed-off-by: Pete LeVasseur <plevasseur@gmail.com>` and it
 #   is the only line starting with Signed-off-by (any case/spacing); raw author and committer =
-#   Pete LeVasseur <plevasseur@gmail.com> (range mode); ZERO `Co-Authored-By:` lines (any case);
+#   Pete LeVasseur <plevasseur@gmail.com> (range mode); ZERO `Co-Authored-By:` lines (any case; in a
+#   --commit-msg-file also inside a `#` comment line);
 #   the three exact lines `PRODUCTION = NO-GO`, `SILICON_QUALIFICATION = NO-GO`, `ASIL-B = NO-GO`
-#   (the pinned registry commit1 is exempt), and no other line assigning or claiming a value for
-#   PRODUCTION, SILICON_QUALIFICATION or ASIL-B / ASIL_B.
-# --receipt-file <json> checks a harness receipt keeps all three NO-GO values and, if present,
-#   PRODUCT_QUALIFICATION_PASS is the JSON value false.
+#   (the pinned registry commit1 is exempt), and no other line where one of the keys PRODUCTION,
+#   SILICON[_ ]QUALIFICATION, ASIL-B / ASIL_B / ASIL B or PRODUCT_QUALIFICATION_PASS is followed by
+#   `=`, `:`, `:=`, `==` or `is` and one of the values *GO, PASS, PASSED, READY, YES, TRUE, CERTIFIED,
+#   QUALIFIED, APPROVED or OK (any case). Other wordings are left to Council review, and so are line
+#   width and Conventional Commit style.
+# --receipt-file <json> checks a harness receipt keeps all three NO-GO values, that every
+#   evidence_class in it is QEMU_EMULATED_ONLY and no string value is PRODUCT_QUALIFICATION_PASS, and
+#   that PRODUCT_QUALIFICATION_PASS is the JSON value false (required in a receipt-v2 or
+#   slice-receipt-v3, optional elsewhere).
 #
 # Usage: check-git-guard [--repo <path> --repo-role <role>] [--commit-msg-file <file>]...
 #                        [--receipt-file <json>]... [--receipt <out.json>]
@@ -58,7 +66,7 @@ while (($#)); do
         --commit-msg-file) MSG_FILES+=("$2") ;; --receipt-file) RECEIPTS+=("$2") ;;
       esac
       shift 2 ;;
-    -h|--help) sed -n '4,30p' "$SCRIPT"; exit 0 ;;
+    -h|--help) sed -n '4,40p' "$SCRIPT"; exit 0 ;;
     *) die "unknown argument: $1 (base/signer/registry come only from the pinned registry)" ;;
   esac
 done
@@ -80,7 +88,7 @@ check_message() {
     fi
     case $line in
       'PRODUCTION = NO-GO'|'SILICON_QUALIFICATION = NO-GO'|'ASIL-B = NO-GO') ;;
-      *) if [[ ${line^^} =~ (^|[^A-Z0-9_-])(PRODUCTION|SILICON_QUALIFICATION|ASIL[-_[:space:]]?B)[[:space:]]*(=|==|:|:=|IS)[[:space:]]*[A-Z-]*GO([^A-Z0-9_]|$) ]]; then
+      *) if [[ ${line^^} =~ (^|[^A-Z0-9_-])(PRODUCTION|SILICON[_[:space:]]?QUALIFICATION|ASIL[-_[:space:]]?B|PRODUCT_QUALIFICATION_PASS)[[:space:]]*(=|==|:|:=|IS)[[:space:]]*([A-Z-]*GO|PASS|PASSED|READY|YES|TRUE|CERTIFIED|QUALIFIED|APPROVED|OK)([^A-Z0-9_]|$) ]]; then
            fail "$label: readiness line '$line' is not one of the exact NO-GO disclosures"
          fi ;;
     esac
@@ -96,6 +104,9 @@ check_message() {
 
 for f in "${MSG_FILES[@]}"; do
   [[ -f $f && ! -L $f ]] || die "commit message file missing or a symlink: $f"
+  if grep -qiE '^[#[:space:]]*co-authored-by[[:space:]]*:' "$f"; then
+    fail "commit-msg-file $f holds a Co-Authored-By: line (forbidden, also in a comment)"
+  fi
   # Drop comment lines exactly as `git commit` does before checking.
   check_message "commit-msg-file $f" 0 < <(grep -v '^#' "$f" || true)
 done
@@ -106,8 +117,21 @@ for r in "${RECEIPTS[@]}"; do
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 r = d.get("readiness", {})
+def walk(v):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if k == "evidence_class" and x != "QEMU_EMULATED_ONLY":
+                sys.exit(f"evidence_class {x!r} is not QEMU_EMULATED_ONLY")
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+    elif v == "PRODUCT_QUALIFICATION_PASS":
+        sys.exit("a value claims PRODUCT_QUALIFICATION_PASS")
+walk(d)
 bad = [k for k in ("PRODUCTION", "SILICON_QUALIFICATION", "ASIL-B") if r.get(k) != "NO-GO"]
-pq = d.get("PRODUCT_QUALIFICATION_PASS", False)
+need = d.get("schema") in ("up-verify-harness-receipt-v2", "up-verify-harness-slice-receipt-v3")
+pq = d.get("PRODUCT_QUALIFICATION_PASS", None if need else False)
 if bad or pq is not False:
     sys.exit(f"readiness {r} / PRODUCT_QUALIFICATION_PASS={pq}")
 ' "$r" || fail "receipt $r does not keep PRODUCTION/SILICON_QUALIFICATION/ASIL-B = NO-GO"
@@ -151,43 +175,55 @@ PY
   [[ $(cd "$TOP" && pwd -P) == "$REPO" ]] || die "--repo must be the Git top-level ($TOP)"
   COMMON=$(g rev-parse --path-format=absolute --git-common-dir)
   [[ ! -e $COMMON/info/grafts && ! -L $COMMON/info/grafts ]] || fail "legacy grafts file present"
+  for legacy in remotes branches; do  # an EMPTY branches/ from the Git template is fine
+    [[ ! -L $COMMON/$legacy && -z $(ls -A "$COMMON/$legacy" 2>/dev/null) ]] || fail "legacy .git/$legacy entries present (unchecked push targets)"
+  done
   [[ -z $(g for-each-ref --format='%(refname)' refs/replace/) ]] || fail "replace refs present (history substitution)"
   [[ $(g rev-parse --is-shallow-repository) == false ]] || fail "full history required"
   BRANCH=$(g symbolic-ref --quiet --short HEAD 2>/dev/null) || die "HEAD is detached or unborn"
   [[ $BRANCH == "${R[active_branch]}" ]] || fail "branch '$BRANCH' != registry '${R[active_branch]}'"
   FORK_RE="^(git@github\.com:|https://github\.com/|ssh://git@github\.com/)PLeVasseur/${NAME//./\\.}(\.git)?\$"
   UP_RE="^(git@github\.com:|https://github\.com/)eclipse-uprotocol/${NAME//./\\.}(\.git)?\$"
-  mapfile -t REMOTES < <(g remote)
-  want=origin; [[ $CLASS == fork ]] && want="origin upstream"
-  have=$(printf '%s\n' "${REMOTES[@]}" | sort | tr '\n' ' ' | sed 's/ $//')
-  [[ $have == "$want" ]] || fail "remotes '$have' != required '$want' for class $CLASS"
+  mapfile -t REMOTES < <(g remote | sort)
+  WANT=(origin); [[ $CLASS == fork ]] && WANT=(origin upstream)
+  # element by element: a single remote named `origin upstream` is not the two remotes
+  [[ ${#REMOTES[@]} -eq ${#WANT[@]} && ${REMOTES[0]:-} == "${WANT[0]}" && ${REMOTES[1]:-} == "${WANT[1]:-}" ]] \
+    || fail "remotes '${REMOTES[*]}' (${#REMOTES[@]}) != required '${WANT[*]}' (${#WANT[@]}) for class $CLASS"
   ORIGIN_PUSH=""
   for remote in "${REMOTES[@]}"; do
     mapfile -t pushes < <(g remote get-url --push --all -- "$remote")
     mapfile -t fetches < <(g remote get-url --all -- "$remote")
     [[ ${#pushes[@]} -eq 1 && ${#fetches[@]} -eq 1 ]] || { fail "remote '$remote' needs exactly one fetch and one push URL"; continue; }
     if [[ $remote == origin ]]; then
-      [[ ${pushes[0]} =~ $FORK_RE && ${fetches[0]} =~ $FORK_RE ]] || fail "origin must be PLeVasseur/$NAME (fetch=${fetches[0]} push=${pushes[0]})"
-      ORIGIN_PUSH=${pushes[0]}
+      if [[ ${pushes[0]} =~ $FORK_RE && ${fetches[0]} =~ $FORK_RE ]]; then ORIGIN_PUSH=${pushes[0]}
+      else fail "origin must be PLeVasseur/$NAME (fetch=${fetches[0]} push=${pushes[0]})"; fi
     elif [[ $remote == upstream ]]; then
       [[ ${fetches[0]} =~ $UP_RE ]] || fail "upstream fetch URL must be eclipse-uprotocol/$NAME"
       [[ ${pushes[0]} == DISABLED ]] || fail "upstream push URL must be DISABLED (got ${pushes[0]})"
+    else
+      fail "unexpected remote '$remote'"
     fi
   done
+  [[ -n $ORIGIN_PUSH ]] || fail "no verified origin push URL"
   if ! cfg_err=$(g config --null --list | python3 -IB -OO -c '
-import sys
-cls, branch = sys.argv[1], sys.argv[2]
+import re, sys
+cls, branch, parked = sys.argv[1], sys.argv[2], sys.argv[3].split()
 recs = sys.stdin.buffer.read().split(b"\0")
 if recs.pop():
     sys.exit("truncated Git configuration")
-ok_bases = ("https://github.com/PLeVasseur/", "git@github.com:PLeVasseur/", "ssh://git@github.com/PLeVasseur/")
+BASE = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)PLeVasseur/(?:([A-Za-z0-9._-]+?)(?:\.git)?/?)?")
+def ok_base(base):
+    m = BASE.fullmatch(base)
+    return bool(m) and (m.group(1) is None or (m.group(1) not in (".", "..") and m.group(1).lower() not in parked))
 for rec in recs:
     key, _, val = rec.decode("utf-8").partition("\n")
     low = key.lower()
     if low.startswith("url.") and low.endswith(".pushinsteadof"):
         sys.exit(f"url.*.pushInsteadOf is forbidden: {key}={val!r}")
-    if low.startswith("url.") and low.endswith(".insteadof") and not key[4:-10].startswith(ok_bases):
-        sys.exit(f"insteadOf rewrites to a non-PLeVasseur base: {key}")
+    if low.startswith("url.") and low.endswith(".insteadof") and not ok_base(key[4:-10]):
+        sys.exit(f"insteadOf rewrites to a non-PLeVasseur base, a parked repository or a path outside one repository: {key}")
+    if low in ("core.commentchar", "core.commentstring") and val != "#":
+        sys.exit(f"{key}={val!r} changes which message lines are comments; only # is accepted")
     if (low == "remote.pushdefault" or low == f"branch.{branch}.remote".lower()
             or (low.startswith("branch.") and low.endswith(".pushremote"))) and val != "origin":
         sys.exit(f"forbidden push routing {key}={val!r}")
@@ -199,7 +235,7 @@ for rec in recs:
         if low.endswith((".url", ".pushurl")) and "eclipse-uprotocol" in val.lower() \
                 and not (cls == "fork" and low == "remote.upstream.url"):
             sys.exit(f"eclipse-uprotocol URL not permitted here: {key}={val!r}")
-' "$CLASS" "$BRANCH" 2>&1); then fail "Git config: $cfg_err"; fi
+' "$CLASS" "$BRANCH" "$PARKED_ROLES" 2>&1); then fail "Git config: $cfg_err"; fi
   C1=${R[commit1_sha]}
   if [[ $(g cat-file -t "$C1" 2>/dev/null) != commit ]]; then
     fail "pinned commit1 $C1 missing"; RANGE=""
