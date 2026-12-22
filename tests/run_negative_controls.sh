@@ -192,6 +192,44 @@ echo '#![no_std]' > bind/safety-bindings/crates/b/src/lib.rs
 wsb wb8 --repo-root bind --profile audited-binding
 expect "R2-W4 a safety-bindings path dependency outside the repository fails with a receipt (no crash)" wb8 'safety-bindings.b.direction' FAIL "outside safety-bindings/"
 
+# R3: a downstream repository (wire/transport/streamer) consumes up-core as a reviewed trusted git
+# dependency. cargo cannot fetch offline, so a cargo wrapper resolves a local up-core copy and reports it
+# with the pinned git source, exactly as `cargo metadata` does for `git = ..., rev = ...`.
+UPC_REV=3333333333333333333333333333333333333333
+mkcore upc 2021 && mkdir -p dn/safety-core/crates/up-wire-x-core/src
+printf '[workspace]\nmembers = ["crates/up-wire-x-core"]\nresolver = "2"\n[profile.release]\nopt-level = 2\npanic = "abort"\noverflow-checks = true\ncodegen-units = 1\n' > dn/safety-core/Cargo.toml
+printf "[package]\nname = \"up-wire-x-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.88\"\n[dependencies]\nup-core = { path = \"$SCRATCH/upc/safety-core/crates/up-core\" }\n[lints.rust]\nunsafe_code = \"forbid\"\n$LINTS" > dn/safety-core/crates/up-wire-x-core/Cargo.toml
+printf '//! Downstream wire core.\n#![no_std]\n#![forbid(unsafe_code)]\npub use up_core::observe;\n' > dn/safety-core/crates/up-wire-x-core/src/lib.rs
+(cd dn/safety-core && cargo generate-lockfile --offline -q)
+cat > fakecargo <<SH
+#!/bin/bash
+set -o pipefail
+# cargo metadata, with the local up-core reported as git+https://github.com/PLeVasseur/up-rust?rev=$UPC_REV
+"$(command -v cargo)" "\$@" | python3 -IB -c '
+import json, sys
+src = "git+https://github.com/PLeVasseur/up-rust?rev=$UPC_REV#$UPC_REV"
+d = json.load(sys.stdin)
+for p in d["packages"]:
+    if p["name"] == "up-core" and p["id"] not in d["workspace_members"]:
+        p["source"] = src
+    for dep in p["dependencies"]:
+        if dep["name"] == "up-core":
+            dep.pop("path", None); dep["source"] = src
+print(json.dumps(d))'
+SH
+chmod +x fakecargo
+[[ -f dn/safety-core/Cargo.lock ]] || bad "fixture dn/safety-core/Cargo.lock did not build"
+wsb wb9 --repo-root dn --profile pure-core --repo-role up-wire-protobuf-rust --cargo "$SCRATCH/fakecargo" \
+  --trusted-dep "up-core=https://github.com/PLeVasseur/up-rust#$UPC_REV"
+expect "R3-W1 a downstream crate with --trusted-dep up-core=<pinned rev> is accepted (positive control)" wb9 '.*' PASS
+expect "      ... the trusted up-core edge itself is verified" wb9 'safety-core.dep.up-core' PASS "PLeVasseur/up-rust?rev=$UPC_REV"
+wsb wb10 --repo-root dn --profile pure-core --repo-role up-wire-protobuf-rust --cargo "$SCRATCH/fakecargo" \
+  --trusted-dep "up-core=https://github.com/PLeVasseur/up-rust#1111111111111111111111111111111111111111"
+expect "R3-W2 a tampered up-core dependency (resolved rev != --trusted-dep rev) is rejected" wb10 'safety-core.dep.up-core' FAIL "pinned git source"
+wsb wb11 --repo-root dn --profile pure-core --repo-role up-rust --cargo "$SCRATCH/fakecargo" \
+  --trusted-dep "up-core=https://github.com/PLeVasseur/up-rust#$UPC_REV"
+expect "      ... and up-rust itself may never take up-core from outside its own workspace" wb11 'safety-core.dep.up-core' FAIL
+
 echo "## check-proofs"
 TCD=${UVH_TOOLCHAIN:-}
 proofs() {  # proofs <name> <crate> <proofs-dir> <obligations> <only> [extra...]
@@ -281,7 +319,7 @@ expect "N7b A01 uninhabited-premise proof without a concrete witness is rejected
 proofs pr6b lt/crates/lt a1 ob-abbrev.json lean
 expect "R2-P3 A01 \`theorem w : AbbrevForall := thm\` (binders hidden in an abbrev) is rejected" pr6b 'a01.spec_anchor_and_witness' FAIL "witness is not closed"
 proofs pr6c lt/crates/lt a1 ob-speconly.json lean
-expect "R2-P4 A01 obligation whose 'function' is the spec constant itself is rejected" pr6c 'a01.spec_anchor_and_witness' FAIL "is not a definition in a generated Gen module"
+expect "R2-P4 A01 obligation whose 'function' is the spec constant itself is rejected" pr6c 'a01.spec_anchor_and_witness' FAIL "is not a definition in the byte-verified Gen.Funs module"
 printf 'import Proofs\naxiom cheat : (2 : Nat) < 0\ntheorem disconnected_w : Gen.f 2 = UPProtocol.UCode.toNat .ok := disconnected 2 cheat\n' > a1/Wit.lean
 printf '{"witness_module": "Wit", "obligations": [{"theorem": "disconnected", "function": "Gen.f", "spec": "UPProtocol.UCode.toNat", "witness": "disconnected_w"}]}\n' > ob-wit.json
 proofs pr6d lt/crates/lt a1 ob-wit.json lean,hygiene
@@ -292,6 +330,59 @@ cp -a a1 a1u && printf 'namespace UPProtocol\ndef toy : Nat := 1\nend UPProtocol
 sed -i '1a import UPProtocol.Spec.Toy' a1u/Proofs.lean
 proofs pr6e lt/crates/lt a1u ob-good.json lean
 expect "R2-P6 a loaded UPProtocol module outside the blob-verified A02 set is rejected" pr6e 'a02.loaded_spec_modules_verified' FAIL "UPProtocol.Spec.Toy"
+expect "R3-P0 positive twin: the canonical bare \`lean_lib UPProtocol\` passes the Lake redirect guard" pr5 'a02.lake_cannot_redirect_upprotocol' PASS
+cp -a a1 a1r && mkdir -p a1r/alt/UPProtocol/Spec && rm -rf a1r/.lake
+{ cat a1r/UPProtocol/Spec/Prelude.lean; echo '-- EDITED decoy compiled instead of the pinned copy'; } > a1r/alt/UPProtocol/Spec/Prelude.lean
+printf 'name = "a1"\ndefaultTargets = ["Proofs"]\n[[lean_lib]]\nname = "Spec"\nroots = ["UPProtocol"]\nsrcDir = "alt"\n[[lean_lib]]\nname = "Gen"\n[[lean_lib]]\nname = "Proofs"\n' > a1r/lakefile.toml
+proofs pr6f lt/crates/lt a1r ob-good.json lean
+expect "R3-P1 a renamed lib (name = \"Spec\", roots = [\"UPProtocol\"], srcDir = \"alt\") cannot redirect UPProtocol" pr6f 'a02.lake_cannot_redirect_upprotocol' FAIL "lean_lib Spec claims ['UPProtocol'] with ['roots', 'srcDir']"
+cp -a a1 a1f && rm -rf a1f/.lake && printf 'import UPProtocol.Spec.Prelude\ndef Gen.g (x : Nat) : Nat := x + 1\n' > a1f/Gen/Other.lean
+cat >> a1f/Proofs.lean <<'LEAN'
+theorem good_g (c : UCode) : Gen.g c.toNat = UCode.toNat c + 1 := rfl
+theorem good_g_w : Gen.g UCode.ok.toNat = UCode.toNat .ok + 1 := good_g .ok
+LEAN
+sed -i '2a import Gen.Other' a1f/Proofs.lean
+ob '{"theorem": "good_g", "function": "Gen.g", "spec": "UPProtocol.UCode.toNat", "witness": "good_g_w"}' ob-other.json
+proofs pr6g lt/crates/lt a1f ob-other.json lean
+expect "R3-P2 A01 'function' in another generated-prefix module (Gen.Other, not byte-verified Gen.Funs) is rejected" pr6g 'a01.spec_anchor_and_witness' FAIL "is not a definition in the byte-verified Gen.Funs module (Gen.Other)"
+expect "      ... while the same project builds and sweeps cleanly (only the A01 module binding fails)" pr6g 'lake.build_wfail|kernel.*|a02.*' PASS
+proofs pr6h lt/crates/lt a1f ob-good.json lean
+expect "      positive twin: the same project with 'function' in Gen.Funs passes A01" pr6h 'a01.*' PASS
+python3 -IB - "$B" <<'PY' && ok "R3-L1 shared uvh_common.lake_redirects rejects every UPProtocol redirect form (13 variants)" || bad "R3-L1 lake_redirects variants"
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+bad = {
+    "lib srcDir": '[[lean_lib]]\nname = "UPProtocol"\nsrcDir = "alt"\n',
+    "renamed lib roots+srcDir": '[[lean_lib]]\nname = "Spec"\nroots = ["UPProtocol"]\nsrcDir = "alt"\n',
+    "renamed lib roots": '[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Spec"\nroots = ["UPProtocol"]\n',
+    "renamed lib globs": '[[lean_lib]]\nname = "Spec"\nglobs = ["UPProtocol.+"]\n',
+    "sub-module glob": '[[lean_lib]]\nname = "Spec"\nglobs = ["UPProtocol.Spec.*"]\n',
+    "lib named for a submodule": '[[lean_lib]]\nname = "UPProtocol.Spec"\n',
+    "anonymous root": '[[lean_lib]]\nname = "Any"\nroots = [""]\n',
+    "defaultFacet on the spec lib": '[[lean_lib]]\nname = "UPProtocol"\ndefaultFacet = "shared"\n',
+    "unrelated lib srcDir": '[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Gen"\nsrcDir = "gen"\n',
+    "exe rooted at UPProtocol": '[[lean_exe]]\nname = "x"\nroot = "UPProtocol"\n',
+    "package srcDir": 'srcDir = "alt"\n[[lean_lib]]\nname = "UPProtocol"\n',
+    "path dependency ships UPProtocol": '[[require]]\nname = "dep"\npath = "dep"\n',
+    "lakefile.lean present": '[[lean_lib]]\nname = "UPProtocol"\n',
+}
+good = '[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Gen"\nglobs = ["Gen.+"]\n[[lean_exe]]\nname = "oracle"\nroot = "Oracle"\n'
+miss = []
+for label, body in [*bad.items(), ("canonical twin", good)]:
+    d = Path(tempfile.mkdtemp())
+    (d / "lakefile.toml").write_text('name = "p"\n' + body)
+    if label == "lakefile.lean present":
+        (d / "lakefile.lean").write_text("import Lake\n")
+    if label.startswith("path dependency"):
+        (d / "dep").mkdir(); (d / "dep" / "UPProtocol.lean").write_text("")
+    got = U.lake_redirects(d)
+    if bool(got) != (label != "canonical twin"):
+        miss.append((label, got))
+print("    mismatches:", miss) if miss else None
+sys.exit(1 if miss else 0)
+PY
 
 if [[ -d $SPEC ]]; then
   mkdir -p a2/UPProtocol/Spec
@@ -400,6 +491,13 @@ oracle o-noexe '{"lean_exe": "UPProtocol"}'
 expect "R2-O2 a Lean build that produces no oracle executable fails (nothing ran)" o-noexe 'build.lean_runner|g10.all_required_checks_passed' FAIL
 oracle o-stderr '{"rust_runner": "runner-err.rs"}'
 expect "R2-O3 a lone newline on runner stderr is rejected (raw bytes)" o-stderr 'observations.complete_unique_ordered' FAIL "byte(s) to stderr"
+expect "R3-O0 positive twin: the canonical oracle project passes the shared Lake redirect guard" o-good 'spec.pinned_origin' PASS "redirects=[]"
+cp -a or/lean or/lean-redir && rm -rf or/lean-redir/.lake && mkdir -p or/lean-redir/alt/UPProtocol/Spec
+{ cat or/spec/UPProtocol/Spec/Prelude.lean; echo '-- EDITED decoy compiled instead of the pinned copy'; } > or/lean-redir/alt/UPProtocol/Spec/Prelude.lean
+printf 'name = "spec"\n[[lean_lib]]\nname = "UPProtocol"\nsrcDir = "alt"\n[[lean_exe]]\nname = "spec"\nroot = "Main"\n' > or/lean-redir/lakefile.toml
+oracle o-redir '{"lean_project": "lean-redir"}'
+expect "R3-O1 check-oracle rejects a Lake redirect (lean_lib UPProtocol + srcDir = \"alt\") with pinned decoy files" o-redir 'spec.pinned_origin|g10.all_required_checks_passed' FAIL
+expect "      ... reported by the shared guard as a source redirect" o-redir 'spec.pinned_origin' FAIL "redirects its sources: srcDir='alt'"
 echo '-- locally edited' >> or/spec/UPProtocol/Spec/Prelude.lean
 oracle o-spec '{}'
 expect "R2-O4 the oracle's Lean spec must be the pinned A02 blob (edited copy rejected)" o-spec 'spec.pinned_origin' FAIL "!= pinned"
@@ -515,6 +613,44 @@ expect "R2-E8 a data row outside a \$d mapping region is rejected" e-p4 'scan_li
 printf '00001004 l       .text\t00000000 $d.1\n' >> tdat.sym
 listing e-p5 --arch arm --linked --listing tdat.dis --symbols tdat.sym
 expect "    the same literal inside a \$d region passes" e-p5 'scan_listing' PASS
+
+# R3: ARM/Thumb condition codes. Real llvm-mc-21 + ld.lld-21 images, listed by llvm-objdump-21 exactly as
+# the audit does; each conditional transfer has an unconditional / non-call twin.
+armfix() {  # armfix <name> <arm|thumb> <body> <expected mnemonic>: assert the fixture decodes as intended
+  local tf=""; [[ $2 == thumb ]] && tf=".thumb_func"
+  printf '.syntax unified\n.arch armv7-a\n.%s\n.globl _start\n.type _start,%%function\n%s\n_start:\n%b\n  bx lr\n.size _start, .-_start\n' "$2" "$tf" "$3" > "$1.s"
+  llvm-mc-21 -triple=armv7a-none-eabi -filetype=obj "$1.s" -o "$1.o" 2>"$1.err" && ld.lld-21 -Ttext=0x20000 -e _start "$1.o" -o "$1.elf" 2>>"$1.err" \
+    && llvm-objdump-21 -d -r -z --demangle "$1.elf" > "$1.dis" && llvm-objdump-21 -t --demangle "$1.elf" > "$1.sym" \
+    && grep -qP "\t$4\t" "$1.dis" || { bad "fixture $1 did not assemble/decode as '$4': $(head -2 "$1.err")"; return 1; }
+}
+for mode in arm thumb; do
+  it() { [[ $mode == thumb ]] && printf '  it %s\\n' "$1"; }
+  armfix "c-bl-$mode" $mode "$(it ne)  blne _start" blne && \
+    listing "e-cbl-$mode" --arch arm --linked --listing "c-bl-$mode.dis" --symbols "c-bl-$mode.sym" --stack-root _start --stack-sizes sz32 && \
+    expect "R3-E1 conditional self-recursion \`blne <self>\` ($mode) is a call edge: no finite bound" "e-cbl-$mode" 'stack_bound' FAIL "_start -> _start"
+  bls=bls; [[ $mode == thumb ]] && bls=bls.w  # Thumb-2 encodes the backward conditional branch as bls.w
+  armfix "c-bls-$mode" $mode "  bls _start" $bls && \
+    listing "e-cbls-$mode" --arch arm --linked --listing "c-bls-$mode.dis" --symbols "c-bls-$mode.sym" --stack-root _start --stack-sizes sz32 && \
+    expect "      twin: \`$bls <self>\` ($mode) is a conditional branch (b+ls), a loop, not recursion" "e-cbls-$mode" 'stack_bound' PASS "worst=32"
+  for ins in "blxne r3" "bxne r3"; do
+    armfix "c-${ins%% *}-$mode" $mode "$(it ne)  $ins" "${ins%% *}" && \
+      listing "e-c${ins%% *}-$mode" --arch arm --linked --listing "c-${ins%% *}-$mode.dis" --symbols "c-${ins%% *}-$mode.sym" --stack-root _start --stack-sizes sz32 && \
+      expect "R3-E2 conditional register-indirect \`$ins\` ($mode) makes the bound unknown" "e-c${ins%% *}-$mode" 'stack_bound' FAIL "indirect or unresolved transfer"
+  done
+  armfix "c-bxnelr-$mode" $mode "$(it ne)  bxne lr" bxne && \
+    listing "e-cbxnelr-$mode" --arch arm --linked --listing "c-bxnelr-$mode.dis" --symbols "c-bxnelr-$mode.sym" --stack-root _start --stack-sizes sz32 && \
+    expect "      twin: a conditional return \`bxne lr\` ($mode) is not an indirect transfer" "e-cbxnelr-$mode" 'stack_bound' PASS "worst=32"
+done
+mkdir -p ind/src
+printf '[package]\nname = "toy-ind"\nversion = "0.1.0"\nedition = "2021"\n' > ind/Cargo.toml
+printf '#![no_std]\n#![forbid(unsafe_code)]\npub fn apply(f: fn(u32) -> u32, x: u32) -> u32 { f(x).wrapping_add(1) }\n' > ind/src/lib.rs
+printf 'use core::hint::black_box;\nfn dbl(x: u32) -> u32 { x.wrapping_mul(2) }\npub fn uvh_audit_entry() { black_box(toy_ind::apply(black_box(dbl as fn(u32) -> u32), black_box(3))); }\n' > probe-ind.rs
+audit e-ind --crate-dir ind --probe probe-ind.rs --target thumbv7em-none-eabihf
+expect "R3-E3 an unknown bound (indirect call) fails closed on a bare-metal image with NO --stack-budget" e-ind 'thumbv7em-none-eabihf.stack_bounded' FAIL "indirect or unresolved transfer"
+audit e-thumb-nb --crate-dir so --probe probe.rs --target thumbv7em-none-eabihf
+expect "      twin: a fully known bound passes without --stack-budget" e-thumb-nb 'thumbv7em-none-eabihf.stack_bounded' PASS "no --stack-budget declared"
+audit e-rec-nb --crate-dir rec --probe probe-rec.rs --target thumbv7em-none-eabihf
+expect "R3-E4 recursion without --stack-budget also fails the bound check (not only call_graph_no_recursion)" e-rec-nb 'thumbv7em-none-eabihf.stack_bounded' FAIL "walk"
 
 echo "## verify_slice.sh"
 mkdir -p vs/shell/crates/toy-shell/src vs/verification/slices
