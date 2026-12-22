@@ -234,6 +234,7 @@ echo "## check-proofs"
 TCD=${UVH_TOOLCHAIN:-}
 proofs() {  # proofs <name> <crate> <proofs-dir> <obligations> <only> [extra...]
   local n=$1 crate=$2 pd=$3 ob=$4 only=$5; shift 5
+  rm -rf "$SCRATCH/pw"  # scratch hygiene: no case reads an earlier work dir (keeps the suite's /var/tmp peak low)
   run "$n" python3 -IB "$B/check-proofs" --crate-dir "$crate" --proofs-dir "$pd" --namespace Gen --generated-dir Gen \
     --release-root Proofs --obligations "$ob" --spec-checkout "$SPEC" --work "$SCRATCH/pw" \
     --aeneas-dir "${AENEAS_DIR:-${TCD:+$TCD/tc/aeneas}}" --only "$only" --receipt "$n.json" "$@"
@@ -489,7 +490,28 @@ expect "      ... and an \`#eval\` inside a doc comment (doc comments are never 
 evp pr17e "$EVH" 'Stray.lean=#eval IO.println "x"\n'
 expect "      ... and an \`#eval\` in a module outside the import closure (a glob lib could build it)" pr17e 'lean.hand_written_hygiene' FAIL "Stray.lean: line 1"
 evp pr17f "${EVH}-- #eval IO.println \"x\"\n/- #eval IO.println \"y\" /- nested -/ -/\ntheorem t3 : True := trivial\n"
-expect "      twin: \`#eval\` inside a line comment and a nested block comment passes" pr17f 'lean.hand_written_hygiene' PASS
+expect "R6-P1 \`#eval\` inside a line comment and a nested block comment is now rejected too (unconditional, lexer-free ban)" pr17f 'lean.hand_written_hygiene' FAIL "banned unconditionally"
+# R6 (S3O-R5-B1, S2-R5-B1, S3O-R5-N1): `#eval` / `#eval!` is banned in every byte of every hand-written
+# .lean file, comments and strings included, so no lexer divergence from Lean can hide one; the build-time
+# commands run_cmd / run_elab / run_meta / run_tac / initialize / #guard* are matched anywhere in a line.
+R6H63=$(printf '#%.0s' $(seq 63)) R6H65=$(printf '#%.0s' $(seq 65))
+R6EV=("p6a|/-/-/ #eval 1\n-- -/ -/\ntheorem t4 : True := trivial\n|S3O-R5-B1 \`/-/-/ #eval 1\` + \`-- -/ -/\`"
+      "p6b|/--/ \" -/\ndef x6 : String := \"-- \" #eval 1\n|S3O-R5-B1 \`/--/\` doc-offset variant"
+      "p6c|def t63 := r${R6H63}\"\"/-\"${R6H63}\n#eval 1\n-- -/\n|S2-R5-B1 63-hash raw string + \`#eval 1\`"
+      "p6d|def t65 := r${R6H65}\"\"/-\"${R6H65}\n#eval 1\n-- -/\n|S2-R5-B1 65-hash raw string + \`#eval 1\`"
+      "p6e|/- a comment -/ #eval! 1\n|\`#eval!\` after a comment"
+      "p6f|example : True := trivial run_cmd pure ()\n|S3O-R5-N1 mid-line \`run_cmd\`"
+      "p6g|theorem t5 : True := trivial  run_elab pure ()\n|mid-line \`run_elab\`"
+      "p6h|#guard_msgs in\nexample : True := trivial\n|\`#guard_msgs\`")
+for c in "${R6EV[@]}"; do
+  IFS='|' read -r tag body what <<< "$c"
+  evp "pr-$tag" "${EVH}${body}"
+  expect "R6-P2 check-proofs rejects $what" "pr-$tag" 'lean.hand_written_hygiene' FAIL "banned unconditionally"
+done
+evp pr-p6i "${EVH}theorem t6 : True := trivial run_cmd pure ()\n"
+expect "R6-P3 STATEMENT_BANS matches a mid-line \`run_cmd\` in the import closure (not only at line start)" pr-p6i 'lean.hand_written_hygiene' FAIL "Proofs.lean:3: theorem t6"
+evp pr-p6t "${EVH}/-- A doc comment, /- nested -/ -/\ndef raw6 : String := r${R6H63}\"-- /- not a comment \"${R6H63}\n-- an uninitialized line comment\ntheorem t7 : True := trivial\n"
+expect "R6-P4 twin: a clean raw string (63 hashes), a doc comment and a line comment without any banned token pass" pr-p6t 'lean.hand_written_hygiene' PASS
 # Defence in depth: with hygiene off (--only lean), an `#eval` that rewrites a staged spec or generated
 # source during lake build is caught by the post-build re-hash of the built scratch copy.
 for tgt in UPProtocol/Spec/Prelude.lean Gen/Funs.lean; do
@@ -607,6 +629,51 @@ for label, (body, files, trusted, gen, want, setup) in cases.items():
 print("    mismatches:", miss) if miss else None
 sys.exit(1 if miss else 0)
 PY
+python3 -IB - "$B" <<'PY' && ok "R6-L1 lake ownership = Lake 5.0.0 isBuildableModule (restricted globs, globs = [], disjoint globs, a string glob), a non-object lake-manifest.json fails closed (6 variants + 4 twins)" || bad "R6-L1 isBuildableModule / manifest shape"
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+def redirects(lib, manifest=None):
+    d = Path(tempfile.mkdtemp())
+    (d / "lakefile.toml").write_text('name = "p"\n[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Gen"\n' + lib)
+    if manifest is not None:
+        (d / "lake-manifest.json").write_text(manifest)
+    return U.lake_redirects(d, gen="Gen")
+own = lambda out: " ".join(x for x in out if "does not own" in x)
+neg = {
+    "globs=[Gen.Funs]": "Gen.Types" in own(redirects('globs = ["Gen.Funs"]\n')) and "Gen.Funs'" not in own(redirects('globs = ["Gen.Funs"]\n')),
+    "globs=[]": "['Gen.Funs', 'Gen.Types']" in own(redirects("globs = []\n")),
+    "globs disjoint": "['Gen.Funs', 'Gen.Types']" in own(redirects('globs = ["Other.*"]\n')),
+    "globs=Gen.Types (string)": "['Gen.Funs']" in own(redirects('globs = "Gen.Types"\n')),
+    "manifest []": any("is not a JSON object" in x for x in redirects("", "[]")),
+    "manifest 7": any("is not a JSON object" in x for x in redirects("", "7")),
+}
+twins = {
+    "default globs": not own(redirects("")),
+    "globs=[Gen.*]": not own(redirects('globs = ["Gen.*"]\n')),
+    "globs=[Gen.+]": not own(redirects('globs = ["Gen.+"]\n')),
+    "globs=[Gen] (root glob)": not own(redirects('globs = ["Gen"]\n')),
+}
+bad = [k for k, v in {**neg, **twins}.items() if not v]
+print("    failing:", bad) if bad else None
+sys.exit(1 if bad else 0)
+PY
+mkdir -p fsm-pkg && git -C fsm-pkg init -q && echo a > fsm-pkg/f && git -C fsm-pkg add f && git -C fsm-pkg -c user.name=t -c user.email=t@x commit -qm x
+printf '#!/bin/sh\ntouch "%s/FSMONITOR_RAN"\nexit 1\n' "$SCRATCH" > fsm-hook.sh && chmod +x fsm-hook.sh
+git -C fsm-pkg config core.fsmonitor "$SCRATCH/fsm-hook.sh" && git -C fsm-pkg config core.hooksPath "$SCRATCH"
+python3 -IB - "$B" "$SCRATCH/fsm-pkg" "$SCRATCH/FSMONITOR_RAN" <<'PY' && ok "R6-L2 the pinned-rev check of a staged toolchain package never runs its repository-configured core.fsmonitor program (S3O-R5-N3)" || bad "R6-L2 git metadata inspection ran a package-configured program"
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+rd, marker = Path(sys.argv[2]), Path(sys.argv[3])
+head = subprocess.run(["git", "-C", str(rd), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+out = U._toolchain_problems("toolchain package fsm", rd, rd, {"type": "git", "rev": head}, None, [], True)
+ran = marker.exists()
+print("    fsmonitor ran:", ran, "problems:", out) if ran or out else None
+sys.exit(1 if ran or out else 0)
+PY
 if [[ -d $SPEC ]]; then
   mkdir -p a2/UPProtocol/Spec
   git -C "$SPEC" show "$PIN:UPProtocol/Spec/Prelude.lean" > a2/UPProtocol/Spec/Prelude.lean
@@ -692,6 +759,7 @@ m = {"schema": "up-verify-harness-oracle-v1", "seed": "0x5eed", "rust_runner": "
 m.update(ast.literal_eval(sys.argv[2]))
 json.dump({k: v for k, v in m.items() if v != "__omit__"}, open(sys.argv[1], "w"))
 PY
+  rm -rf "$SCRATCH/ow"  # scratch hygiene, as for proofs()
   run "$1" python3 -IB "$B/check-oracle" --manifest "or/$1.json" --crate-dir "${OCRATE:-or/crate}" --spec-checkout "$SPEC" \
     --work "$SCRATCH/ow" --rustc "$RUSTC" "${@:3}" --receipt "$1.json"
 }
@@ -786,6 +854,20 @@ expect "      ... (imported=['UPProtocol.Spec.Prelude'])" o-crlf 'spec.pinned_or
 cp -a or/lean or/lean-ev && rm -rf or/lean-ev/.lake && printf '#eval IO.println "x"\n' >> or/lean-ev/Main.lean
 oracle o-ev '{"lean_project": "lean-ev"}'
 expect "R5-O4 a build-time \`#eval\` in the oracle's Lean project is rejected" o-ev 'spec.pinned_origin' FAIL "runs arbitrary IO"
+# R6 (S3O-R5-B1, S2-R5-B1): the same unconditional, lexer-free ban in check-oracle's Lean project.
+for c in "o6a|/-/-/ #eval 1\n-- -/ -/\n|\`/-/-/ #eval 1\` + \`-- -/ -/\`" "o6b|/--/ \" -/\n-- \" #eval 1\n|the \`/--/\` doc-offset variant" \
+         "o6c|-- r${R6H63}\"\"/-\"${R6H63}\n#eval 1\n-- -/\n|a 63-hash raw-string opener + \`#eval 1\`" \
+         "o6d|-- r${R6H65}\"\"/-\"${R6H65}\n#eval 1\n-- -/\n|a 65-hash raw-string opener + \`#eval 1\`" \
+         "o6e|-- #eval! 1\n|\`#eval!\` in a line comment" "o6f|theorem o6 : True := trivial run_cmd pure ()\n|a mid-line \`run_cmd\`"; do
+  IFS='|' read -r tag body what <<< "$c"
+  cp -a or/lean "or/lean-$tag" && rm -rf "or/lean-$tag/.lake" && printf '%b' "$body" >> "or/lean-$tag/Main.lean"
+  oracle "o-$tag" "{\"lean_project\": \"lean-$tag\"}"
+  expect "R6-O1 check-oracle rejects $what" "o-$tag" 'spec.pinned_origin' FAIL "banned unconditionally"
+done
+cp -a or/lean or/lean-o6t && rm -rf or/lean-o6t/.lake
+printf '%b' "\n/-- A clean doc comment, /- nested -/ -/\ndef raw6 : String := r${R6H63}\"-- /- not a comment \"${R6H63}\n-- an uninitialized line comment\n/- a plain block comment -/\n" >> or/lean-o6t/Main.lean
+oracle o-o6t '{"lean_project": "lean-o6t"}'
+expect "R6-O2 twin: a clean 63-hash raw string, doc, line and block comments pass and build in check-oracle" o-o6t 'spec.pinned_origin|build.lean_runner' PASS
 python3 -IB - "$B" <<'PY' && ok "R5-O5 lean_header_imports: a lone CR, a dotted or unterminated «...» component fail closed (3 variants + 2 twins)" || bad "R5-O5 header lexer"
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -806,33 +888,46 @@ for text, (mods, prob) in cases.items():
 print("    mismatches:", bad) if bad else None
 sys.exit(1 if bad else 0)
 PY
-python3 -IB - "$B" <<'PY' && ok "R5-O6 lean_build_eval: #eval in code, strings, doc comments and ambiguously lexed files is reported; plain comments are exempt (16 variants + 6 twins)" || bad "R5-O6 #eval tokenizer"
+python3 -IB - "$B" <<'PY' && ok "R6-O3 lean_build_eval (re-specified R5-O6): every #eval / #eval! / run_* / initialize / #guard token is reported wherever it is, comments and strings included (26 variants + 8 clean twins)" || bad "R6-O3 unconditional build-time execution ban"
 import sys
 sys.path.insert(0, sys.argv[1])
 import uvh_common as U
+h63, h65 = "#" * 63, "#" * 65
 cases = {
     "#eval IO.println 1\n": True,
     "#eval! IO.println 1\n": True,
     "/-- doc #eval x -/\ndef x := 1\n": True,
     'def s := "#eval"\n': True,
     'def s := "--" #eval danger\n': True,
-    'def s := "abc\n-- " #eval danger\n': True,
-    "def a := f 2x'\"-- \" #eval evil\n": True,
-    "def g := (fun '\"' => 0 : Char → Nat)\ndef b := \"-- \" #eval danger\n": True,
-    "def g := λ'\"' => 0\ndef b := \"-- \" #eval danger\n": True,
-    "def y := s!\"{'\"'}\"\n-- #eval x\n": True,
-    "-- x\r#eval y\n": True,
     "def s := r#\"-- \"# #eval z\n": True,
-    "def s := r#\"#eval\"#\n": True,
-    "def t := \"a\\\"--\" #eval q\n": True,
     "set_option pp.all true in\n#eval 1\n": True,
     "#evaluate x\n": True,
-    "theorem x : True := trivial -- #eval IO.println 1\n": False,
-    "/- #eval IO.println 1 -/\ndef x := 1\n": False,
-    "/- a /- nested -/ #eval x -/\ndef x := 1\n": False,
-    "def x' := 1\n-- #eval fine\n": False,
-    "def n := 1.5e3 -- #eval\n": False,
+    "theorem x : True := trivial -- #eval IO.println 1\n": True,
+    "/- #eval IO.println 1 -/\ndef x := 1\n": True,
+    "/- a /- nested -/ #eval x -/\ndef x := 1\n": True,
+    "def n := 1.5e3 -- #eval\n": True,
+    '/-/-/ #eval IO.FS.writeFile "pwn.txt" "x"\n-- -/ -/\ntheorem t : True := trivial\n': True,
+    '/--/ " -/\ndef x : String := "-- " #eval IO.println 1\n': True,
+    f'def text := r{h63}""/-"{h63}\n#eval 1\n-- -/\n': True,
+    f'def text := r{h65}""/-"{h65}\n#eval 1\n-- -/\n': True,
+    "#eval": True,
+    "example : True := trivial run_cmd pure ()\n": True,
+    "x»run_elab foo\n": True,
+    "1run_meta foo\n": True,
+    "by run_tac pure ()\n": True,
+    "builtin_initialize foo : IO.Ref Nat ← IO.mkRef 0\n": True,
+    "-- initialize\n": True,
+    "#guard_msgs in\n#check 1\n": True,
+    "def y := 1\n .initialize\n": True,
+    "def z := 0x1.run_cmd\n": True,
+    "theorem x : True := trivial -- a plain comment\n": False,
+    "/- block /- nested -/ -/\ndef x := 1\n": False,
+    f'def raw := r{h63}"-- /- not a comment "{h63}\n': False,
+    "def x' := 1\n-- uninitialized and initialized are words\n": False,
+    "def n := 1.5e3 -- evaluation\n": False,
     "import Foo\n/-! module doc -/\ntheorem a : 1 = 1 := rfl\n": False,
+    "def run_cmds := 1\ndef initializer := 2\n": False,
+    "def Gen.State.impl.initialize : Nat := 0\ndef w := Gen.State.impl.initialize\n": False,
 }
 bad = [(k[:40], U.lean_build_eval(k)) for k, want in cases.items() if bool(U.lean_build_eval(k)) != want]
 print("    mismatches:", bad) if bad else None
@@ -887,8 +982,13 @@ DEPS=(--dep "up_core=$SCRATCH/tdv/up-core/src/lib.rs" --dep "up_mid=$SCRATCH/td2
 ODEP='{"rust_runner": "runner-dep.rs", "mutant": {"patch": "dep-mutant.patch", "case": "0000004", "field": "class"}}'
 OCRATE=or/crate-dep oracle o-dep "$ODEP" "${DEPS[@]}"
 expect "H1-1 check-oracle links trusted deps (declared order, transitive up_mid -> up_core) into crate, runner and mutant" o-dep '.*' PASS
-python3 -IB -c 'import json,sys; d=json.load(open("o-dep.json"))["inputs"]["deps"]; sys.exit(0 if list(d) == ["up_core", "up_mid"] and all(len(v["crate_tree_sha256"]) == 64 for v in d.values()) else 1)' \
+python3 -IB -c 'import json,sys; d=json.load(open("o-dep.json"))["inputs"]["deps"]; r=[{"crate": k, **v} for k, v in d.items()] if isinstance(d, dict) else d
+sys.exit(0 if [x["crate"] for x in r] == ["up_core", "up_mid"] and all(len(x["crate_tree_sha256"]) == 64 for x in r) else 1)' \
   && ok "      ... and records each dep's crate tree SHA-256 in the receipt" || bad "H1-1 receipt deps"
+python3 -IB -c 'import json,sys; d=json.load(open("o-dep.json"))["inputs"]["deps"]
+sys.exit(0 if isinstance(d, list) and [x.get("crate") for x in d] == ["up_core", "up_mid"] and all(set(x) == {"crate", "src", "path", "crate_tree_sha256"} for x in d) else 1)' \
+  && ok "R6-D1 the real check-oracle receipt records its deps as an ordered JSON array of {crate, src, path, crate_tree_sha256}" \
+  || bad "R6-D1 check-oracle deps are not an ordered JSON array"
 OCRATE=or/crate-dep oracle o-dep-none "$ODEP"
 expect "      without --dep the dependent crate cannot build (the M2-R3 E0433 defect)" o-dep-none 'build.rust_runner' FAIL
 OCRATE=or/crate-dep oracle o-dep-order "$ODEP" --dep "up_mid=$SCRATCH/td2/up_mid/src/lib.rs" --dep "up_core=$SCRATCH/tdv/up-core/src/lib.rs"
@@ -1197,8 +1297,12 @@ printf 'use core::hint::black_box;\npub fn uvh_smoke(check: &mut dyn FnMut(&'"'"
 audit e-dep --crate-dir sod --probe probe-dep.rs --smoke smoke-dep.rs --qemu --target thumbv7em-none-eabihf --stack-budget 4096 "${DEPS[@]}"
 expect "H1-3 check-target-elf links trusted deps into the rlib, probe and QEMU smoke images (bounded stack, 2/2 smoke)" e-dep \
   '.*(llvm_pin|qemu_pin|build_deps|build_rlib|zero_trap|link_.*|undefined|stack_sizes|call_graph|stack_budget|qemu_smoke).*' PASS
-python3 -IB -c 'import json,sys; r=json.load(open("e-dep.json")); sys.exit(0 if r["verdict"] == "PASS" and open("e-dep.rc").read().strip() == "0" and list(r["inputs"]["deps"]) == ["up_core", "up_mid"] else 1)' \
+python3 -IB -c 'import json,sys; r=json.load(open("e-dep.json")); d=r["inputs"]["deps"]; n=list(d) if isinstance(d, dict) else [x["crate"] for x in d]
+sys.exit(0 if r["verdict"] == "PASS" and open("e-dep.rc").read().strip() == "0" and n == ["up_core", "up_mid"] else 1)' \
   && ok "      ... with a PASS verdict (exit 0) and both deps' tree digests in the receipt" || bad "H1-3 verdict/deps"
+python3 -IB -c 'import json,sys; d=json.load(open("e-dep.json"))["inputs"]["deps"]
+sys.exit(0 if isinstance(d, list) and [x.get("crate") for x in d] == ["up_core", "up_mid"] and all(len(x.get("crate_tree_sha256", "")) == 64 for x in d) else 1)' \
+  && ok "R6-D2 the real check-target-elf receipt records its deps as an ordered JSON array" || bad "R6-D2 check-target-elf deps are not an ordered JSON array"
 expect "      ... the deps are built per target in declared order" e-dep 'thumbv7em-none-eabihf.build_deps' PASS "['up_core', 'up_mid']"
 expect "      ... and the QEMU smoke ran 2 checks (QEMU_EMULATED_ONLY)" e-dep 'thumbv7em-none-eabihf.qemu_smoke' PASS "passed=2 failed=0"
 audit e-dep-none --crate-dir sod --probe probe-dep.rs --target thumbv7em-none-eabihf --stack-budget 4096
@@ -1236,22 +1340,121 @@ d3 = U.tree_sha256(c)
 print("    digests", d1[:12], d2[:12], d3[:12]) if not (d1 != d2 == d3) else None
 sys.exit(0 if d1 != d2 == d3 else 1)
 PY
-python3 -IB - "$B" tdr/verification/slices/t.json "$SCRATCH/tdv" <<'PY' && ok "R5-D4 dep_digest_binding: oracle and ELF deps must be exactly the staged vendor copies (6 variants + 1 twin)" || bad "R5-D4 dep_digest_binding"
-import copy, sys
+# R6 (S2-R5-B2 / S2-R5-B3): stage_offline_deps.py records each dep's post-checksum staged tree digest,
+# in declared order, and dep_digest_binding binds both consumer receipts and the final vendor tree to it.
+mkdir -p tdcargo6
+run tdstage6 python3 -IB "$B/stage_offline_deps.py" stage --slice-manifest tdr/verification/slices/t.json --repo-root tdr \
+  --deps-root td --vendor-dir "$SCRATCH/tdv6" --cargo-home tdcargo6 --record "$SCRATCH/tdv6.record.json"
+expect_log "R6-D3 stage_offline_deps.py records the post-checksum staged tree digest of every dep" tdstage6 pass
+python3 -IB - "$B" "$SCRATCH/tdv6.record.json" "$SCRATCH/tdv6" "$TD_TREE" <<'PY' && ok "      ... (ordered v2 record: package, rev, path, archive pin and staged_tree_sha256 = the vendor tree after .cargo-checksum.json)" || bad "R6-D3 staging record"
+import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import uvh_common as U
-m, vendor = sys.argv[2], sys.argv[3]
-src = (Path(vendor) / "up-core" / "src" / "lib.rs").resolve()
-good = {"inputs": {"deps": {"up_core": {"src": str(src), "crate_tree_sha256": U.tree_sha256(src.parent.parent)}}}}
-digest = copy.deepcopy(good); digest["inputs"]["deps"]["up_core"]["crate_tree_sha256"] = "0" * 64
-other = copy.deepcopy(good); other["inputs"]["deps"]["up_core"]["src"] = "/elsewhere/up-core/src/lib.rs"
-extra = copy.deepcopy(good); extra["inputs"]["deps"]["up_mid"] = {"src": "x", "crate_tree_sha256": "y"}
-twin = U.dep_digest_binding(m, vendor, {"oracle": good, "target_elf": good})
-neg = [U.dep_digest_binding(m, vendor, {"oracle": good, "target_elf": r}) for r in (digest, other, {"inputs": {"deps": {}}}, extra)]
-neg += [U.dep_digest_binding(m, vendor, {"oracle": digest, "target_elf": good}), U.dep_digest_binding(m, None, {})]
-print("    twin", twin, "negatives", neg) if twin or not all(neg) else None
-sys.exit(0 if not twin and all(neg) else 1)
+r = json.load(open(sys.argv[2]))
+d = r["deps"][0] if r.get("schema") == "up-verify-harness-offline-deps-v2" and isinstance(r.get("deps"), list) else {}
+path = (Path(sys.argv[3]) / "up-core").resolve()
+ok = (len(r["deps"]) == 1 and d.get("package") == "up-core" and d.get("path") == str(path) and d.get("crate_tree_sha256") == sys.argv[4]
+      and d.get("staged_tree_sha256") == U.tree_sha256(path) != sys.argv[4] and (path / ".cargo-checksum.json").is_file())
+print("    record", r) if not ok else None
+sys.exit(0 if ok else 1)
+PY
+python3 -IB - "$B" tdr/verification/slices/t.json "$SCRATCH/tdv6" "$SCRATCH/tdv6.record.json" <<'PY' && ok "R6-D4 dep_digest_binding: receipts and the final vendor tree must equal the immutable staging record (S2-R5-B2: a change before BOTH consumer measurements fails; 9 variants + 1 twin)" || bad "R6-D4 post-checksum staging pin"
+import copy, json, shutil, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+m, vendor, record = sys.argv[2], Path(sys.argv[3]), sys.argv[4]
+tmp = Path(tempfile.mkdtemp(prefix="r6d4-", dir=str(vendor.parent)))
+def receipt(name, deps):  # exactly what a consumer publishes: Receipt.finish JSON, reloaded
+    rc = U.Receipt("check-oracle", str(tmp / f"{name}.json"), deps=U.dep_records(deps))
+    rc.check("x", True)
+    rc.finish()
+    return json.load(open(tmp / f"{name}.json"))
+dep = U.parse_deps([f"up_core={vendor}/up-core/src/lib.rs"])
+good = receipt("good", dep)
+sha = U.sha256_file(record)
+twin = U.dep_digest_binding(m, str(vendor), {"oracle": good, "target_elf": good}, staged=record, staged_sha256=sha)
+neg = {}
+digest = copy.deepcopy(good); digest["inputs"]["deps"][0]["crate_tree_sha256"] = "0" * 64
+other = copy.deepcopy(good); other["inputs"]["deps"][0]["src"] = "/elsewhere/up-core/src/lib.rs"
+as_dict = copy.deepcopy(good); as_dict["inputs"]["deps"] = {"up_core": {k: v for k, v in good["inputs"]["deps"][0].items() if k != "crate"}}
+neg["digest"] = U.dep_digest_binding(m, str(vendor), {"oracle": good, "target_elf": digest}, staged=record, staged_sha256=sha)
+neg["src"] = U.dep_digest_binding(m, str(vendor), {"oracle": other, "target_elf": good}, staged=record, staged_sha256=sha)
+neg["empty"] = U.dep_digest_binding(m, str(vendor), {"oracle": good, "target_elf": {"inputs": {"deps": []}}}, staged=record, staged_sha256=sha)
+neg["dict"] = U.dep_digest_binding(m, str(vendor), {"oracle": as_dict, "target_elf": good}, staged=record, staged_sha256=sha)
+neg["no-record"] = U.dep_digest_binding(m, str(vendor), {"oracle": good, "target_elf": good})
+neg["no-vendor"] = U.dep_digest_binding(m, None, {}, staged=record)
+rec2 = tmp / "rec2.json"
+rec2.write_text(open(record).read() + " ")
+neg["record-edited"] = U.dep_digest_binding(m, str(vendor), {"oracle": good}, staged=str(rec2), staged_sha256=sha)
+# S2-R5-B2: the vendor file changes BEFORE both consumer measurements, so both receipts and the final
+# vendor tree agree with the changed bytes; only the post-checksum digest recorded at staging differs.
+lib = vendor / "up-core" / "src" / "lib.rs"
+orig = lib.read_bytes()
+lib.write_bytes(orig + b"// changed after staging, before both consumers\n")
+mutated = receipt("mutated", dep)
+neg["changed-before-both"] = U.dep_digest_binding(m, str(vendor), {"oracle": mutated, "target_elf": mutated}, staged=record, staged_sha256=sha)
+neg["changed-no-consumers"] = U.dep_digest_binding(m, str(vendor), {}, staged=record, staged_sha256=sha)
+lib.write_bytes(orig)
+after = U.dep_digest_binding(m, str(vendor), {"oracle": good, "target_elf": good}, staged=record, staged_sha256=sha)
+shutil.rmtree(tmp)
+okay = not twin and not after and all(neg.values()) and "changed after it was verified" in " ".join(neg["changed-before-both"])
+print("    twin", twin, "after", after, "negatives", {k: v[:1] for k, v in neg.items()}) if not okay else None
+sys.exit(0 if okay else 1)
+PY
+# S2-R5-B3: two non-alphabetical deps [up-core, up-adapter] through real staging and Receipt.finish JSON.
+UA=td6/up-rust/safety-core/crates/up-adapter UC6=td6/up-rust/safety-core/crates/up-core
+mkdir -p "$UA/src" "$UC6/src" tdcargo62 && cp "$UC/Cargo.toml" "$UC6/Cargo.toml" && cp "$UC/src/lib.rs" "$UC6/src/lib.rs"
+printf '[package]\nname = "up-adapter"\nversion = "0.1.0"\nedition = "2021"\n' > "$UA/Cargo.toml"
+printf '#![no_std]\n#![forbid(unsafe_code)]\npub fn adapt(x: u64) -> u8 {\n    up_core::level(x)\n}\n' > "$UA/src/lib.rs"
+git -C td6/up-rust init -q && git -C td6/up-rust add -A && git -C td6/up-rust -c user.name=toy -c user.email=toy@example.invalid commit -q -m toy
+python3 -IB - "$B" td6/up-rust "$(git -C td6/up-rust rev-parse HEAD)" tdr/verification/slices/t.json tdr/verification/slices/t2.json <<'PY' || bad "R6-D5 fixture: two-dep manifest"
+import io, json, subprocess, sys, tarfile, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+repo, rev = sys.argv[2], sys.argv[3]
+m = json.load(open(sys.argv[4]))
+deps = []
+for pkg in ("up-core", "up-adapter"):  # declared (and compiled) order: NOT alphabetical
+    sub = f"safety-core/crates/{pkg}"
+    tar = subprocess.run(["git", "-C", repo, "archive", "--format=tar", rev, "--", sub], capture_output=True, check=True).stdout
+    d = Path(tempfile.mkdtemp())
+    tarfile.open(fileobj=io.BytesIO(tar)).extractall(d, filter="data")
+    deps.append({"package": pkg, "repo_role": "up-rust", "git_url": "https://github.com/PLeVasseur/up-rust", "rev": rev,
+                 "subdir": sub, "crate_tree_sha256": U.canonical_tree_sha256(d / sub)})
+m["trusted_safety_deps"] = deps
+json.dump(m, open(sys.argv[5], "w"))
+PY
+run tdstage62 python3 -IB "$B/stage_offline_deps.py" stage --slice-manifest tdr/verification/slices/t2.json --repo-root tdr \
+  --deps-root td6 --vendor-dir "$SCRATCH/tdv62" --cargo-home tdcargo62 --record "$SCRATCH/tdv62.record.json"
+expect_log "R6-D5 fixture: [up-core, up-adapter] (non-alphabetical) are staged with an ordered record" tdstage62 pass
+python3 -IB - "$B" tdr/verification/slices/t2.json "$SCRATCH/tdv62" "$SCRATCH/tdv62.record.json" tdr/verification/slices/t.json "$SCRATCH/tdv6" "$SCRATCH/tdv6.record.json" <<'PY' && ok "R6-D6 dep_digest_binding through Receipt.finish JSON: [up_core, up_adapter] passes, the reversed [up_adapter, up_core] fails, the 1-dep case passes" || bad "R6-D6 ordered dependency array"
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+m2, v2, r2, m1, v1, r1 = sys.argv[2:8]
+tmp = Path(tempfile.mkdtemp(prefix="r6d6-", dir=str(Path(v2).parent)))
+def receipt(name, specs):
+    rc = U.Receipt("check-target-elf", str(tmp / f"{name}.json"))
+    rc.data["inputs"]["deps"] = U.dep_records(U.parse_deps(specs))
+    rc.check("x", True)
+    rc.finish()
+    return json.load(open(tmp / f"{name}.json"))
+core, adapter = f"up_core={v2}/up-core/src/lib.rs", f"up_adapter={v2}/up-adapter/src/lib.rs"
+ordered, reversed_ = receipt("ordered", [core, adapter]), receipt("reversed", [adapter, core])
+one = receipt("one", [f"up_core={v1}/up-core/src/lib.rs"])
+res = {
+    "ordered": U.dep_digest_binding(m2, v2, {"oracle": ordered, "target_elf": ordered}, staged=r2, staged_sha256=U.sha256_file(r2)),
+    "reversed": U.dep_digest_binding(m2, v2, {"oracle": ordered, "target_elf": reversed_}, staged=r2, staged_sha256=U.sha256_file(r2)),
+    "one": U.dep_digest_binding(m1, v1, {"oracle": one, "target_elf": one}, staged=r1, staged_sha256=U.sha256_file(r1)),
+}
+order = [x["crate"] for x in ordered["inputs"]["deps"]]
+okay = not res["ordered"] and res["reversed"] and not res["one"] and order == ["up_core", "up_adapter"]
+print("    results", res, "serialized order", order) if not okay else None
+sys.exit(0 if okay else 1)
 PY
 
 echo "## verify_slice.sh"
@@ -1314,6 +1517,69 @@ vreceipt "      without --deps-root the declared dep is offline_deps MISSING (no
 grep -q 'DEPS_BINDING PASS 1 trusted dep(s)' vo-v-dep/stages/binding.log \
   && ok "R5-V1 verify_slice.sh binding checks the staged trusted dep digests (DEPS_BINDING PASS for the declared dep)" \
   || bad "R5-V1 DEPS_BINDING line missing from the binding stage"
+# R6 (S2-R5-B2): a slice step that changes the staged vendor copy after staging (here the TCK command,
+# which runs inside the scratch repository next to ../vendor) fails the binding, consumers or not.
+slice "printf '// changed after staging\n' >> ../vendor/up-core/src/lib.rs; echo '1 scenarios (1 passed)'" "$TDJSON"
+vslice v-dep-mut --staged-tree --deps-root "$SCRATCH/td"
+vreceipt "R6-V1 verify_slice.sh: a vendor copy changed after staging fails the binding against the post-checksum staging digest" v-dep-mut fail \
+  "'binding: FAIL' in d['problems']"
+grep -q 'changed after it was verified' vo-v-dep-mut/stages/binding.log && grep -q '^STAGED_RECORD_SHA256 [0-9a-f]\{64\}$' vo-v-dep-mut/stages/offline_deps.log \
+  && ok "      ... reported as a vendor change after verification, against the record digest captured at staging" \
+  || bad "R6-V1 binding reason / STAGED_RECORD_SHA256"
+# R6 (S2-R5-N2): only Cargo build directories (a target/ beside a Cargo.toml) are pruned from the scratch
+# copy; a Rust module directory src/target/ is copied, compiled and hashed.
+mkdir -p vs/shell/crates/toy-shell/src/target vs/shell/target/debug
+printf '/// One.\npub fn one() -> u32 {\n    1\n}\n' > vs/shell/crates/toy-shell/src/target/mod.rs
+sed -i '1a pub mod target;' vs/shell/crates/toy-shell/src/lib.rs && echo stale > vs/shell/target/debug/junk
+slice "echo '1 scenarios (1 passed)'"
+vslice v-srctarget --staged-tree
+vreceipt "R6-V2 verify_slice.sh keeps a nested Rust src/target/ module (only the Cargo build dir shell/target/ is pruned)" v-srctarget pass \
+  "d['HOST_VERIFICATION_PASS'] is True"
+python3 -IB - "$B" <<'PY' && ok "R6-V3 snapshot digest and pruning: src/target and a Lean target/ dir are hashed and kept, Cargo build dirs are not (3 variants + 1 twin)" || bad "R6-V3 cargo build dir rules"
+import shutil, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+r = Path(tempfile.mkdtemp())
+for f, t in {"ws/Cargo.toml": "[workspace]\n", "ws/target/debug/x": "a", "ws/c/Cargo.toml": "[package]\n", "ws/c/src/lib.rs": "mod target;\n",
+             "ws/c/src/target/mod.rs": "pub fn f() {}\n", "ws/c/target/y": "b", "proofs/target/Helper.lean": "def h := 1\n"}.items():
+    (r / f).parent.mkdir(parents=True, exist_ok=True); (r / f).write_text(t)
+dig = lambda: U.tree_sha256(r, skip=(".lake", ".git"), nested_skip=True, cargo_targets=True)
+d0 = dig()
+(r / "ws/target/debug/x").write_text("changed build output")
+d1 = dig()
+(r / "ws/c/src/target/mod.rs").write_text("pub fn f() -> u8 { 2 }\n")
+d2 = dig()
+(r / "proofs/target/Helper.lean").write_text("def h := 2\n")
+d3 = dig()
+cp = Path(tempfile.mkdtemp()) / "c"
+shutil.copytree(r / "ws/c", cp, ignore=U.ignore_cargo_build_dirs("*.llbc"))
+pruned = U.prune_cargo_build_dirs(r)
+okay = (d0 == d1 != d2 != d3 and (cp / "src/target/mod.rs").is_file() and not (cp / "target").exists()
+        and sorted(Path(p).relative_to(r).as_posix() for p in pruned) == ["ws/c/target", "ws/target"]
+        and (r / "ws/c/src/target/mod.rs").is_file() and (r / "proofs/target/Helper.lean").is_file())
+print("    ", d0[:8], d1[:8], d2[:8], d3[:8], pruned) if not okay else None
+sys.exit(0 if okay else 1)
+PY
+python3 -IB - "$B" <<'PY' && ok "R6-P5 check-proofs integrity() hashes an imported target/Helper.lean (Lean-specific exclusions only: .lake, .git)" || bad "R6-P5 integrity target/"
+import importlib.machinery, importlib.util, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+loader = importlib.machinery.SourceFileLoader("check_proofs", str(Path(sys.argv[1]) / "check-proofs"))
+cp = importlib.util.module_from_spec(importlib.util.spec_from_loader("check_proofs", loader))
+loader.exec_module(cp)
+d = Path(tempfile.mkdtemp())
+(d / "target").mkdir(); (d / "Gen").mkdir(); (d / ".lake").mkdir()
+(d / "target/Helper.lean").write_text("def h := 1\n"); (d / "Proofs.lean").write_text("import target.Helper\n")
+(d / ".lake/junk").write_text("x")
+a = cp.integrity(d, "Gen")["tree"]
+(d / ".lake/junk").write_text("y")
+b = cp.integrity(d, "Gen")["tree"]
+(d / "target/Helper.lean").write_text("def h := 2\n")
+c = cp.integrity(d, "Gen")["tree"]
+print("    ", a[:8], b[:8], c[:8]) if not (a == b != c) else None
+sys.exit(0 if a == b != c else 1)
+PY
 echo
 echo "NEGATIVE_CONTROLS passed=$PASS failed=$FAILN PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO"
 [[ $FAILN -eq 0 ]]
