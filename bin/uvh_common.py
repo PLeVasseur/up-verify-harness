@@ -73,6 +73,12 @@ def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False, cargo
     return h.hexdigest()
 
 
+def snapshot_sha256(root) -> str:
+    """Repository snapshot digest, shared by verify_slice.sh, check-workspace-boundary and the release
+    dogfoods: .lake/ and .git/ skipped at any depth, and exactly the Cargo build directories."""
+    return tree_sha256(root, skip=(".lake", ".git"), nested_skip=True, cargo_targets=True)
+
+
 def is_cargo_build_dir(path) -> bool:
     """A Cargo build directory: a real (non-symlink) directory named `target` directly beside a
     Cargo.toml (a workspace or package root). A Rust module directory such as src/target/ or a Lean
@@ -93,8 +99,8 @@ def ignore_cargo_build_dirs(*patterns):
 
 
 def prune_cargo_build_dirs(root) -> list:
-    """Delete every Cargo build directory below `root` (verify_slice.sh's scratch copy) and return
-    their paths; every other directory named target is kept."""
+    """Delete every Cargo build directory below `root` and return their paths; every other directory
+    named target is kept. (verify_slice.sh leaves them out of its copy with ignore_cargo_build_dirs.)"""
     found = []
     for cur, dirs, _ in os.walk(root, followlinks=False):
         for n in list(dirs):

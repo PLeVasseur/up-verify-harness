@@ -10,7 +10,8 @@
 check-proofs and the ELF audit in check-target-elf. `#![no_std]` / `#![forbid(unsafe_code)]` are
 read with a Rust lexer (comments, strings, raw strings and chars removed) and only as crate-root
 inner attributes, never inside a module or `cfg_attr`; verify_slice.sh also compiles with
-`-F unsafe_code`. Package identity is (name, version, source or path); `up-rust` must have exactly
+`-F unsafe_code`. The crate root itself is bound: each safety crate and the up-rust facade has exactly
+one library target, named after its package, at src/lib.rs. Package identity is (name, version, source or path); `up-rust` must have exactly
 one `up-core`, reached by a direct `default-features = false` edge to `safety-core/crates/up-core`.
 Trusted safety dependencies are accepted only from their reviewed `git+<url>?rev=<rev>#<rev>`.
 
@@ -20,7 +21,8 @@ Profiles (--profile):
   shell-only       shell/ only (QM repositories: transports, tck, streamer shells)
   audited-binding  safety-bindings/ [+ safety-core/]: audited unsafe, separately locked
   bootstrap-only   metadata-only repository state: no Cargo manifest anywhere
-Every present workspace has its own Cargo.lock; there is never a top-level Cargo workspace.
+Every present workspace has its own Cargo.lock; there is never a top-level Cargo workspace. A safety
+workspace holds no unlisted Cargo.toml, build script, proc macro or binary target.
 
 Usage: check-workspace-boundary --repo-root <dir> --profile <p> [--repo-role <role>]
          [--trusted-dep <package>=<git_url>#<rev>]... [--cargo <cargo>] [--receipt <out.json>]
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import tomllib
@@ -50,18 +53,24 @@ REQUIRED_CLIPPY = ("arithmetic_side_effects", "indexing_slicing", "unwrap_used",
 ADVISORY_CLIPPY = ("todo", "unimplemented", "unreachable")
 PROTOBUF_CRATES = re.compile(r"^(protobuf|prost|protoc|pbjson|quick[-_]protobuf|micropb|femtopb|puroro|pb[-_]rs|"
                              r"buffa|protox|rust[-_]protobuf|grpcio|tonic)([-_].*)?$")
-SKIP_DIRS = {"target", ".git", ".lake", "node_modules"}
+SAFETY_WS = ("safety-core", "safety-bindings")
+
+
+def wireish(name: str) -> bool:
+    """A wire repository or Protobuf crate name, in any letter case."""
+    return bool(PROTOBUF_CRATES.match(name.lower())) or name.lower().startswith(("up-wire", "up_wire"))
 
 
 TOKEN = re.compile(
-    r'(?P<raw>b?r(?P<h>#*)".*?"(?P=h))'
+    r'(?P<raw>[bc]?r(?P<h>#*)".*?"(?P=h))'
     r'|(?P<str>[bc]?"(?:\\.|[^"\\])*")'
-    r"|(?P<chr>b?'(?:\\.|[^'\\\n])')"
-    r"|(?P<lc>//[^\n]*)|(?P<bc>/\*)", re.S)
+    r"|(?P<chr>b?'(?:\\x[0-9a-fA-F]{2}|\\u\{[0-9a-fA-F_]{1,8}\}|\\.|[^'\\\n])')"
+    r"|(?P<lc>//[^\n]*)|(?P<bc>/\*)|(?P<open>[bc]?r#*\"|\")", re.S)
 
 
-def lex_strip(src: str) -> str:
-    """Blank out comments (nested block comments too), string, byte/raw string and char literals."""
+def lex_strip(src: str) -> str | None:
+    """Blank out comments (nested block comments too), string, byte/C/raw string and char literals.
+    None when a block comment, string or raw string is unterminated (`open` can only match there)."""
     out, i = [], 0
     while i < len(src):
         m = TOKEN.search(src, i)
@@ -69,12 +78,16 @@ def lex_strip(src: str) -> str:
             out.append(src[i:])
             break
         out.append(src[i:m.start()])
+        if m.group("open"):
+            return None
         if m.group("bc"):
             depth, j = 1, m.end()
             while depth and j < len(src):
                 step = 2 if src.startswith(("/*", "*/"), j) else 1
                 depth += 1 if src.startswith("/*", j) else -1 if src.startswith("*/", j) else 0
                 j += step
+            if depth:
+                return None
             out.append(" ")
             i = j
         else:
@@ -85,22 +98,37 @@ def lex_strip(src: str) -> str:
 
 def inner_attrs(lib_rs: Path) -> set[str]:
     """Crate-root inner attributes only: the `#![...]` run at the very start of the crate root (an inner
-    attribute after the first item belongs to a module). `cfg_attr` wrappers are not unwrapped."""
-    text = lex_strip(lib_rs.read_text(encoding="utf-8"))
-    if text.startswith("#!") and not text.startswith("#!["):
-        text = text.split("\n", 1)[1] if "\n" in text else ""  # shebang line
+    attribute after the first item belongs to a module). `cfg_attr` wrappers are not unwrapped. A
+    shebang line or an unterminated comment, string or attribute yields no attribute from there on,
+    so the attribute checks fail closed."""
+    raw = lib_rs.read_text(encoding="utf-8").removeprefix("\ufeff")
+    text = lex_strip(raw)
+    if text is None or re.match(r"#!(?!\s*\[)", raw):  # audited crate roots carry no shebang
+        return set()
     attrs, pos, start = set(), 0, re.compile(r"\s*#!\[")
     while m := start.match(text, pos):
         depth, j = 1, m.end()
         while depth and j < len(text):
             depth += {"[": 1, "]": -1}.get(text[j], 0)
             j += 1
+        if depth:
+            break
         body = re.sub(r"\s+", "", text[m.end():j - 1])
         attrs.add(body)
         if mm := re.fullmatch(r"(forbid|deny)\((.*)\)", body):
             attrs.update(f"{mm.group(1)}({x})" for x in mm.group(2).split(",") if x)
         pos = j
     return attrs
+
+
+def cargo_manifests(root: Path) -> list[Path]:
+    """Every Cargo.toml below `root`, relative and sorted; only .git/, .lake/ and the Cargo build
+    directories (a target/ beside a Cargo.toml) are pruned."""
+    out = []
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in (".git", ".lake") and not U.is_cargo_build_dir(Path(cur) / d)]
+        out += [Path(cur).relative_to(root) / f for f in files if f == "Cargo.toml"]
+    return sorted(out)
 
 
 def lint_level(member_toml: dict, ws_toml: dict, table: str, name: str):
@@ -130,6 +158,8 @@ def main() -> int:
     ap.add_argument("--receipt", default=None)
     ap.add_argument("--log", default=None)
     a = ap.parse_args()
+    if a.repo_role is not None:
+        U.registry_repo(U.load_registry(), a.repo_role)  # unknown role, or STOP-1 for a parked one
     root = U.checked_path(a.repo_root)
     log = Path(a.log) if a.log else None
     trusted = {}
@@ -140,20 +170,15 @@ def main() -> int:
             raise SystemExit(f"UVH FAIL: --trusted-dep must be <package>=https://github.com/PLeVasseur/<repo>#<rev>: {t}")
         trusted[name] = f"git+{url}?rev={rev}#{rev}"
     rc = U.Receipt("check-workspace-boundary", a.receipt, repo_root=str(root), profile=a.profile,
-                   repo_role=a.repo_role, repo_tree_sha256=U.tree_sha256(root), trusted_deps=trusted)
+                   repo_role=a.repo_role, repo_tree_sha256=U.snapshot_sha256(root), trusted_deps=trusted)
     required, optional = PROFILE_WS[a.profile]
     present = {w for w in WORKSPACES if (root / w / "Cargo.toml").is_file()}
     rc.check("profile.required_workspaces", required <= present,
              f"required={sorted(required)} present={sorted(present)}")
     rc.check("profile.no_foreign_workspaces", present <= required | optional,
              f"profile {a.profile} forbids {sorted(present - required - optional)}")
-    stray = []
-    for p in sorted(root.rglob("Cargo.toml")):
-        rel = p.relative_to(root)
-        if SKIP_DIRS & set(rel.parts):
-            continue
-        if not rel.parts[0] in present or len(rel.parts) == 1:
-            stray.append(rel.as_posix())
+    manifests = cargo_manifests(root)
+    stray = [m.as_posix() for m in manifests if m.parts[0] not in present or len(m.parts) == 1]
     rc.check("layout.no_undeclared_cargo_manifests", not stray,
              f"Cargo manifests outside the declared workspaces (incl. any top-level workspace): {stray}")
     if a.profile == "bootstrap-only" or not present:
@@ -182,11 +207,18 @@ def main() -> int:
         pkgs = {p["id"]: p for p in meta["packages"]}
         want_ed = WORKSPACES[w]
         rc.check(f"{w}.has_members", bool(members), f"{len(members)} member crate(s)")
+        if w in SAFETY_WS:  # shell/ may carry fixture manifests; a safety workspace may not
+            known = {ws / "Cargo.toml"} | {Path(pkgs[i]["manifest_path"]).resolve() for i in members}
+            unlisted = [m.as_posix() for m in manifests if m.parts[0] == w and (root / m).resolve() not in known]
+            rc.check(f"{w}.no_unlisted_manifests", not unlisted,
+                     f"every Cargo.toml in {w}/ is the workspace root or a resolved member; unlisted: {unlisted}")
         for pid, pkg in sorted(pkgs.items()):
             name, mpath = pkg["name"], Path(pkg["manifest_path"]).resolve()
             all_names.setdefault(name, set()).add(w)
             if name == "up-core":
                 up_core_ids.add((pkg["version"], pkg["source"] or mpath.parent.as_posix()))
+                # member or not: zero_declared_dependencies judges every resolved up-core
+                declared.setdefault(name, set()).update(d["name"] for d in pkg["dependencies"])
             if pid not in members:
                 local = pkg["source"] is None
                 if w in ("safety-core", "safety-bindings"):
@@ -201,15 +233,22 @@ def main() -> int:
                 if local and w == "safety-core" and not mpath.is_relative_to(ws):
                     rc.check(f"{w}.direction.{name}", False, f"safety-core resolves an outside path crate {mpath}")
                 continue
+            if name in trusted or (name == "up-core" and a.repo_role not in (None, "up-rust")):
+                rc.check(f"{w}.member.{name}", False,
+                         f"{mpath}: a local workspace member may not carry the name of a trusted dependency, and only "
+                         f"up-rust owns up-core (role {a.repo_role})")
             for dep in pkg["dependencies"]:  # members' declared deps, incl. optional / dev / build / target
                 declared.setdefault(name, set()).add(dep["name"])
             mt = tomllib.loads(mpath.read_text(encoding="utf-8"))
             eds = sorted({t["edition"] for t in pkg["targets"]})
             rc.check(f"{w}.{name}.edition", eds == [want_ed], f"targets edition {eds}, required {want_ed}")
             kinds = sorted({k for t in pkg["targets"] for k in t["kind"]})
-            if w != "shell":
+            facade = w == "shell" and mpath == (root / "shell/crates/up-rust/Cargo.toml").resolve()
+            if w != "shell" or facade:
                 rc.check(f"{w}.{name}.no_build_script_or_proc_macro",
                          not {"custom-build", "proc-macro"} & set(kinds), f"target kinds {kinds}")
+            if w != "shell":
+                rc.check(f"{w}.{name}.no_bin_target", "bin" not in kinds, f"target kinds {kinds}")
                 rc.check(f"{w}.{name}.rust_version", pkg.get("rust_version") == "1.88",
                          f"rust-version={pkg.get('rust_version')!r} (MSRV is compiled by verify_slice.sh)")
             for dep in pkg["dependencies"]:
@@ -220,13 +259,16 @@ def main() -> int:
                                                              dpath.is_relative_to((root / "safety-core").resolve())):
                     rc.check(f"{w}.{name}.direction", False,
                              f"safety-bindings path dependency {dep['name']} outside safety-bindings/ and safety-core/ ({dpath})")
+                if w == "shell" and dpath and not dpath.is_relative_to(root):
+                    rc.check(f"shell.{name}.direction", False,
+                             f"shell path dependency {dep['name']} outside the repository ({dpath})")
                 if w == "shell" and dpath and dpath.is_relative_to(root / "safety-core"):
                     rc.check(f"shell.{name}.core_dep.{dep['name']}.no_default_features",
                              dep.get("uses_default_features") is False,
                              "shell -> safety-core path dependency must set default-features = false")
             libs = [t for t in pkg["targets"] if {"lib", "rlib"} & set(t["kind"])]
             lib = Path(libs[0]["src_path"]) if libs else None
-            if w != "shell" or mpath == (root / "shell/crates/up-rust/Cargo.toml").resolve():
+            if w != "shell" or facade:
                 rc.check(f"{w}.{name}.lib_target",
                          len(libs) == 1 and Path(libs[0]["src_path"]).resolve() == mpath.parent / "src" / "lib.rs"
                          and libs[0]["name"].replace("-", "_") == name.replace("-", "_"),
@@ -259,14 +301,18 @@ def main() -> int:
                 edges = [d for d in pkg["dependencies"] if d["name"] == "up-core" and d.get("kind") is None]
                 rc.check("shell.up-rust.direct_up_core_edge",
                          len(edges) == 1 and bool(edges[0].get("path")) and Path(edges[0]["path"]).resolve() == core
-                         and edges[0].get("uses_default_features") is False and not edges[0].get("optional"),
-                         f"up-rust needs exactly one non-optional normal dependency on {core} with "
-                         f"default-features = false; found {[(d.get('path'), d.get('uses_default_features')) for d in edges]}")
+                         and edges[0].get("uses_default_features") is False and not edges[0].get("optional")
+                         and edges[0].get("target") is None,
+                         f"up-rust needs exactly one non-optional, not target-specific normal dependency on {core} with "
+                         f"default-features = false; found "
+                         f"{[(d.get('path'), d.get('uses_default_features'), d.get('target')) for d in edges]}")
         if w == "safety-core":
             prof = wt[w].get("profile", {}).get("release", {})
             rc.check("safety-core.release_profile",
-                     prof.get("opt-level") == 2 and prof.get("panic") == "abort" and prof.get("overflow-checks") is True,
-                     f"[profile.release] {prof} must set opt-level=2, panic=abort, overflow-checks=true")
+                     prof.get("opt-level") == 2 and prof.get("panic") == "abort" and prof.get("overflow-checks") is True
+                     and not {"package", "build-override"} & set(prof),
+                     f"[profile.release] {prof} must set opt-level=2, panic=abort, overflow-checks=true, without "
+                     f"package or build-override tables")
             if prof.get("codegen-units") != 1:
                 rc.check("safety-core.release_profile.codegen_units", "WARN",
                          "advisory: codegen-units = 1 matches the Ferrocene profile flags")
@@ -282,10 +328,15 @@ def main() -> int:
                 if d not in closure:
                     closure.add(d)
                     stack.append(d)
-        wires = sorted(by_id[i] for i in closure if by_id[i].startswith("up-wire") or PROTOBUF_CRATES.match(by_id[i]))
+        wires = sorted(by_id[i] for i in closure if wireish(by_id[i]))
         rc.check(f"{w}.up-core.no_wire_dependency", not wires, f"up-core dependency closure contains {wires}")
 
-    wireish = lambda n: bool(PROTOBUF_CRATES.match(n)) or n.startswith(("up-wire", "up_wire"))  # noqa: E731
+    if a.repo_role == "up-rust" and "shell" in metas:
+        facade_toml = str((root / "shell/crates/up-rust/Cargo.toml").resolve())
+        rc.check("shell.up-rust.present",
+                 any(p["id"] in metas["shell"]["workspace_members"] and p["name"] == "up-rust"
+                     and str(Path(p["manifest_path"]).resolve()) == facade_toml for p in metas["shell"]["packages"]),
+                 f"a shell/ in up-rust must hold the facade member up-rust at {facade_toml}")
     if a.repo_role == "up-rust":
         pb = sorted({n for n in all_names if wireish(n)} | {f"{k}->{d}" for k, ds in declared.items() for d in ds if wireish(d)})
         rc.check("up-rust.zero_wire_and_protobuf_crates", not pb,

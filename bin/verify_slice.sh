@@ -90,16 +90,17 @@ SCRATCH=$(mktemp -d "${TMPDIR:-/var/tmp}/uvh-vs.XXXXXXXX")
 trap 'rm -rf "$SCRATCH"' EXIT
 export TMPDIR=$SCRATCH/tmp CARGO_HOME=$HOME/.cargo
 mkdir -p "$TMPDIR"
-# Repository snapshot digest: .lake/ and .git/ are skipped at any depth, and exactly the Cargo build
-# directories (a target/ beside a Cargo.toml), matching the scratch copy, which deletes only those. A
-# Rust module directory src/target/ or a Lean directory named target/ is copied and hashed. The tool
-# receipts hash crates strictly (root-level build output only).
+# Repository snapshot digest (uvh_common.snapshot_sha256): .lake/ and .git/ are skipped at any depth,
+# and exactly the Cargo build directories (a target/ beside a Cargo.toml), matching the scratch copy,
+# which leaves out only those. A Rust module directory src/target/ or a Lean directory named target/ is
+# copied and hashed; a symlink anywhere else fails. The tool receipts hash crates strictly
+# (root-level build output only).
 digest() { python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
-print(U.tree_sha256(sys.argv[2], skip=(".lake", ".git"), nested_skip=True, cargo_targets=True))' "$BIN" "$1"; }
+print(U.snapshot_sha256(sys.argv[2]))' "$BIN" "$1"; }
 SRC_BEFORE=$(digest "$REPO")
-cp -a "$REPO" "$SCRATCH/repo"
 R=$SCRATCH/repo
-python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U; U.prune_cargo_build_dirs(sys.argv[2])' "$BIN" "$R"
+python3 -IB -c 'import shutil, sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
+shutil.copytree(sys.argv[2], sys.argv[3], symlinks=True, ignore=U.ignore_cargo_build_dirs(".lake", ".git"))' "$BIN" "$REPO" "$R"
 SNAP=$(digest "$R")
 M=$R/$MANIFEST
 [[ -f $M ]] || die "slice manifest $MANIFEST not found"
