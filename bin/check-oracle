@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Contributors to the Eclipse uProtocol Project
+# SPDX-License-Identifier: Apache-2.0
+"""check-oracle: G10 differential oracle between the production Rust crate and an executable
+compiled from the Lean specification. (Evolved from R2b bin/run_g10_oracle.sh.)
+
+The harness owns every step that decides credit:
+* vectors   one shared SplitMix64 generator, seeded from the manifest and recorded in the
+            receipt (no per-slice LCGs). Boundary cases come first, then random cases.
+            Line format: `<case-id>\\t<op>\\t<arg>...` (decimal integers, hex byte strings).
+* builds    the Rust runner is compiled here against the crate rlib (Ferrocene profile flags);
+            the Lean runner is built here with `lake --wfail build`; binaries must be distinct
+            and none may be a copied system utility.
+* checks    unique ordered case IDs; one complete observation per case from every runner
+            (`<case-id>\\t<op>\\t<field>=<value>...\\tbranch=<label>`, no empty values); Rust and
+            Lean agree field-for-field; every declared required branch has hit_count > 0.
+* A05       a compiling production mutant (patch applied by the harness to a scratch copy of
+            the crate) must compile, produce a complete observation set, and diverge at the
+            predicted case ID and field. A crash, a duplicate or missing row, an empty value or
+            a divergence elsewhere earns no credit.
+
+Manifest (`up-verify-harness-oracle-v1`): seed, ops[{op, count, args[{kind:int|bytes, ...}]}],
+required_branches{op:[labels]}, rust_runner, lean_project, lean_exe, mutant{patch, case, field}.
+
+Usage: check-oracle --manifest <oracle.json> --crate-dir <dir> --work <dir> [--rustc <rustc>]
+         [--receipt <json>]
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import uvh_common as U  # noqa: E402
+
+MASK = (1 << 64) - 1
+FLAGS = ["--edition", "2021", "-C", "opt-level=2", "-C", "overflow-checks=yes", "-C", "panic=abort"]
+SYSTEM_TOOLS = ("/bin/cat", "/usr/bin/cat", "/bin/sed", "/usr/bin/sed", "/usr/bin/tee", "/bin/echo", "/usr/bin/awk")
+
+
+class SplitMix64:
+    def __init__(self, seed: int):
+        self.state = seed & MASK
+
+    def next(self) -> int:
+        self.state = (self.state + 0x9E3779B97F4A7C15) & MASK
+        z = self.state
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK
+        return z ^ (z >> 31)
+
+    def below(self, n: int) -> int:
+        return self.next() % n
+
+
+def arg_value(rng: SplitMix64, spec: dict, boundary_index=None):
+    if spec.get("kind", "int") == "bytes":
+        lens = spec.get("boundary_lengths", [0, 1, spec["max_len"]])
+        n = lens[boundary_index % len(lens)] if boundary_index is not None else rng.below(spec["max_len"] + 1)
+        alphabet = spec.get("alphabet")
+        data = bytes((alphabet[rng.below(len(alphabet))] if alphabet else rng.below(256)) for _ in range(n))
+        return data.hex() or "-"
+    bits, signed = spec.get("bits", 64), spec.get("signed", False)
+    lo = spec.get("min", -(1 << (bits - 1)) if signed else 0)
+    hi = spec.get("max", (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1)
+    bounds = spec.get("boundaries", [lo, hi])
+    if boundary_index is not None:
+        return str(bounds[boundary_index % len(bounds)])
+    return str(lo + rng.below(hi - lo + 1))
+
+
+def generate(manifest: dict) -> list[str]:
+    rng = SplitMix64(int(str(manifest["seed"]), 0))
+    lines, cid = [], 0
+    for op in manifest["ops"]:
+        args = op.get("args", [])
+        nb = max([len(a.get("boundaries", a.get("boundary_lengths", [0, 0, 0]))) for a in args] or [1])
+        for k in range(nb):
+            cid += 1
+            lines.append("\t".join([f"{cid:07d}", op["op"], *(arg_value(rng, a, k) for a in args)]))
+        for _ in range(op.get("count", 0)):
+            cid += 1
+            lines.append("\t".join([f"{cid:07d}", op["op"], *(arg_value(rng, a) for a in args)]))
+    return lines
+
+
+def parse_observations(text: str, vectors: list[str], who: str, problems: list[str]) -> dict:
+    rows, seen = {}, []
+    for n, line in enumerate(text.splitlines(), 1):
+        parts = line.split("\t")
+        if len(parts) < 3 or not re.fullmatch(r"\d{7}", parts[0]):
+            problems.append(f"{who}: malformed row {n}: {line[:80]!r}")
+            continue
+        fields = {}
+        for kv in parts[2:]:
+            k, sep, v = kv.partition("=")
+            if not sep or not k or not v or k in fields:
+                problems.append(f"{who}: case {parts[0]} empty or duplicate field {kv!r}")
+            fields[k] = v
+        if "branch" not in fields or len(fields) < 2:
+            problems.append(f"{who}: case {parts[0]} lacks a branch label or an observed field")
+        if parts[0] in rows:
+            problems.append(f"{who}: duplicate case ID {parts[0]}")
+        seen.append(parts[0])
+        rows[parts[0]] = (parts[1], fields)
+    expected = [v.split("\t")[0] for v in vectors]
+    if seen != expected:
+        missing = sorted(set(expected) - set(seen))
+        problems.append(f"{who}: observation IDs differ from the ordered vector IDs "
+                        f"({len(seen)} rows vs {len(expected)} cases; missing {missing[:5]})")
+    for v in vectors:
+        cid, op = v.split("\t")[:2]
+        if cid in rows and rows[cid][0] != op:
+            problems.append(f"{who}: case {cid} op {rows[cid][0]} != vector op {op}")
+    return rows
+
+
+def build_rust(rustc, crate_dir: Path, runner: Path, out: Path, log) -> tuple[int, str]:
+    out.mkdir(parents=True, exist_ok=True)
+    name = re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
+    rc, o = U.run([rustc, *FLAGS, "--crate-type", "rlib", "--crate-name", name, crate_dir / "src" / "lib.rs",
+                   "-o", out / f"lib{name}.rlib"], log=log)
+    if rc:
+        return rc, o
+    return U.run([rustc, *FLAGS, "--extern", f"{name}={out / f'lib{name}.rlib'}", "-L", out, runner,
+                  "-o", out / "runner"], log=log)
+
+
+def run_bin(binary: Path, vectors: Path, cwd: Path, problems: list[str], who: str) -> tuple[int, str]:
+    """Run one runner with stdin = corpus. stderr must stay empty: a Lean panic or a Rust warning
+    means the observation came from a default value, not from the operation."""
+    cwd.mkdir(parents=True, exist_ok=True)
+    with open(vectors, "rb") as fh:
+        try:
+            p = subprocess.run([str(binary)], cwd=cwd, stdin=fh, capture_output=True, timeout=600, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            problems.append(f"{who}: runner failed to run: {exc}")
+            return 1, ""
+    err = p.stderr.decode(errors="replace").strip()
+    if err:
+        problems.append(f"{who}: runner wrote to stderr (panic or fallback): {err.splitlines()[0][:160]}")
+    if p.returncode:
+        problems.append(f"{who}: runner exited {p.returncode} (a crash earns no credit)")
+    return p.returncode, p.stdout.decode(errors="replace")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--crate-dir", required=True)
+    ap.add_argument("--work", required=True)
+    ap.add_argument("--rustc", default="rustc")
+    ap.add_argument("--receipt")
+    a = ap.parse_args()
+    mpath = U.checked_path(a.manifest)
+    base = mpath.parent
+    m = U.load_json(mpath)
+    crate = U.checked_path(a.crate_dir)
+    work = Path(a.work).resolve()
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    log = work / "oracle.log"
+    rc = U.Receipt("check-oracle", a.receipt, manifest_sha256=U.sha256_file(mpath), seed=str(m.get("seed")),
+                   crate_tree_sha256=U.tree_sha256(crate))
+    if not rc.check("manifest.schema", m.get("schema") == "up-verify-harness-oracle-v1" and "seed" in m, str(mpath)):
+        return rc.finish()
+    vectors = generate(m)
+    vfile = work / "vectors.txt"
+    vfile.write_text("\n".join(vectors) + "\n", encoding="utf-8")
+    ids = [v.split("\t")[0] for v in vectors]
+    rc.check("vectors.splitmix64_unique_ordered", bool(ids) and ids == sorted(set(ids)),
+             f"{len(ids)} cases, seed {m['seed']}, sha256 {U.sha256_file(vfile)}", vectors_sha256=U.sha256_file(vfile))
+
+    r, out = build_rust(a.rustc, crate, base / m["rust_runner"], work / "rust", log)
+    rc.check("build.rust_runner", r == 0, out.strip()[-400:])
+    lean_dir = work / "lean"
+    shutil.copytree(base / m["lean_project"], lean_dir, ignore=shutil.ignore_patterns(".lake"))
+    for extra in m.get("lean_stage", []):  # e.g. pinned spec sources copied in read-only by the caller
+        shutil.copytree(base / extra, lean_dir / Path(extra).name, dirs_exist_ok=True)
+    r2, out2 = U.run(["lake", "--wfail", "build", m["lean_exe"]], cwd=lean_dir, env=U.base_env(), log=log, timeout=7200)
+    rc.check("build.lean_runner", r2 == 0, out2.strip()[-400:])
+    lean_bin = lean_dir / ".lake" / "build" / "bin" / m["lean_exe"]
+    rust_bin = work / "rust" / "runner"
+    if r or r2 or not lean_bin.is_file():
+        return rc.finish()
+
+    mut = m.get("mutant")
+    mut_bin = None
+    if mut:
+        mcrate = work / "mutant-crate"
+        shutil.copytree(crate, mcrate, ignore=shutil.ignore_patterns("target"))
+        pr, pout = U.run(["patch", "-p1", "--forward", "--batch", "-d", mcrate, "-i", base / mut["patch"]], log=log)
+        mr, mout = build_rust(a.rustc, mcrate, base / m["rust_runner"], work / "mutant", log) if pr == 0 else (pr, pout)
+        rc.check("a05.mutant_patch_applies_and_compiles", pr == 0 and mr == 0, (pout + mout).strip()[-400:])
+        mut_bin = work / "mutant" / "runner" if pr == 0 and mr == 0 else None
+
+    digests = {k: U.sha256_file(p) for k, p in (("rust", rust_bin), ("lean", lean_bin), ("mutant", mut_bin)) if p}
+    system = {U.sha256_file(t) for t in SYSTEM_TOOLS if Path(t).is_file()}
+    rc.check("provenance.distinct_harness_built_binaries",
+             len(set(digests.values())) == len(digests) and not set(digests.values()) & system,
+             f"{digests}", binary_sha256=digests)
+
+    problems: list[str] = []
+    outs = {}
+    for who, binary in (("rust", rust_bin), ("lean", lean_bin)):
+        r, text = run_bin(binary, vfile, work / f"run-{who}", problems, who)
+        (work / f"{who}.txt").write_text(text, encoding="utf-8")
+        outs[who] = parse_observations(text, vectors, who, problems)
+    rc.check("observations.complete_unique_ordered", not problems, "; ".join(problems[:8]))
+    diffs = [cid for cid in ids if outs["rust"].get(cid) != outs["lean"].get(cid)]
+    rc.check("differential.rust_equals_lean", not diffs and not problems,
+             f"{len(ids) - len(diffs)}/{len(ids)} cases agree; first diverging: {diffs[:5]}")
+    hits = {}
+    for cid, (op, fields) in outs["lean"].items():
+        hits.setdefault(op, {}).setdefault(fields.get("branch"), 0)
+        hits[op][fields.get("branch")] += 1
+    zero = [f"{op}:{b}" for op, bs in m.get("required_branches", {}).items() for b in bs if hits.get(op, {}).get(b, 0) == 0]
+    rc.check("coverage.required_branch_hits", bool(m.get("required_branches")) and not zero,
+             f"zero-hit required branches: {zero}", hit_counts=hits)
+
+    if mut is None:
+        rc.check("a05.mutant_divergence", False, "manifest declares no compiling production mutant")
+    elif mut_bin is not None:
+        mp: list[str] = []
+        r, text = run_bin(mut_bin, vfile, work / "run-mutant", mp, "mutant")
+        (work / "mutant.txt").write_text(text, encoding="utf-8")
+        mrows = parse_observations(text, vectors, "mutant", mp)
+        div = sorted(cid for cid in ids if mrows.get(cid) != outs["lean"].get(cid))
+        case, field = mut["case"], mut["field"]
+        lean_v = outs["lean"].get(case, ("", {}))[1].get(field)
+        mut_v = mrows.get(case, ("", {}))[1].get(field)
+        ok = not mp and case in div and lean_v is not None and mut_v is not None and lean_v != mut_v
+        rc.check("a05.mutant_divergence", ok,
+                 f"predicted {case}/{field}: lean={lean_v} mutant={mut_v}; {len(div)} diverging cases; " + "; ".join(mp[:4]),
+                 diverging_cases=div[:20])
+    return rc.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
