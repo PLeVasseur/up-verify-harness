@@ -17,7 +17,12 @@
 #
 # Usage: verify_slice.sh --repo-root <dir> --slice-manifest <repo-relative json> --out <dir>
 #          [--spec-checkout <dir>] [--toolchain-cache <dir>] [--cores X,Y] [--commit-msg-file <f>]
-#          [--deps-root <dir>] [--staged-tree]
+#          [--deps-root <dir>] [--staged-tree] [--copy-packages] [--var-tmp-cap-gib <1..25>]
+#   --toolchain-cache  a read-only store made once by bin/prepare-ro-cache. The Lean packages and the Miri
+#                  sysroot are read in place, so a run keeps them out of its scratch; a writable cache fails.
+#   --copy-packages  accept a writable toolchain cache: copy its Lean packages (about 8 GiB) into the scratch
+#                  tree and build a private Miri sysroot there.
+#   --var-tmp-cap-gib  lower the 25 GiB ceiling for everything under /var/tmp (it cannot be raised).
 #   --staged-tree  the input is a staged tree, not a Git checkout: git_guard is NOT_APPLICABLE and the
 #                  receipt says input_mode=staged-tree. Without it a non-Git root is git_guard MISSING.
 # Output: <out>/SLICE_RECEIPT.json (published atomically, last) and <out>/stages/ (harness-owned,
@@ -26,24 +31,28 @@
 # config of the staged safety dependencies lives in a separate CARGO_HOME outside that copy, used for
 # safety-core/ and safety-bindings/ only, so the copy stays byte-identical and shell/ never sees it. The
 # same file is passed with --config, which Cargo prefers to every config file.
+# Exit 75 (EX_TEMPFAIL): not started, because this host has no room for the run now; retry later.
 set -euo pipefail
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 BIN=$HARNESS/bin
-REPO="" MANIFEST="" OUT="" SPEC="" TC="" CORES=8,9 MSG="" DEPS="" STAGED=0
+REPO="" MANIFEST="" OUT="" SPEC="" TC="" CORES=8,9 MSG="" DEPS="" STAGED=0 COPY=0 CAP=25
 ARGS=("$@")
 die() { echo "VERIFY_SLICE FAIL: $*" >&2; exit 2; }
 while (($#)); do
   if [[ $1 == --staged-tree ]]; then STAGED=1; shift; continue; fi
+  if [[ $1 == --copy-packages ]]; then COPY=1; shift; continue; fi
   [[ $# -ge 2 && -n $2 ]] || die "$1 requires a value"
   case "$1" in
     --repo-root) REPO=$2 ;; --slice-manifest) MANIFEST=$2 ;; --out) OUT=$2 ;; --spec-checkout) SPEC=$2 ;;
     --toolchain-cache) TC=$2 ;; --cores) CORES=$2 ;; --commit-msg-file) MSG=$2 ;; --deps-root) DEPS=$2 ;;
+    --var-tmp-cap-gib) CAP=$2 ;;
     *) die "unknown argument $1" ;;
   esac
   shift 2
 done
 [[ -n $REPO && -n $MANIFEST && -n $OUT ]] || die "--repo-root, --slice-manifest and --out are required"
 [[ $CORES =~ ^[0-9]+,[0-9]+$ ]] || die "--cores expects X,Y"
+[[ $CAP =~ ^([1-9]|1[0-9]|2[0-5])$ ]] || die "--var-tmp-cap-gib expects 1..25"
 CORES=$(tr ',' '\n' <<< "$CORES" | sort -n | paste -sd, -)
 [[ $MANIFEST =~ ^[A-Za-z0-9_./-]+$ && $MANIFEST != /* && $MANIFEST != *..* ]] || die "--slice-manifest must be repo-relative"
 
@@ -66,6 +75,7 @@ if ! { [[ ${UVH_PINNED:-} == "$CORES" && ${UVH_REEXEC:-} == 1 && $(affinity) == 
 fi
 
 REPO=$(cd "$REPO" && pwd -P)
+[[ -z $TC ]] || TC=$(cd "$TC" && pwd -P) || die "--toolchain-cache is not a directory"
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd -P)
 for p in "$REPO" "$HARNESS"; do
@@ -93,9 +103,25 @@ printf '{"schema":"up-verify-harness-slice-receipt-v3","verdict":"FAIL","HOST_VE
   > "$OUT/.SLICE_RECEIPT.json.$$.tmp"
 publish "$OUT/.SLICE_RECEIPT.json.$$.tmp"
 
-SCRATCH=$(mktemp -d "${TMPDIR:-/var/tmp}/uvh-vs.XXXXXXXX")
+# Room for the run, checked before anything is copied: its projected scratch must fit under the cap for all
+# of /var/tmp and leave the 20 GiB disk floor free. RAM-backed scratch is refused.
+SCRATCH_ROOT=$(cd "${TMPDIR:-/var/tmp}" && pwd -P)
+[[ $(stat -f -c %T "$SCRATCH_ROOT") != tmpfs ]] || die "TMPDIR $SCRATCH_ROOT is a tmpfs; heavy scratch belongs in /var/tmp"
+NEED_KIB=$(( 3 << 19 ))  # 1.5 GiB, or 9 GiB when a proofs stage copies the Lean packages
+[[ $COPY == 0 ]] || ! grep -qs '"proofs"' "$REPO/$MANIFEST" || NEED_KIB=$(( 9 << 20 ))
+USED_KIB=0
+[[ $SCRATCH_ROOT/ != /var/tmp/* ]] || USED_KIB=$({ du -sk /var/tmp 2>/dev/null || true; } | cut -f1)
+FREE_KIB=$(df -k --output=avail "$SCRATCH_ROOT" | tail -1 | tr -d ' ')
+if (( USED_KIB + NEED_KIB > CAP << 20 || FREE_KIB - NEED_KIB < 20 << 20 )); then
+  WHY="not started: scratch headroom (/var/tmp holds $USED_KIB KiB of $CAP GiB, disk has $FREE_KIB KiB free, this run needs up to $NEED_KIB KiB)"
+  sed "s|run in progress or aborted|$WHY|" "$RECEIPT" > "$OUT/.SLICE_RECEIPT.json.$$.tmp"
+  publish "$OUT/.SLICE_RECEIPT.json.$$.tmp"
+  echo "VERIFY_SLICE REFUSED: $WHY" >&2
+  exit 75
+fi
+SCRATCH=$(mktemp -d "$SCRATCH_ROOT/uvh-vs.XXXXXXXX")
 trap 'rm -rf "$SCRATCH"' EXIT
-export TMPDIR=$SCRATCH/tmp CARGO_HOME=$HOME/.cargo
+export TMPDIR=$SCRATCH/tmp CARGO_HOME=$HOME/.cargo CARGO_INCREMENTAL=0
 mkdir -p "$TMPDIR"
 # Repository snapshot digest (uvh_common.snapshot_sha256): .lake/ and .git/ are skipped at any depth,
 # and exactly the Cargo build directories (a target/ beside a Cargo.toml), matching the scratch copy,
@@ -128,6 +154,13 @@ run_stage() {
     if [[ $n -gt 0 ]]; then record "$name" PASS "$n tests passed (counted)"; else record "$name" FAIL "0 tests ran"; fi
   else record "$name" PASS "$(tail -1 "$SD/$name.log")"; fi
 }
+# reap <path>...: delete scratch that no later stage reads, as soon as its own stage has been recorded. The
+# sources in $R, $SCRATCH/vendor and $OUT/stages are inputs of the binding and stay; so does
+# shell/target. The tools never delete their own --work.
+reap() { rm -rf -- "$@"; }
+# Line tables of dev and test builds are dead weight here. Only these builds get this variable: Miri, the
+# ELF audit, the oracle and Charon keep their own flags, and RUSTFLAGS is never used for it.
+NODEBUG=(env CARGO_PROFILE_DEV_DEBUG=0)
 mf() { python3 -IB -c 'import json,sys; d=json.load(open(sys.argv[1]))
 v=d
 for k in sys.argv[2].split("."):
@@ -184,6 +217,18 @@ run_stage workspace_boundary python3 -IB "$BIN/check-workspace-boundary" --repo-
   --repo-role "$ROLE" "${TRUSTED[@]}" ${VENDOR:+--safety-cargo-home "$SCRATCH/safety-cargo"} --receipt "$SD/workspace_boundary.json"
 
 # 3. native Rust checks per workspace
+# Miri never uses the shared, mutable $HOME/.cache/miri: a concurrent run with other flags would wipe it.
+# MIRI_SYSROOT is the read-only sysroot of the toolchain store, or a private one in this scratch tree.
+MIRI_SYSROOT_DIR=$SCRATCH/miri-sysroot
+if [[ -n $TC && $COPY == 0 && ( -f $R/safety-core/Cargo.toml || -f $R/safety-bindings/Cargo.toml ) ]]; then
+  MIRI_SYSROOT_DIR=$TC/miri-sysroot
+  run_stage miri_sysroot python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
+probs, state = U.read_only_tree(sys.argv[2])
+print("FAIL: " + "; ".join(probs) + " (create a store with bin/prepare-ro-cache or pass --copy-packages)" if probs else
+      f"read-only MIRI_SYSROOT {sys.argv[2]} fingerprint={state}")
+sys.exit(bool(probs))' "$BIN" "$MIRI_SYSROOT_DIR"
+  [[ $(tail -1 "$STAGES" | cut -f2) == PASS ]] || MIRI_SYSROOT_DIR=$SCRATCH/miri-sysroot  # never write to a cache
+fi
 miri_env() {
   local sysroot rustlib
   sysroot=$(rustup run nightly-2026-12-01 rustc --print sysroot)
@@ -201,8 +246,8 @@ for ws in safety-core safety-bindings shell; do
     export CARGO_HOME=$SCRATCH/safety-cargo; CFG="--config '$CARGO_HOME/config.toml'"
   else export CARGO_HOME=$HOME/.cargo; fi
   run_stage "$ws.fmt" bash -c "cd '$W' && cargo fmt --all -- --check"
-  run_stage "$ws.clippy" bash -c "cd '$W' && cargo $CFG clippy --workspace --all-targets --locked --offline -- -D warnings"
-  COUNT=1 run_stage "$ws.test" bash -c "cd '$W' && cargo $CFG test --workspace --all-targets --locked --offline"
+  run_stage "$ws.clippy" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG clippy --workspace --all-targets --locked --offline -- -D warnings"
+  COUNT=1 run_stage "$ws.test" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG test --workspace --all-targets --locked --offline"
   # cargo test --doc exits 101 in a workspace without any library target (a binary-only shell).
   if [[ $ws == shell ]] && ( cd "$W" && cargo metadata --no-deps --format-version 1 --locked --offline ) > "$SCRATCH/shell-meta.json" 2>/dev/null \
     && python3 -IB -c 'import json, sys
@@ -211,10 +256,11 @@ sys.exit(1 if any(libs & set(t["kind"]) for p in json.load(open(sys.argv[1]))["p
     record "$ws.doctest" NOT_APPLICABLE "no member of shell/ has a library target"
     record "$ws.doctest_count" NOT_APPLICABLE "no member of shell/ has a library target"
   else
-    run_stage "$ws.doctest" bash -c "cd '$W' && cargo $CFG test --workspace --doc --locked --offline"
+    run_stage "$ws.doctest" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG test --workspace --doc --locked --offline"
     n_doc=$(count_tests "$SD/$ws.doctest.log")
     record "$ws.doctest_count" "$( [[ $n_doc -gt 0 ]] && echo PASS || echo WARN)" "$n_doc doc tests passed (counted)"
   fi
+  [[ $ws == shell ]] || reap "$W/target"  # shell/target is kept: the TCK command may reuse it
   if [[ $ws == safety-core ]]; then
     run_stage "$ws.forbid_unsafe_rustc" bash -c "cd '$W' && RUSTFLAGS='-F unsafe_code' CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
       cargo $CFG check --workspace --all-targets --locked --offline"
@@ -222,6 +268,7 @@ sys.exit(1 if any(libs & set(t["kind"]) for p in json.load(open(sys.argv[1]))["p
     run_stage shell.up-rust.forbid_unsafe_rustc bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
       cargo rustc -p up-rust --lib --locked --offline -- -F unsafe_code"
   fi
+  reap "$SCRATCH/forbid-$ws"
   if [[ $ws == shell ]]; then
     record "$ws.msrv_1_88" NOT_APPLICABLE "QM shell: the harness pins MSRV 1.88 for safety workspaces only"
     for t in x86_64 i686 s390x powerpc; do
@@ -229,17 +276,22 @@ sys.exit(1 if any(libs & set(t["kind"]) for p in json.load(open(sys.argv[1]))["p
     done
     continue
   fi
-  COUNT=1 run_stage "$ws.msrv_1_88" bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/msrv-$ws' cargo +1.88.0 $CFG test --workspace --all-targets --locked --offline"
+  COUNT=1 run_stage "$ws.msrv_1_88" "${NODEBUG[@]}" bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/msrv-$ws' \
+    cargo +1.88.0 $CFG test --workspace --all-targets --locked --offline"
+  reap "$SCRATCH/msrv-$ws"
   miri_env
   [[ -z $VENDOR ]] || cat "$SCRATCH/safety-cargo/config.toml" >> "$SCRATCH/miri-home/config.toml"
   for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc-unknown-linux-gnu; do
-    COUNT=1 run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' \
+    COUNT=1 run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' MIRI_SYSROOT='$MIRI_SYSROOT_DIR' \
       MIRIFLAGS='-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows' \
       CARGO_TARGET_DIR='$SCRATCH/miri-target' && rustup run nightly-2026-12-01 cargo miri setup --offline --target $t \
       && rustup run nightly-2026-12-01 cargo miri test --config '$SCRATCH/miri-home/config.toml' --workspace --locked --offline --target $t \
       && ! grep -qiE 'Undefined Behavior|memory leak' '$SD/$ws.miri.${t%%-*}.log'"
+    reap "$SCRATCH/miri-target"
   done
+  reap "$SCRATCH/miri-home"
 done
+reap "$SCRATCH/miri-sysroot"  # the private one, if this run built it
 export CARGO_HOME=$HOME/.cargo
 [[ $PROFILE != bootstrap-only ]] || record rust.native NOT_APPLICABLE "bootstrap-only: no Cargo workspace (metadata-only commit)"
 
@@ -251,12 +303,14 @@ BINDING_SLICE=0
 [[ $PROFILE != audited-binding || $(mf elf.crate_dir) != safety-bindings/* || -n $(mf proofs)$(mf oracle) ]] || BINDING_SLICE=1
 BINDING_NA="audited-binding slice targets safety-bindings; safety-core is proved in its own slices"
 LOCKS=(); for ws in "${WSS[@]}"; do LOCKS+=(--cargo-lock "$R/$ws/Cargo.lock"); done
+PKGMODE=(); [[ $COPY == 0 ]] || PKGMODE=(--copy-packages)
 if [[ -n $(mf proofs) && -n $SPEC && -n $TC ]]; then
   run_stage proofs python3 -IB "$BIN/check-proofs" --crate-dir "$R/$(mf proofs.crate_dir)" \
     --proofs-dir "$R/$(mf proofs.proofs_dir)" --namespace "$(mf proofs.namespace)" \
     --generated-dir "$(mf proofs.generated_dir)" --release-root "$(mf proofs.release_root)" \
     --obligations "$R/$(mf proofs.obligations)" --spec-checkout "$SPEC" --aeneas-dir "$TC/tc/aeneas" \
-    --lean-packages "$TC/lean-template/.lake/packages" --work "$SCRATCH/proofs" "${LOCKS[@]}" --receipt "$SD/proofs.json"
+    --lean-packages "$TC/lean-template/.lake/packages" "${PKGMODE[@]}" --work "$SCRATCH/proofs" "${LOCKS[@]}" --receipt "$SD/proofs.json"
+  reap "$SCRATCH/proofs"
 elif [[ -n $(mf proofs) ]]; then record proofs MISSING "check-proofs needs --spec-checkout and --toolchain-cache"
 elif has safety-core && [[ $BINDING_SLICE == 1 ]]; then record proofs NOT_APPLICABLE "$BINDING_NA"
 elif has safety-core; then record proofs MISSING "safety-core requires check-proofs; manifest declares none"
@@ -265,6 +319,7 @@ if [[ -n $(mf oracle) && -n $SPEC ]]; then
   run_stage oracle python3 -IB "$BIN/check-oracle" --repo-root "$R" --manifest "$R/$(mf oracle.manifest)" \
     --crate-dir "$R/$(mf oracle.crate_dir)" --spec-checkout "$SPEC" --work "$SCRATCH/oracle" "${DEPARGS[@]}" \
     --receipt "$SD/oracle.json"
+  reap "$SCRATCH/oracle"
 elif [[ -n $(mf oracle) ]]; then record oracle MISSING "check-oracle needs --spec-checkout (pinned spec origin)"
 elif has safety-core && [[ $BINDING_SLICE == 1 ]]; then record oracle NOT_APPLICABLE "$BINDING_NA"
 elif has safety-core; then record oracle MISSING "safety-core requires check-oracle (G10 + A05 mutant); manifest declares none"
@@ -278,10 +333,11 @@ if [[ -n $(mf elf) ]]; then
   run_stage target_elf python3 -IB "$BIN/check-target-elf" audit --crate-dir "$R/$(mf elf.crate_dir)" \
     --probe "$R/$(mf elf.probe)" --work "$SCRATCH/elf" --rustc "$(rustup run stable rustc --print sysroot)/bin/rustc" \
     "${args[@]}" "${DEPARGS[@]}" --receipt "$SD/target_elf.json"
+  reap "$SCRATCH/elf"
 elif has safety-core || has safety-bindings; then record target_elf MISSING "safety workspaces require check-target-elf"
 else record target_elf NOT_APPLICABLE "no safety workspace ships an image"; fi
 if [[ -n $(mf tck_command) ]]; then
-  run_stage tck bash -c "cd '$R' && $(mf tck_command)"
+  run_stage tck "${NODEBUG[@]}" bash -c "cd '$R' && $(mf tck_command)"
   # A TCK earns credit only for a counted, all-passing run: "N scenarios (N passed)" with N > 0.
   summary=$(grep -oE '[0-9]+ scenarios? \([0-9]+ passed\)' "$SD/tck.log" | tail -1 || true)
   read -r n_sc n_ok < <(sed -E 's/^([0-9]+) scenarios? \(([0-9]+) passed\)$/\1 \2/' <<< "${summary:-0 scenarios (0 passed)}")
@@ -292,6 +348,8 @@ elif [[ $PROFILE == shell-only || $PROFILE == dual-workspace ]]; then
   record tck MISSING "profile $PROFILE requires the fail-closed Gherkin TCK command (tck_command)"
 else record tck NOT_APPLICABLE "profile $PROFILE exposes no shell API for the Gherkin TCK"; fi
 
+# What is still in the scratch tree when the binding starts: evidence that the dead build trees are gone.
+( cd "$SCRATCH" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort ) > "$SD/scratch_at_binding.txt"
 # 7. cross-stage binding: every stage that passed left its own PASS receipt from this harness for this
 # snapshot; one crate and one pinned spec across proofs / oracle / ELF; the audited Cargo.lock files are
 # this repository's; and the trusted deps that oracle and ELF compiled are exactly the staged copies

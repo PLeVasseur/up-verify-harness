@@ -9,6 +9,8 @@
 #   Harness location: $UP_VERIFY_HARNESS_DIR, else <repo>/../up-verify-harness.
 #   Usage: scripts/verify.sh --out <dir> [--spec-checkout <dir>] [--toolchain-cache <dir>]
 #            [--cores X,Y] [--commit-msg-file <file>] [--deps-root <dir>] [--staged-tree]
+#            [--copy-packages] [--var-tmp-cap-gib <1..25>]
+#   --toolchain-cache is a read-only store made once by the harness's bin/prepare-ro-cache.
 set -euo pipefail
 die() { echo "verify.sh: $*" >&2; exit 1; }
 for arg in "$@"; do

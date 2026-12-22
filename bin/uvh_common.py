@@ -1314,6 +1314,6 @@ def base_env(**extra) -> dict:
     env = {k: os.environ[k] for k in ("PATH", "HOME", "RUSTUP_HOME", "CARGO_HOME", "TMPDIR",
                                       "LEAN_NUM_THREADS", "CARGO_BUILD_JOBS", "RAYON_NUM_THREADS")
            if k in os.environ}
-    env.update({"LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "CARGO_TERM_COLOR": "never"})
+    env.update({"LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "CARGO_TERM_COLOR": "never", "CARGO_INCREMENTAL": "0"})
     env.update({k: str(v) for k, v in extra.items()})
     return env
