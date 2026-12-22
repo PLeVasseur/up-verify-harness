@@ -117,6 +117,14 @@ def tree_symlinks(root) -> list:
 canonical_tree_sha256 = tree_sha256
 
 
+def dep_tree_sha256(root) -> str:
+    """Digest of a trusted dependency crate: EVERY regular file, its top-level target/, .lake/ and
+    .git/ included, because the consumers compile that directory as it is (`include!` can reach any
+    of it). The reviewed archive pin, the staging record, the consumer receipts and the final binding
+    all use this rule."""
+    return tree_sha256(root, skip=())
+
+
 def harness_digest() -> str:
     return tree_sha256(HARNESS, skip=(".git", "__pycache__"), nested_skip=True)
 
@@ -948,37 +956,41 @@ def dep_records(deps) -> list:
     """The receipt form of parse_deps() output for check-oracle and check-target-elf: an ORDERED JSON
     array (never an object, whose keys Receipt.finish sorts) of {crate, src, path, crate_tree_sha256}
     in exactly the declared and compiled order."""
-    return [{"crate": n, "src": str(p), "path": str(p.parent.parent), "crate_tree_sha256": tree_sha256(p.parent.parent)}
+    return [{"crate": n, "src": str(p), "path": str(p.parent.parent), "crate_tree_sha256": dep_tree_sha256(p.parent.parent)}
             for n, p in deps]
 
 
-def dep_digest_binding(manifest, vendor, receipts: dict, staged=None, staged_sha256=None) -> list:
+def dep_digest_binding(manifest, vendor, receipts: dict, staged=None, staged_sha256=None,
+                       required_consumers=("oracle", "target_elf")) -> list:
     """verify_slice.sh binding of the reviewed trusted safety deps to the IMMUTABLE staging record of
-    stage_offline_deps.py (`staged`: the --record path or its parsed JSON; `staged_sha256`: the
-    record's digest captured by the orchestrator right after staging). The record must list the
-    manifest's trusted_safety_deps in declared order (package, rev, reviewed archive
+    stage_offline_deps.py (`staged`: the --record path; `staged_sha256`: the record's digest captured
+    by the orchestrator right after staging). With deps declared both are required, and the record
+    is read exactly once: the bytes that are hashed are the bytes that are judged. The record must
+    list the manifest's trusted_safety_deps in declared order (package, rev, reviewed archive
     crate_tree_sha256) with each vendor path and the post-checksum staged_tree_sha256 measured
     when staging finished. check-oracle and check-target-elf must each have compiled exactly that
     ordered list (an ordered JSON array of {crate, src, path, crate_tree_sha256 = staged digest}),
     and the final vendor tree of every dep must still hash to its staged digest. A change made
     after staging therefore fails even when both consumers measured the changed tree. `receipts`
-    maps oracle / target_elf to its parsed receipt (an absent receipt is judged by the
-    required-stage table). [] means bound."""
+    maps oracle / target_elf to its parsed receipt; with deps declared, a consumer named in
+    `required_consumers` (default: both) without a receipt is a problem. [] means bound."""
     deps = load_slice_manifest(manifest)["trusted_safety_deps"]
     want, probs = [], []
     if deps:
         if not vendor:
             return [f"{len(deps)} trusted_safety_deps declared but no verified offline vendor copy was staged"]
-        if staged is None:
-            return [f"{len(deps)} trusted_safety_deps declared but no stage_offline_deps.py staging record was given"]
-        rec = staged
-        if not isinstance(staged, dict):
-            if staged_sha256 is not None and sha256_file(staged) != staged_sha256:
-                return [f"staging record {staged} changed after staging (sha256 {sha256_file(staged)} != {staged_sha256})"]
-            try:
-                rec = load_json(staged)
-            except (OSError, ValueError) as exc:
-                return [f"staging record {staged} is unreadable: {exc}"]
+        if not isinstance(staged, (str, os.PathLike)):
+            return [f"{len(deps)} trusted_safety_deps declared but no stage_offline_deps.py staging record path was given "
+                    f"({type(staged).__name__})"]
+        if not (isinstance(staged_sha256, str) and _HEX64.fullmatch(staged_sha256)):
+            return [f"staging record {staged}: no SHA-256 captured right after staging was given ({staged_sha256!r})"]
+        try:
+            raw = Path(staged).read_bytes()
+            if sha256_bytes(raw) != staged_sha256:
+                return [f"staging record {staged} changed after staging (sha256 {sha256_bytes(raw)} != {staged_sha256})"]
+            rec = json.loads(raw)
+        except (OSError, ValueError, RecursionError) as exc:
+            return [f"staging record {staged} is unreadable: {exc}"]
         rdeps = rec.get("deps") if isinstance(rec, dict) else None
         if not (isinstance(rec, dict) and rec.get("schema") == "up-verify-harness-offline-deps-v2"
                 and isinstance(rdeps, list) and all(isinstance(r, dict) for r in rdeps)):
@@ -995,16 +1007,21 @@ def dep_digest_binding(manifest, vendor, receipts: dict, staged=None, staged_sha
             if not (isinstance(staged_digest, str) and _HEX64.fullmatch(staged_digest)):
                 probs.append(f"{d['package']}: staging record has no post-checksum staged_tree_sha256")
                 continue
-            now = tree_sha256(path) if path.is_dir() else None
+            try:
+                now = dep_tree_sha256(path) if path.is_dir() else None
+            except (SystemExit, OSError) as exc:  # a symlink or an unreadable file appeared after staging
+                now = f"unhashable ({exc})"
             if now != staged_digest:
                 probs.append(f"{d['package']}: vendor tree {now} != post-checksum digest {staged_digest} recorded at "
                              f"staging (the vendor copy changed after it was verified)")
             want.append({"crate": d["package"].replace("-", "_"), "src": str(path / "src" / "lib.rs"),
                          "path": str(path), "crate_tree_sha256": staged_digest})
+        probs += [f"{k}: no receipt, so the deps it compiled are not bound" for k in required_consumers if k not in receipts]
     for k in ("oracle", "target_elf"):
         if k not in receipts:
             continue
-        got = receipts[k].get("inputs", {}).get("deps") if isinstance(receipts[k], dict) else None
+        inputs = receipts[k].get("inputs") if isinstance(receipts[k], dict) else None
+        got = inputs.get("deps") if isinstance(inputs, dict) else None
         if not isinstance(got, list):
             probs.append(f"{k}: compiled deps are not an ordered JSON array: {got!r}")
         elif got != want:

@@ -11,7 +11,8 @@ Subcommands
          registry `github_url` equals the pinned `git_url`);
       2. `git --no-optional-locks archive <40-hex rev> <subdir>` → regular files only
          (tar members are checked: no links, devices, absolute or `..` paths);
-      3. verify the sorted regular-file `crate_tree_sha256` equals the reviewed pin and the
+      3. verify the sorted regular-file `crate_tree_sha256` (uvh_common.dep_tree_sha256: every
+         file, a tracked top-level `target/` included) equals the reviewed pin and the
          crate manifest is self-contained (no `workspace = true` inheritance);
       4. write `.cargo-checksum.json` (`{"files": {...}, "package": null}`);
       5. measure the post-checksum staged tree (`staged_tree_sha256`, the exact bytes Cargo and the
@@ -20,14 +21,17 @@ Subcommands
          declared order); verify_slice.sh binds every consumer receipt and the final vendor tree to
          that recorded value (uvh_common.dep_digest_binding);
     then emit `<cargo-home>/config.toml` with
-        [source."git+<url>?rev=<rev>"]  git/rev/replace-with = "trusted-local-vendor"
+        [source."git+<url>?rev=<rev>"]  git/rev/replace-with = "trusted-local-vendor"  (one table per
+                                        distinct url and rev, however many deps share it)
         [source.trusted-local-vendor]   directory = "<vendor-dir>"
     so `cargo ... --locked --offline` resolves the exact locked Git source from the
     verified vendor directory. `[patch]` is NOT used (it is incompatible with `--locked`).
 
 `lockfile-helper` (developer co-development only; NEVER used during verification):
     Generates a Cargo.lock for a workspace that depends on an unpushed local commit by
-    copying the workspace into scratch and running `cargo generate-lockfile` with an
+    copying the repository into scratch (without `.git`, `.lake`, `Cargo.lock` files and the
+    Cargo build directories, i.e. a `target/` beside a `Cargo.toml`; a source module directory
+    such as `src/target/` is copied) and running `cargo generate-lockfile` with an
     ephemeral `HOME/.gitconfig` `[url "file://<deps-root>/<repo>"] insteadOf = <git_url>`
     and `CARGO_NET_GIT_FETCH_WITH_CLI=true`. The resulting lockfile is written to
     `--out-lock`; the source workspace is never modified. (Cargo 1.100.1 refuses to create
@@ -118,14 +122,14 @@ def cmd_stage(args) -> int:
                 f"staging path overlaps inputs: {p}")
     vendor.mkdir(parents=True, exist_ok=True)
     record = {"schema": "up-verify-harness-offline-deps-v2", "slice_id": manifest["slice_id"], "deps": []}
-    config = []
+    config, sources = [], []  # sources: distinct (git_url, rev); Cargo rejects a duplicate source table
     for dep in deps:
         repo = dep_repo(deps_root, registry, dep)
         dest = vendor / dep["package"]
         require(dest.resolve().parent == vendor.resolve(), f"{dep['package']!r} does not name a direct child of {vendor}")
         dest.mkdir()
         extract_archive(repo, dep["rev"], dep["subdir"], dest)
-        tree = LIB["canonical_tree_sha256"](dest)
+        tree = LIB["dep_tree_sha256"](dest)
         require(tree == dep["crate_tree_sha256"],
                 f"{dep['package']} crate_tree_sha256 {tree} != reviewed {dep['crate_tree_sha256']}")
         cargo_toml = tomllib.loads((dest / "Cargo.toml").read_text(encoding="utf-8"))
@@ -137,9 +141,11 @@ def cmd_stage(args) -> int:
             if p.is_file():
                 files[p.relative_to(dest).as_posix()] = LIB["sha256_file"](p)
         (dest / ".cargo-checksum.json").write_text(json.dumps({"files": files, "package": None}, sort_keys=True))
-        staged = LIB["tree_sha256"](dest)  # post-checksum: what Cargo, check-oracle and check-target-elf read
-        config.append(f'[source."git+{dep["git_url"]}?rev={dep["rev"]}"]\n'
-                      f'git = "{dep["git_url"]}"\nrev = "{dep["rev"]}"\nreplace-with = "trusted-local-vendor"\n')
+        staged = LIB["dep_tree_sha256"](dest)  # post-checksum: what Cargo, check-oracle and check-target-elf read
+        if (dep["git_url"], dep["rev"]) not in sources:
+            sources.append((dep["git_url"], dep["rev"]))
+            config.append(f'[source."git+{dep["git_url"]}?rev={dep["rev"]}"]\n'
+                          f'git = "{dep["git_url"]}"\nrev = "{dep["rev"]}"\nreplace-with = "trusted-local-vendor"\n')
         record["deps"].append({"order": len(record["deps"]), "package": dep["package"],
                                "crate": dep["package"].replace("-", "_"), "repo": str(repo), "rev": dep["rev"],
                                "subdir": dep["subdir"], "path": str(dest.resolve()),
@@ -149,7 +155,10 @@ def cmd_stage(args) -> int:
     vend_str = str(vendor.resolve())
     require('"' not in vend_str and "\\" not in vend_str and not LIB["has_control"](vend_str), "unsupported vendor path")
     config.append(f'[source.trusted-local-vendor]\ndirectory = "{vend_str}"\n')
-    (cargo_home / "config.toml").write_text("\n".join(config), encoding="utf-8")
+    text = "\n".join(config)
+    require(len(tomllib.loads(text).get("source", {})) == len(sources) + 1,
+            "the generated Cargo config does not hold one source table per (git_url, rev) plus the vendor directory")
+    (cargo_home / "config.toml").write_text(text, encoding="utf-8")
     record["cargo_config_sha256"] = LIB["sha256_file"](cargo_home / "config.toml")
     if args.record:
         LIB["atomic_write_text"](Path(args.record), json.dumps(record, indent=2, sort_keys=True) + "\n")
@@ -180,7 +189,7 @@ def cmd_lockfile_helper(args) -> int:
         # Copy the whole repository root so sibling path dependencies (shell -> safety-core) resolve.
         repo_copy = t / "repo"
         shutil.copytree(ws.parent, repo_copy, symlinks=False,
-                        ignore=shutil.ignore_patterns("target", ".git", ".lake", "Cargo.lock"))
+                        ignore=LIB["ignore_cargo_build_dirs"](".git", ".lake", "Cargo.lock"))
         copy = repo_copy / ws.name
         env = {"PATH": f"{cargo.parent}:/usr/bin:/bin", "HOME": str(home), "CARGO_HOME": str(t / "cargo"),
                "CARGO_NET_GIT_FETCH_WITH_CLI": "true", "TMPDIR": str(t), "LC_ALL": "C",
