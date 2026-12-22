@@ -60,9 +60,10 @@ specification (`registry/SPEC_PIN.json`, `up-spec-lean4` `695061f8…`) over one
   `«...»` component that is not one plain identifier, such as `«UPProtocol.Spec.Prelude»`, fails
   closed. No staged module outside the pinned spec may contain `#eval` / `#eval!`, `run_cmd`,
   `run_elab`, `run_meta`, `run_tac`, `initialize` or `#guard...` in any byte, comments and strings
-  included (the ban is lexer-free). The runner's own modules may not hold a statement-level `axiom`,
-  `opaque`, `unsafe`, `macro` or `elab`, nor `extern`, `implemented_by`, `csimp`, `init` or `export` in
-  an attribute list; a `partial def` loop is fine. The staged spec files must keep their pinned blob
+  included (the ban is lexer-free). The runner's own modules may not hold `axiom`, `opaque`, `unsafe`,
+  `macro` or `elab` at any position, nor `extern`, `implemented_by`, `csimp`, `init` or `export` in
+  an attribute list. These bans read the tokens of a Lean lexer, so a word in a comment or a string
+  neither counts nor hides code; a `partial def` loop is fine. The staged spec files must keep their pinned blob
   ids after `lake build`.
 * Trusted safety dependencies: `--dep <crate_name>=<path>/src/lib.rs` (repeatable; `verify_slice.sh`
   passes the verified offline vendor copy of each declared `trusted_safety_deps` entry) is compiled in

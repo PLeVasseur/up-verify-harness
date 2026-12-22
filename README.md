@@ -9,9 +9,9 @@ Shared verification for the proven-from-scratch uProtocol Rust repositories (`PL
 **PRODUCTION = NO-GO. SILICON_QUALIFICATION = NO-GO. ASIL-B = NO-GO.** Ferrocene `26.11.0`
 qualification is pending, so no receipt can claim product qualification.
 
-## Threat Model & v1.0.0 Scope (Model 2 Thin Toolbox)
+## Threat Model & v1.0.x Scope (Model 2 Thin Toolbox)
 
-Owner-ratified Model 2 scope for `v1.0.0`. The harness is a thin toolbox of five checks; every
+Owner-ratified Model 2 scope for `v1.0.0` and `v1.0.1`. The harness is a thin toolbox of five checks; every
 receipt keeps **PRODUCTION = NO-GO**, **SILICON_QUALIFICATION = NO-GO** and **ASIL-B = NO-GO**,
 `PRODUCT_QUALIFICATION_PASS = false`, and QEMU results are `QEMU_EMULATED_ONLY`.
 
@@ -36,6 +36,11 @@ not earned:
   dotted name that starts at a token boundary (`Gen.State.impl.initialize`). `builtin_initialize` is
   never excused, and `#where.run_cmd` is reported. The built scratch copy is re-hashed after
   `lake build`;
+* declarations and attributes: `axiom`, `opaque`, `unsafe`, `macro`, `elab`, `syntax`, `sorry`, `admit`,
+  `native_decide` and the attributes `extern`, `implemented_by`, `csimp`, `init`, `builtin_init` and
+  `export` are matched on the tokens of one left-to-right lexer that follows Lean 4.36.0 (nested
+  comments, strings, raw and interpolated strings, characters, `«...»` names), at any position of a
+  hand-written module. No comment or string hides one or fakes one, and an unterminated token fails;
 * import closures read byte-exact (a lone CR or a dotted `«...»` import fails closed) in
   `check-proofs` and `check-oracle`;
 * oracle inputs: both Rust runners are built and hashed before Lake runs any slice code. After the runs
@@ -43,7 +48,8 @@ not earned:
   unchanged;
 * stack bounds: register transfers (annotated or not), Thumb `tbb`/`tbh`, AArch64 `blra*`/`bra*`, a
   RISC-V `jalr` that its `auipc` does not resolve and a branch without a destination make a bound
-  unknown. All symbols at one address are one function;
+  unknown. All symbols at one address of one section are one function; a second section that reuses the
+  offsets of a relocatable listing never stands in for it, and a relocated call is unresolved;
 * receipts: a receipt needs a PASS row and only known statuses. `verify_slice.sh` accepts a passed
   tool stage only with that tool's own PASS receipt. The receipts of the four analysis tools must come
   from this harness and name this snapshot, this crate and this repository's `Cargo.lock` files;
@@ -55,7 +61,10 @@ not earned:
   `check-oracle` and `check-target-elf` compiled, and the final vendor tree, to the recorded
   values. A vendor change after staging therefore fails, even when both consumers measured it.
   The offline Cargo configuration sits in its own `CARGO_HOME` for the safety workspaces, so it
-  neither changes the tested copy nor reaches `shell/`;
+  neither changes the tested copy nor reaches `shell/`. Cargo would prefer a config file committed in the
+  repository, so `check-workspace-boundary` refuses `.cargo/config` and `.cargo/config.toml` at the
+  repository root and in the safety workspaces, and every Cargo and Miri call there also gets the
+  harness's file with `--config`, which outranks both;
 * source layout: the tested copy leaves out only `.lake/`, `.git/` and Cargo build directories (a
   `target/` beside a `Cargo.toml`). A Rust module directory `src/target/` or a Lean directory named `target/` is copied
   and hashed like any other source.
@@ -72,7 +81,7 @@ symlink.
 | proofs integrity before and after the build | top-level `.lake/`, `.git/`, `UvhSweep.lean`, `lake-manifest.json` (bound by its own check) |
 | harness (`harness_sha256`) | `.git/`, `__pycache__/` at any depth |
 
-**Explicit non-goals for `v1.0.0`** (NG-01 to NG-16).
+**Explicit non-goals for `v1.0.x`** (NG-01 to NG-16).
 
 * **NG-01.** The harness does not sandbox builds. `cargo test`, Miri, Charon, `lake build`, the oracle
   runners and the manifest's `tck_command` run slice code on the host. The `#eval` ban, the post-build
@@ -83,6 +92,8 @@ symlink.
   modules: `local` or `scoped` `macro` / `elab`, `open ... in elab`, `import Lean.*`, and elaborators
   or `simproc`s registered only through an attribute on an ordinary declaration.
   `leanchecker --fresh`, the kernel sweep and the re-hash still judge the proofs such code produces.
+  The lexer reads `{...}` as code in the strings of `s!`, `m!`, `f!`, `v!`, `panic!`, `println!`, `throwError`,
+  `dbg_trace` and `logInfo` / `logWarning` / `logError`; a string given to another macro that interpolates is one literal to it.
 * **NG-03.** `check-target-elf` is a static listing analyzer for compiler-generated code. It is **not** a
   formal binary control-flow or dataflow verifier, and it does not defend against hand-written adversarial
   assembly. Examples it does not try to catch:
@@ -102,8 +113,9 @@ symlink.
 * **NG-05.** The pinned toolchain cache is a harness input. `check-proofs` verifies that each prebuilt Lake
   package has its manifest name, is a Git checkout at its manifest rev, has no modified tracked
   file and has no directory symlink or link leaving the package. It does not rebuild or re-verify
-  the packages' prebuilt `.olean` files.
-* **NG-06. H2 is a `v1.0.1` follow-up.** `check-proofs` runs Charon through Cargo. For a slice with a
+  the packages' prebuilt `.olean` files. In a read-only store the kernel refuses writes to them, and
+  `prepare-ro-cache verify --digests` compares them with the digests taken when the store was made.
+* **NG-06. H2 is a `v1.0.2` follow-up.** `check-proofs` runs Charon through Cargo. For a slice with a
   trusted dependency, it therefore resolves the dependency through Cargo's existing Git checkout,
   not the verified offline vendor copy. Honouring the staged offline `config.toml` would
   change the Aeneas `Source:` path comments in committed generated files. It needs a reviewed
@@ -127,15 +139,53 @@ symlink.
   silicon-configuration question, and SILICON_QUALIFICATION = NO-GO.
 * **NG-13.** Safety crates with sibling dependencies inside one repository are not wired:
   `verify_slice.sh` passes `--dep` only for cross-repository trusted dependencies. Such a slice fails
-  closed today. This is a `v1.0.1` item, needed before the `up-safety-core`, `up-strict-mode`,
+  closed today. This is a `v1.0.2` item, needed before the `up-safety-core`, `up-strict-mode`,
   `up-binding-core` or `up-streamer-static` slices.
-* **NG-14.** The optional `BUILD_QUALITY_IN.md` additions are a `v1.0.1` item.
+* **NG-14.** The optional `BUILD_QUALITY_IN.md` additions are a `v1.0.2` item.
 * **NG-15.** `check-git-guard` does not check commit-message width and Conventional Commit style.
   Council reviews both. The release build script enforces 72 columns from patch 0021 on; patches
   0001 to 0020 are frozen at up to 79 columns.
 * **NG-16.** No kernel sweep of the oracle executable. The oracle yields observations, not proofs.
   Custom axioms in the runner's modules are banned by token, and a `check-proofs`-style sweep would
   reject the `partial def` loop that the oracle runners use.
+
+## Read-only toolchain store
+
+`check-proofs` used to copy about 8 GiB of prebuilt Lean packages into every run. It now reads them in
+place from one store that all concurrent runs share. Make the store once, from an existing toolchain
+cache (which is only read):
+
+```
+bin/prepare-ro-cache prepare --source <toolchain-cache> --dest <new dir>   # copy, check, chmod -R a-w
+bin/prepare-ro-cache verify  --store <dir> [--digests]
+bin/verify_slice.sh ... --toolchain-cache <dir>
+```
+
+* Lake 5.0.0 gets `--packages <file>`, a list of path packages (`"copy": false`) that the harness writes
+  outside the project. The build, `leanchecker --fresh` and the kernel sweep all get the same file.
+  `lakefile.toml` and `lake-manifest.json` stay byte-identical, and no symlink or package copy is made.
+* With overrides Lake compares no revision, so `check-proofs` does it first: every package must be the
+  unmodified Git checkout at the slice's own manifest revision, and must pass every other A02 rule. If
+  one does not, Lake is not started.
+* The store must have no write bit anywhere, must be reached without a symlink and may not be used as
+  root. Type, mode, size, mtime and ctime of every entry are compared around the Lean stage. A
+  writable cache fails; it is never copied silently.
+* A slice's own `.lake/package-overrides.json`, which Lake would load by itself, is refused by `check-proofs`
+  (and `verify_slice.sh` copies no `.lake/`). `CI` never
+  reaches Lake, because the Aeneas backend builds differently when it is set.
+* The store also holds the Miri sysroot. Without a store, or with `--copy-packages`, a run builds a private
+  one. No run uses `$HOME/.cache/miri`, which a run with other flags would wipe.
+* `--copy-packages` keeps the old behaviour for a writable cache and needs about 9 GiB of scratch.
+
+`verify_slice.sh` deletes each stage's build tree once that stage is recorded, and keeps the sources, the
+vendor copies and `shell/target` for the binding (`stages/scratch_at_binding.txt` lists what was left).
+Before it copies anything it checks that its scratch fits under 25 GiB for all of `/var/tmp` and leaves
+20 GiB of disk free. If not, it exits **75**: nothing ran, retry later. Runs that start together do not see
+each other's future use, so the launcher still limits their number. Run a heavy lane in its own scope:
+
+```
+systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 -p OOMPolicy=kill bin/verify_slice.sh ...
+```
 
 ## Commands
 
@@ -145,10 +195,10 @@ adds only the checks that catch cross-repository failures, each with one stable 
 | Command | Checks |
 |---|---|
 | `bin/check-git-guard` | registry pinned to the Track C0 B2 projection (SHA-256 in the script); **STOP-1**: the parked `up-binding-core-rust`, `up-gateway-rust` and `up-transport-someip-rust` are always rejected. Fork-only push routing (`origin` = `PLeVasseur/*`, `upstream` push URL `DISABLED`, no `pushInsteadOf`, grafts or replace refs); exactly the class's remotes by exact name, a verified `origin` push URL, `insteadOf` only to `PLeVasseur/` or one non-parked `PLeVasseur/<repo>`, no legacy `.git/remotes` or `.git/branches` entry; `remote.origin.gh-resolved` unset or exactly `base`. Raw-line message rules: exactly one exact DCO `Signed-off-by: Pete LeVasseur <plevasseur@gmail.com>` as the last line, **zero `Co-Authored-By:`** (in a message file also inside a `#` comment), the three exact NO-GO disclosure lines, and no other line that gives `PRODUCTION`, `SILICON_QUALIFICATION`, `ASIL-B` or `PRODUCT_QUALIFICATION_PASS` one of the values `*GO`, `PASS`, `PASSED`, `READY`, `YES`, `TRUE`, `CERTIFIED`, `QUALIFIED`, `APPROVED` or `OK` (other wordings are left to review). Receipts keep the three NO-GO values and `PRODUCT_QUALIFICATION_PASS = false`, and every `evidence_class` is `QEMU_EMULATED_ONLY`. |
-| `bin/check-workspace-boundary` | five profiles (`pure-core`, `dual-workspace`, `shell-only`, `audited-binding`, `bootstrap-only`) from `cargo metadata`: Edition 2021 `safety-core/` and `safety-bindings/`, Edition 2024 `shell/`, separate `Cargo.lock` files, crate-root `#![no_std]` / `#![forbid(unsafe_code)]` read by a Rust lexer (never from strings, comments or modules) on `safety-core` and `shell/crates/up-rust` (an unterminated literal or a shebang line yields no attribute), one library target at `src/lib.rs` named after its package, no build script, proc macro, binary target or unlisted `Cargo.toml` in a safety workspace, no per-package release profile in `safety-core`, zero declared or resolved external/wire/Protobuf dependencies in `up-core` and `up-rust`, exactly one `up-core` (name, version, source/path) reached by a direct, unconditional `default-features = false` edge from `shell/crates/up-rust` (which an `up-rust` `shell/` must contain), trusted deps only from their pinned git source (a downstream wire/transport/streamer repository may take `up-core` itself as a `--trusted-dep` but may not ship a member of that name; `up-rust` never takes it from outside). `--repo-role` must be registered and not parked. No identifier regexes. |
-| `bin/check-proofs` | Charon (Rec groups audited; a failed pretty-print fails closed), Tier-3 Aeneas guard only, Aeneas `-backend lean -impl-namespace` byte identity, hand-written proof hygiene (no `#eval` / `#eval!`, `run_*`, `initialize` or `#guard...` in any byte of any hand-written module, comments and strings included; no lexer; in the import closure also no `axiom`, `opaque`, `unsafe`, `macro` or `elab` statement and no `extern`, `implemented_by`, `csimp`, `init` or `export` anywhere in an attribute list) and `leanchecker --fresh` on the release root **and** the witness module, `lake --wfail build` followed by a re-hash of the built sources (`lean.post_build_source_integrity`), out-of-process kernel sweep (0 `sorryAx`, 0 custom axioms, 0 `opaque`; witness module and every obligation closure swept), A01 exact extracted function (only in the byte-verified `<generated-dir>.Funs` module) + exact pinned spec anchor + a conclusion that is not syntactically reflexive or `True` after unfolding aliases and `let` + witness arity after the same unfolding (which fails when 512 steps do not finish), A02 blob-verified `up-spec-lean4` origin (root `UPProtocol.lean` included, no Lake redirection by any `lean_lib`/`lean_exe` whatever its name — shared `uvh_common.lake_redirects`: exactly one bare root `[[lean_lib]] name = "UPProtocol"`, reviewed `lakefile.toml` keys only (no `moreLeanArgs`, `buildDir`, ...), a root lib that can build `<generated-dir>.Funs`/`.Types` exactly as Lake 5.0.0 `isBuildableModule` decides (globs, or a root prefix whose own glob matches), the parsed `require` closure staged inside the project with canonical manifest `configFile`s and recursively free of anything named `UPProtocol` at any depth, slice-supplied dependencies `lakefile.toml`-only with contained `srcDir`s, and only the exact pinned toolchain packages (verified name, Git checkout at the manifest rev, no directory or escaping symlink) exempt; loaded modules ⊆ verified set), `--generated-dir` a single identifier, A03 Cargo↔Lake producer lockstep over every lock with no revision dropped, the audited crate's own lock included; pinned `charon_version` and `lean-toolchain`. |
+| `bin/check-workspace-boundary` | five profiles (`pure-core`, `dual-workspace`, `shell-only`, `audited-binding`, `bootstrap-only`) from `cargo metadata`: Edition 2021 `safety-core/` and `safety-bindings/`, Edition 2024 `shell/`, separate `Cargo.lock` files, crate-root `#![no_std]` / `#![forbid(unsafe_code)]` read by a Rust lexer (never from strings, comments or modules) on `safety-core` and `shell/crates/up-rust` (an unterminated literal or a shebang line yields no attribute), one library target at `src/lib.rs` named after its package, no build script, proc macro, binary target or unlisted `Cargo.toml` in a safety workspace, no per-package release profile in `safety-core`, zero declared or resolved external/wire/Protobuf dependencies in `up-core` and `up-rust`, exactly one `up-core` (name, version, source/path) reached by a direct, unconditional `default-features = false` edge from `shell/crates/up-rust` (which an `up-rust` `shell/` must contain), trusted deps only from their pinned git source (a downstream wire/transport/streamer repository may take `up-core` itself as a `--trusted-dep` but may not ship a member of that name; `up-rust` never takes it from outside). `--repo-role` must be registered and not parked. No `.cargo/config` or `.cargo/config.toml` at the repository root or in a safety workspace. No identifier regexes. |
+| `bin/check-proofs` | Charon (Rec groups audited; a failed pretty-print fails closed), Tier-3 Aeneas guard only, Aeneas `-backend lean -impl-namespace` byte identity, hand-written proof hygiene (no `#eval` / `#eval!`, `run_*`, `initialize` or `#guard...` in any byte of any hand-written module, comments and strings included; no lexer; in the import closure also no `axiom`, `opaque`, `unsafe`, `macro` or `elab` at any position outside comments and strings and no `extern`, `implemented_by`, `csimp`, `init` or `export` anywhere in an attribute list) and `leanchecker --fresh` on the release root **and** the witness module, `lake --wfail build` followed by a re-hash of the built sources (`lean.post_build_source_integrity`), out-of-process kernel sweep (0 `sorryAx`, 0 custom axioms, 0 `opaque`; witness module and every obligation closure swept), A01 exact extracted function (only in the byte-verified `<generated-dir>.Funs` module) + exact pinned spec anchor + a conclusion that is not syntactically reflexive or `True` after unfolding aliases and `let` + witness arity after the same unfolding (which fails when 512 steps do not finish), A02 blob-verified `up-spec-lean4` origin (root `UPProtocol.lean` included, no Lake redirection by any `lean_lib`/`lean_exe` whatever its name — shared `uvh_common.lake_redirects`: exactly one bare root `[[lean_lib]] name = "UPProtocol"`, reviewed `lakefile.toml` keys only (no `moreLeanArgs`, `buildDir`, ...), a root lib that can build `<generated-dir>.Funs`/`.Types` exactly as Lake 5.0.0 `isBuildableModule` decides (globs, or a root prefix whose own glob matches), the parsed `require` closure staged inside the project with canonical manifest `configFile`s and recursively free of anything named `UPProtocol` at any depth, slice-supplied dependencies `lakefile.toml`-only with contained `srcDir`s, and only the exact pinned toolchain packages (verified name, Git checkout at the manifest rev, no directory or escaping symlink) exempt; loaded modules ⊆ verified set), `--generated-dir` a single identifier, A03 Cargo↔Lake producer lockstep over every lock with no revision dropped, the audited crate's own lock included; pinned `charon_version` and `lean-toolchain`. The Lean packages are read in place from a read-only store through `lake --packages` (see below), or copied with `--copy-packages`. |
 | `bin/check-oracle` | G10 differential oracle: exact manifest schema (no truthiness; typed argument specs; paths inside `--repo-root`), pinned `rustc` release and `lean-toolchain`, pinned spec origin and Lake redirect guard shared with A02, `require` read from the parsed TOML, import closure rooted at the manifest's own `[[lean_exe]]` and read byte-exact from each module's import header by a comment-aware lexer (a lone CR or a dotted `«...»` component fails closed), no `#eval` / `#eval!` / `run_*` / `initialize` / `#guard...` in any byte of a staged module outside the pinned spec, and the statement and attribute bans of `check-proofs` in the runner's own modules, spec unchanged by the build, Rust runners built and hashed before Lake runs and all of its inputs unchanged after the runs, shared SplitMix64 vectors with a recorded seed, harness-built Rust and Lean runners that must run (zero stderr bytes), unique ordered complete observations, every required branch hit, A05 compiling production mutant whose first diverging case is the predicted one, in the predicted field (later divergences are allowed and recorded); PASS only when every required check ran. |
-| `bin/check-target-elf` | `llvm-objdump-21` zero-trap / zero-panic audit for x86-64, ARM/Thumb (thumbv7em, armv7r, armv8r), AArch64 and RV32 on rlib objects **and** final linked images (PB-R4-1, PB-R4-2 closed; non-x86 padding trap-classified; data only inside `$d` regions), banned soft division/modulo helpers of every width (32-bit `__aeabi_[u]idiv[mod]`, `__[u]{div,mod}si3`, the 64/128-bit families and `__aeabi_[il]div0`), libcore panic helpers by name pattern, traps including ARM `hvc`/`smc` and AArch64 `dcps1`-`dcps3`, `-Z emit-stack-sizes` worst-case stack with direct self-recursion, register-indirect calls/tail jumps and missing frames all making the bound unknown (ARM/Thumb condition codes and `.w`/`.n` normalised, so `blne`/`blxne`/`bxne` count; every `bx`/`blx` register other than the `bx lr` return, annotated or not, `bxj`, Thumb `tbb`/`tbh`, AArch64 `blra*`/`bra*` and any other `pc` write is a transfer; a RISC-V `auipc`+`jr <f>` tail call or `auipc`+`jalr <f>` call is an edge only when the pair computes the start of `<f>`; aliases are one node, a row counts for every extent that holds it, and a branch without a destination is unresolved; an A32/Thumb frame-pointer epilogue counts only after an earlier (in listing order) `add rF, sp, #k`/`mov rF, sp` with the same offset, and a realignment adds its full slack; a bare-metal image fails on an unknown bound with or without a declared budget), optional QEMU smoke (`smoke.rs` is a `#[forbid(unsafe_code)]` module without access to the harness runtime, and the output must hold exactly one summary line and no failure line); the receipt records the exact `rustc`, `llvm-objdump-21` and `qemu-system-*` versions checked against `TOOLCHAIN_PINS.json`. Receipt badges: `HOST_VERIFICATION_PASS`, `PRODUCT_QUALIFICATION_PASS` (always `false`); emulation is `QEMU_EMULATED_ONLY`. |
+| `bin/check-target-elf` | `llvm-objdump-21` zero-trap / zero-panic audit for x86-64, ARM/Thumb (thumbv7em, armv7r, armv8r), AArch64 and RV32 on rlib objects **and** final linked images (PB-R4-1, PB-R4-2 closed; non-x86 padding trap-classified; data only inside `$d` regions), banned soft division/modulo helpers of every width (32-bit `__aeabi_[u]idiv[mod]`, `__[u]{div,mod}si3`, the 64/128-bit families and `__aeabi_[il]div0`), libcore panic helpers by name pattern, traps including ARM `hvc`/`smc` and AArch64 `dcps1`-`dcps3`, `-Z emit-stack-sizes` worst-case stack with direct self-recursion, register-indirect calls/tail jumps and missing frames all making the bound unknown (ARM/Thumb condition codes and `.w`/`.n` normalised, so `blne`/`blxne`/`bxne` count; every `bx`/`blx` register other than the `bx lr` return, annotated or not, `bxj`, Thumb `tbb`/`tbh`, AArch64 `blra*`/`bra*` and any other `pc` write is a transfer; a RISC-V `auipc`+`jr <f>` tail call or `auipc`+`jalr <f>` call is an edge only when the pair computes the start of `<f>`; aliases are one node, nodes and targets are (section, address) pairs, a row counts for every extent that holds it, and a branch without a destination is unresolved; an A32/Thumb frame-pointer epilogue counts only after an earlier (in listing order) `add rF, sp, #k`/`mov rF, sp` with the same offset, and a realignment adds its full slack; a bare-metal image fails on an unknown bound with or without a declared budget), optional QEMU smoke (`smoke.rs` is a `#[forbid(unsafe_code)]` module without access to the harness runtime, and the output must hold exactly one summary line and no failure line); the receipt records the exact `rustc`, `llvm-objdump-21` and `qemu-system-*` versions checked against `TOOLCHAIN_PINS.json`. Receipt badges: `HOST_VERIFICATION_PASS`, `PRODUCT_QUALIFICATION_PASS` (always `false`); emulation is `QEMU_EMULATED_ONLY`. |
 
 `bin/verify_slice.sh` runs all five plus `cargo fmt --all -- --check`, `cargo clippy --workspace
 --all-targets -- -D warnings`, `-F unsafe_code` compiles, `cargo test`, `cargo +1.88.0 test` and Miri on
