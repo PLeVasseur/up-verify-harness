@@ -1095,6 +1095,24 @@ def run(cmd, cwd=None, env=None, log=None, timeout=None, stdin=None):
     return rc, out
 
 
+_TEST_HEADER = re.compile(r"\s+(?:Running (?:unittests |tests|benches|\S+\.rs)|Doc-tests )")
+_TEST_RESULT = re.compile(r"test result: ok\. (\d+) passed; 0 failed; \d+ ignored; \d+ measured; \d+ filtered out\b.*")
+
+
+def count_passed(text: str) -> int:
+    """Tests passed in a `cargo test` / `cargo miri test` log: a `Running ...` / `Doc-tests ...` header
+    arms the counter and only the next fully shaped `test result: ok.` line counts, once. Text that a
+    build script or a test prints is not a header. This keeps the count honest; it is not a trust
+    boundary (a slice author can always write an empty #[test])."""
+    total, armed = 0, False
+    for line in text.splitlines():
+        if _TEST_HEADER.match(line):
+            armed = True
+        elif armed and (m := _TEST_RESULT.fullmatch(line)):
+            total, armed = total + int(m.group(1)), False
+    return total
+
+
 def toolchain_pins() -> dict:
     return load_json(HARNESS / "registry" / "TOOLCHAIN_PINS.json")
 

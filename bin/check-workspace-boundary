@@ -25,7 +25,8 @@ Every present workspace has its own Cargo.lock; there is never a top-level Cargo
 workspace holds no unlisted Cargo.toml, build script, proc macro or binary target.
 
 Usage: check-workspace-boundary --repo-root <dir> --profile <p> [--repo-role <role>]
-         [--trusted-dep <package>=<git_url>#<rev>]... [--cargo <cargo>] [--receipt <out.json>]
+         [--trusted-dep <package>=<git_url>#<rev>]... [--cargo <cargo>] [--safety-cargo-home <dir>]
+         [--receipt <out.json>]
 """
 from __future__ import annotations
 
@@ -139,9 +140,9 @@ def lint_level(member_toml: dict, ws_toml: dict, table: str, name: str):
     return val.get("level") if isinstance(val, dict) else val
 
 
-def metadata(cargo: str, ws: Path, log: Path):
+def metadata(cargo: str, ws: Path, log: Path, cargo_home=None):
     rc, out = U.run([cargo, "metadata", "--format-version", "1", "--locked", "--offline"],
-                    cwd=ws, env=U.base_env(), log=log)
+                    cwd=ws, env=U.base_env(**({"CARGO_HOME": cargo_home} if cargo_home else {})), log=log)
     if rc:
         return None, out.strip().splitlines()[-1:] if out.strip() else ["cargo metadata failed"]
     start = out.find("{")
@@ -155,6 +156,7 @@ def main() -> int:
     ap.add_argument("--repo-role", default=None)
     ap.add_argument("--trusted-dep", action="append", default=[], help="<package>=<git_url>#<40-hex rev>")
     ap.add_argument("--cargo", default="cargo")
+    ap.add_argument("--safety-cargo-home", help="CARGO_HOME (offline vendor config) for the safety workspaces only")
     ap.add_argument("--receipt", default=None)
     ap.add_argument("--log", default=None)
     a = ap.parse_args()
@@ -193,7 +195,7 @@ def main() -> int:
                  f"{w}/Cargo.lock must exist as its own file")
         wt[w] = tomllib.loads((ws / "Cargo.toml").read_text(encoding="utf-8"))
         rc.check(f"{w}.is_workspace_root", "workspace" in wt[w], f"{w}/Cargo.toml must declare [workspace]")
-        meta, err = metadata(a.cargo, ws, log)
+        meta, err = metadata(a.cargo, ws, log, a.safety_cargo_home if w in SAFETY_WS else None)
         if not rc.check(f"{w}.cargo_metadata_locked_offline", meta is not None, "; ".join(err or [])):
             continue
         rc.check(f"{w}.workspace_root", Path(meta["workspace_root"]).resolve() == ws.resolve(),
