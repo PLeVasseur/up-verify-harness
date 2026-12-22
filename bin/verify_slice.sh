@@ -234,7 +234,7 @@ elif [[ -n $(mf proofs) ]]; then record proofs MISSING "check-proofs needs --spe
 elif has safety-core; then record proofs MISSING "safety-core requires check-proofs; manifest declares none"
 else record proofs NOT_APPLICABLE "no safety-core workspace: nothing to extract (audited bindings are not Aeneas-extractable)"; fi
 if [[ -n $(mf oracle) && -n $SPEC ]]; then
-  run_stage oracle python3 -IB "$BIN/check-oracle" --manifest "$R/$(mf oracle.manifest)" \
+  run_stage oracle python3 -IB "$BIN/check-oracle" --repo-root "$R" --manifest "$R/$(mf oracle.manifest)" \
     --crate-dir "$R/$(mf oracle.crate_dir)" --spec-checkout "$SPEC" --work "$SCRATCH/oracle" "${DEPARGS[@]}" \
     --receipt "$SD/oracle.json"
 elif [[ -n $(mf oracle) ]]; then record oracle MISSING "check-oracle needs --spec-checkout (pinned spec origin)"
