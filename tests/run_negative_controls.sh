@@ -384,6 +384,92 @@ print("    mismatches:", miss) if miss else None
 sys.exit(1 if miss else 0)
 PY
 
+# R4 (M2R4-2): the Lake require closure. Seat-3 R3 fixture: a path dependency whose own lakefile.toml
+# sets srcDir = "src" and ships an EDITED UPProtocol.Spec.Prelude (UCode.toNat .ok = 7), while the root
+# omits the bare lean_lib UPProtocol, so Lake would compile the decoy instead of the pinned copy.
+cp -a a1 a1d && rm -rf a1d/.lake && mkdir -p a1d/vendor/specdep/src/UPProtocol/Spec
+sed 's/^  | \.ok                 => 0$/  | .ok                 => 7/' a1d/UPProtocol/Spec/Prelude.lean > a1d/vendor/specdep/src/UPProtocol/Spec/Prelude.lean
+cmp -s a1d/UPProtocol/Spec/Prelude.lean a1d/vendor/specdep/src/UPProtocol/Spec/Prelude.lean && bad "fixture a1d decoy is not edited"
+printf 'name = "specdep"\n[[lean_lib]]\nname = "UPProtocol"\nsrcDir = "src"\n' > a1d/vendor/specdep/lakefile.toml
+printf 'name = "a1"\ndefaultTargets = ["Proofs"]\n[[require]]\nname = "specdep"\npath = "vendor/specdep"\n[[lean_lib]]\nname = "Gen"\n[[lean_lib]]\nname = "Proofs"\n' > a1d/lakefile.toml
+printf 'import UPProtocol.Spec.Prelude\nimport Gen.Funs\nopen UPProtocol\ntheorem bogus : Gen.f 6 = UCode.toNat .ok := rfl\n' > a1d/Proofs.lean
+proofs pr13 lt/crates/lt a1d none.json a02,lean
+expect "R4-P1 a path dependency with srcDir = \"src\" shadowing UPProtocol (root lib missing) is rejected by check-proofs" pr13 'a02.lake_cannot_redirect_upprotocol' FAIL "exactly one bare [[lean_lib]]"
+expect "      ... and the dependency's nested src/UPProtocol is found by the recursive scan" pr13 'a02.lake_cannot_redirect_upprotocol' FAIL "ships UPProtocol sources or artifacts: ['src/UPProtocol'"
+cp -a a1d a1e && printf '[[lean_lib]]\nname = "UPProtocol"\n' >> a1e/lakefile.toml
+proofs pr14 lt/crates/lt a1e none.json a02,lean
+expect "      ... still rejected with the bare root lib present (nested dependency srcDir scanned)" pr14 'a02.lake_cannot_redirect_upprotocol' FAIL "ships UPProtocol sources or artifacts"
+cp -a a1 a1g && rm -rf a1g/.lake && mkdir -p a1g/vendor/benign/src
+printf 'name = "benign"\n[[lean_lib]]\nname = "Benign"\nsrcDir = "src"\n' > a1g/vendor/benign/lakefile.toml
+printf 'def Benign.one : Nat := 1\n' > a1g/vendor/benign/src/Benign.lean
+printf 'name = "a1"\ndefaultTargets = ["Proofs"]\n[[require]]\nname = "benign"\npath = "vendor/benign"\n[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Gen"\n[[lean_lib]]\nname = "Proofs"\n' > a1g/lakefile.toml
+proofs pr15 lt/crates/lt a1g ob-good.json a02,lean
+expect "      twin: a benign lakefile.toml path dependency (srcDir = \"src\", no UPProtocol) passes the guard" pr15 'a02.lake_cannot_redirect_upprotocol|lake.build_wfail|a01.*' PASS
+python3 -IB - "$B" <<'PY' && ok "R4-L1 lake_redirects: root lib, parsed require closure, nested/fetched/transitive dependencies (19 variants + 4 twins)" || bad "R4-L1 lake_redirects closure variants"
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+LIB = '[[lean_lib]]\nname = "UPProtocol"\n'
+DEP = {"dep/lakefile.toml": 'name = "dep"\n[[lean_lib]]\nname = "UPProtocol"\nsrcDir = "src"\n', "dep/src/UPProtocol/Spec/Prelude.lean": ""}
+BENIGN = {"dep/lakefile.toml": 'name = "dep"\n[[lean_lib]]\nname = "Dep"\nsrcDir = "src"\n', "dep/src/Dep.lean": ""}
+FETCHED = {".lake/packages/dep/lakefile.toml": DEP["dep/lakefile.toml"], ".lake/packages/dep/src/UPProtocol.lean": ""}
+cases = {  # label: (root lakefile.toml body after name, extra files, trusted dirs, want_rejected)
+    "root lib missing": ('[[lean_lib]]\nname = "Gen"\n', {}, (), True),
+    "two bare root UPProtocol libs": (LIB + LIB, {}, (), True),
+    "path dep srcDir=src shadows UPProtocol": (LIB + '[[require]]\nname = "dep"\npath = "dep"\n', DEP, (), True),
+    "[[ require ]] spaced": (LIB + '[[ require ]]\nname = "dep"\npath = "dep"\n', DEP, (), True),
+    "require = [...] inline": ('require = [{name = "dep", path = "dep"}]\n' + LIB, DEP, (), True),
+    "\"require\" = [...] quoted": ('"require" = [{name = "dep", path = "dep"}]\n' + LIB, DEP, (), True),
+    "source = {type = path}": (LIB + '[[require]]\nname = "dep"\nsource = {type = "path", dir = "dep"}\n', DEP, (), True),
+    "fetched dep src/UPProtocol.lean": (LIB + '[[require]]\nname = "dep"\ngit = "https://x/dep"\n', FETCHED, (), True),
+    "unrequired staged .lake/packages dep": (LIB, FETCHED, (), True),
+    "fetched dep not staged": (LIB + '[[require]]\nname = "dep"\ngit = "https://x/dep"\n', {}, (), True),
+    "path dep missing": (LIB + '[[require]]\nname = "dep"\npath = "dep"\n', {}, (), True),
+    "slice dep lakefile.lean": (LIB + '[[require]]\nname = "dep"\npath = "dep"\n', {"dep/lakefile.lean": "import Lake\n"}, (), True),
+    "dep srcDir escapes": (LIB + '[[require]]\nname = "dep"\npath = "dep"\n',
+                           {"dep/lakefile.toml": 'name = "dep"\nsrcDir = "../alt"\n', "alt/X.lean": ""}, (), True),
+    "transitive path dep ships UPProtocol": (LIB + '[[require]]\nname = "dep"\npath = "dep"\n',
+                                             {**BENIGN, "dep/lakefile.toml": BENIGN["dep/lakefile.toml"] + '[[require]]\nname = "d2"\npath = "../d2"\n',
+                                              "d2/lakefile.toml": 'name = "d2"\n', "d2/x/y/UPProtocol/Spec/Prelude.lean": ""}, (), True),
+    "dep ships a UPProtocol.olean artifact": (LIB + '[[require]]\nname = "dep"\npath = "dep"\n',
+                                              {**BENIGN, "dep/.lake/build/lib/lean/UPProtocol.olean": ""}, (), True),
+    "self path dep": (LIB + '[[require]]\nname = "self"\npath = "."\n', {"UPProtocol/Spec/Prelude.lean": ""}, (), True),
+    "packagesDir relocated": ('packagesDir = "vendor"\n' + LIB, {}, (), True),
+    "manifest packagesDir relocated": (LIB, {"lake-manifest.json": '{"version": "1.3.0", "packagesDir": "vendor", "packages": []}'}, (), True),
+    "trusted toolchain dir ships UPProtocol": (LIB + '[[require]]\nname = "aeneas"\npath = "../tc/backend"\n',
+                                               {"../tc/backend/lakefile.lean": "import Lake\n", "../tc/backend/UPProtocol.lean": ""}, ("../tc",), True),
+    "twin: canonical": (LIB + '[[lean_lib]]\nname = "Gen"\nglobs = ["Gen.+"]\n', {}, (), False),
+    "twin: benign path dep": (LIB + '[[require]]\nname = "dep"\npath = "dep"\n', BENIGN, (), False),
+    "twin: trusted toolchain lakefile.lean dep": (LIB + '[[require]]\nname = "aeneas"\npath = "../tc/backend"\n',
+                                                  {"../tc/backend/lakefile.lean": "import Lake\n"}, ("../tc",), False),
+    "twin: trusted fetched packages (manifest)": (LIB, {".lake/packages/mathlib/lakefile.lean": "import Lake\n",
+        "lake-manifest.json": '{"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [{"type": "git", "name": "mathlib", "url": "u", "rev": "r"}]}'},
+        (".lake/packages",), False),
+}
+miss = []
+for label, (body, files, trusted, want) in cases.items():
+    top = Path(tempfile.mkdtemp()); d = top / "p"; d.mkdir()
+    (d / "lakefile.toml").write_text('name = "p"\n' + body)
+    for rel, text in files.items():
+        (d / rel).parent.mkdir(parents=True, exist_ok=True); (d / rel).write_text(text)
+    got = U.lake_redirects(d, trusted=[d / t for t in trusted])
+    if bool(got) != want:
+        miss.append((label, got))
+link = Path(tempfile.mkdtemp()) / "p"; (link / "dep").mkdir(parents=True)
+(link / "lakefile.toml").write_text('name = "p"\n' + LIB + '[[require]]\nname = "dep"\npath = "dep"\n')
+(link / "dep" / "lakefile.toml").write_text('name = "dep"\n'); os.symlink("/nonexistent", link / "dep" / "ln")
+if not U.lake_redirects(link):
+    miss.append(("dependency symlink", []))
+print("    mismatches:", miss) if miss else None
+sys.exit(1 if miss else 0)
+PY
+# R4 (M2R4-4): the generated directory is a single identifier, so A01's <D>.Funs is the byte-verified file.
+for gd in Gen.Sub ../Gen Gen/Sub; do
+  proofs "pr16-${gd//[.\/]/_}" lt/crates/lt a1 ob-good.json hygiene --generated-dir "$gd"
+  expect "R4-P2 --generated-dir '$gd' is rejected (module identity could leave the byte-verified Funs.lean)" "pr16-${gd//[.\/]/_}" 'a01.generated_dir_single_identifier' FAIL "must match"
+done
+expect "      twin: --generated-dir Gen (one identifier) passes" pr5 'a01.generated_dir_single_identifier' PASS
 if [[ -d $SPEC ]]; then
   mkdir -p a2/UPProtocol/Spec
   git -C "$SPEC" show "$PIN:UPProtocol/Spec/Prelude.lean" > a2/UPProtocol/Spec/Prelude.lean
@@ -457,7 +543,7 @@ def main : IO Unit := do loop (← IO.getStdin)
 LEAN
 printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4 +4 @@\n-pub fn classify(x: u64) -> u8 { if x == 0 { 0 } else if x < 100 { 1 } else { 2 } }\n+pub fn classify(x: u64) -> u8 { if x == 0 { 0 } else if x <= 100 { 1 } else { 2 } }\n' > or/off-by-one.patch
 printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4 +4 @@\n-pub fn classify(x: u64) -> u8 { if x == 0 { 0 } else if x < 100 { 1 } else { 2 } }\n+pub fn classify(x: u64) -> u8 { if x == 0 { 0 } else if x < 100 { 1 } else { 2 + 0 } }\n' > or/inert.patch
-# oracle <name> <manifest overrides as a Python dict literal>
+# oracle <name> <manifest overrides as a Python dict literal> [extra check-oracle args...]; OCRATE=<crate dir>
 oracle() {
   python3 -IB - "or/$1.json" "$2" <<'PY'
 import ast, json, sys
@@ -469,8 +555,8 @@ m = {"schema": "up-verify-harness-oracle-v1", "seed": "0x5eed", "rust_runner": "
 m.update(ast.literal_eval(sys.argv[2]))
 json.dump({k: v for k, v in m.items() if v != "__omit__"}, open(sys.argv[1], "w"))
 PY
-  run "$1" python3 -IB "$B/check-oracle" --manifest "or/$1.json" --crate-dir or/crate --spec-checkout "$SPEC" \
-    --work "$SCRATCH/ow" --rustc "$RUSTC" --receipt "$1.json"
+  run "$1" python3 -IB "$B/check-oracle" --manifest "or/$1.json" --crate-dir "${OCRATE:-or/crate}" --spec-checkout "$SPEC" \
+    --work "$SCRATCH/ow" --rustc "$RUSTC" "${@:3}" --receipt "$1.json"
 }
 oracle o-good '{}'
 expect "   oracle: pinned spec, complete, agreeing, all branches hit, mutant diverges at 0000004/class" o-good '.*' PASS
@@ -498,6 +584,120 @@ printf 'name = "spec"\n[[lean_lib]]\nname = "UPProtocol"\nsrcDir = "alt"\n[[lean
 oracle o-redir '{"lean_project": "lean-redir"}'
 expect "R3-O1 check-oracle rejects a Lake redirect (lean_lib UPProtocol + srcDir = \"alt\") with pinned decoy files" o-redir 'spec.pinned_origin|g10.all_required_checks_passed' FAIL
 expect "      ... reported by the shared guard as a source redirect" o-redir 'spec.pinned_origin' FAIL "redirects its sources: srcDir='alt'"
+# R4 (M2R4-2 / M2R4-3): require read from the parsed TOML, and a comment-aware import header.
+mkdir -p or/dep/vendor/specdep/src/UPProtocol/Spec
+sed 's/^  | \.ok                 => 0$/  | .ok                 => 7/' or/spec/UPProtocol/Spec/Prelude.lean > or/dep/vendor/specdep/src/UPProtocol/Spec/Prelude.lean
+printf 'name = "specdep"\n[[lean_lib]]\nname = "UPProtocol"\nsrcDir = "src"\n' > or/dep/vendor/specdep/lakefile.toml
+for v in inline spaced quoted; do
+  cp -a or/lean "or/lean-req-$v" && rm -rf "or/lean-req-$v/.lake" && cp -a or/dep/vendor "or/lean-req-$v/"
+  case $v in
+    inline) printf 'name = "spec"\nrequire = [{name = "specdep", path = "vendor/specdep"}]\n[[lean_exe]]\nname = "spec"\nroot = "Main"\n' ;;
+    spaced) printf 'name = "spec"\n[[lean_lib]]\nname = "UPProtocol"\n[[ require ]]\nname = "specdep"\npath = "vendor/specdep"\n[[lean_exe]]\nname = "spec"\nroot = "Main"\n' ;;
+    quoted) printf 'name = "spec"\n"require" = [{name = "specdep", path = "vendor/specdep"}]\n[[lean_lib]]\nname = "UPProtocol"\n[[lean_exe]]\nname = "spec"\nroot = "Main"\n' ;;
+  esac > "or/lean-req-$v/lakefile.toml"
+  oracle "o-req-$v" "{\"lean_project\": \"lean-req-$v\"}"
+  expect "R4-O1 check-oracle rejects a $v TOML \`require\` of a dependency shadowing UPProtocol (parsed, not regex)" "o-req-$v" 'spec.pinned_origin' FAIL "lake_require=True"
+done
+expect "      ... the seat-3 fixture (no root lib) also fails the shared root-lib rule" o-req-inline 'spec.pinned_origin' FAIL "exactly one bare"
+cp -a or/lean or/lean-cmt && rm -rf or/lean-cmt/.lake
+{ printf '/-\nimport UPProtocol.Spec.Prelude\n-/\n'; sed -e '1d' -e 's/UPProtocol.UCode.ok.toNat/0/' or/lean/Main.lean; } > or/lean-cmt/Main.lean
+grep -q 'UPProtocol.UCode' or/lean-cmt/Main.lean && bad "fixture lean-cmt still uses the spec"
+oracle o-cmt '{"lean_project": "lean-cmt"}'
+expect "R4-O2 a block-commented \`import UPProtocol.Spec.Prelude\` cannot satisfy the import closure" o-cmt 'spec.pinned_origin' FAIL "imported=[]"
+expect "      twin: the real header import counts" o-good 'spec.pinned_origin' PASS "imported=['UPProtocol.Spec.Prelude']"
+python3 -IB - "$B" <<'PY' && ok "R4-O3 lean_header_imports: comments, nested comments, strings and later text never count (9 variants + 3 twins)" || bad "R4-O3 header lexer"
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+P = "UPProtocol.Spec.Prelude"
+cases = {
+    "/-\nimport %s\n-/\ndef x := 1\n" % P: ([], None),
+    "/- outer /- inner -/ import %s -/\ndef x := 1\n" % P: ([], None),
+    "/-- doc -/ /-! import %s -/\ndef main : IO Unit := pure ()\n" % P: ([], None),
+    "-- import %s\ndef x := 1\n" % P: ([], None),
+    'def s := "\nimport %s\n"\n' % P: ([], None),
+    "import Foo\ndef x := 1\nimport %s\n" % P: (["Foo"], None),
+    "import Foo\nnamespace %s\nend %s\n" % (P, P): (["Foo"], None),
+    "/- unterminated\nimport %s\n" % P: ([], "unterminated"),
+    "import\n/- -/\n": ([], "not followed"),
+    "import %s\n" % P: ([P], None),
+    "module\n/- c -/ public meta import all %s -- x\nimport «Foo».Bar\n" % P: ([P, "Foo.Bar"], None),
+    "prelude\nimport %s /- a /- b -/ -/ import Init\n" % P: ([P, "Init"], None),
+}
+bad = []
+for text, (mods, prob) in cases.items():
+    got, p = U.lean_header_imports(text)
+    if got != mods or (prob is None) != (p is None) or (prob and prob not in p):
+        bad.append((text[:40], got, p))
+print("    mismatches:", bad) if bad else None
+sys.exit(1 if bad else 0)
+PY
+# H1 / H3: reviewed trusted safety dependencies. <td>/up-rust is a Git top-level holding a toy up-core at
+# the registry subdir; stage_offline_deps.py stages it exactly as verify_slice.sh does (verified vendor
+# copy). up_mid depends on up_core, so a crate using up_mid exercises transitive linking.
+UC=td/up-rust/safety-core/crates/up-core
+mkdir -p "$UC/src" td2/up_mid/src tdr/verification/slices tdcargo
+printf '[package]\nname = "up-core"\nversion = "0.1.0"\nedition = "2021"\n' > "$UC/Cargo.toml"
+printf '#![no_std]\n#![forbid(unsafe_code)]\n/// 0 = zero, 1 = small (< 100), 2 = big.\npub fn level(x: u64) -> u8 {\n    if x == 0 { 0 } else if x < 100 { 1 } else { 2 }\n}\n' > "$UC/src/lib.rs"
+printf '#![no_std]\n#![forbid(unsafe_code)]\npub fn level2(x: u64) -> u8 {\n    up_core::level(x)\n}\n' > td2/up_mid/src/lib.rs
+git -C td/up-rust init -q && git -C td/up-rust add -A && git -C td/up-rust -c user.name=toy -c user.email=toy@example.invalid commit -q -m toy
+TD_REV=$(git -C td/up-rust rev-parse HEAD)
+TD_TREE=$(python3 -IB - "$B" td/up-rust "$TD_REV" <<'PY'
+import io, subprocess, sys, tarfile, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+tar = subprocess.run(["git", "-C", sys.argv[2], "archive", "--format=tar", sys.argv[3], "--", "safety-core/crates/up-core"],
+                     capture_output=True, check=True).stdout
+d = Path(tempfile.mkdtemp())
+tarfile.open(fileobj=io.BytesIO(tar)).extractall(d, filter="data")
+print(U.canonical_tree_sha256(d / "safety-core/crates/up-core"))
+PY
+)
+TDJSON="{\"trusted_safety_deps\": [{\"package\": \"up-core\", \"repo_role\": \"up-rust\", \"git_url\": \"https://github.com/PLeVasseur/up-rust\", \"rev\": \"$TD_REV\", \"subdir\": \"safety-core/crates/up-core\", \"crate_tree_sha256\": \"$TD_TREE\"}]}"
+python3 -IB -c 'import json,sys; m={"schema": "up-verify-harness-slice-v2", "slice_id": "toy-dep", "repo_role": "up-wire-protobuf-rust", "profile": "pure-core"}
+m.update(json.loads(sys.argv[1])); json.dump(m, open("tdr/verification/slices/t.json", "w"))' "$TDJSON"
+run tdstage python3 -IB "$B/stage_offline_deps.py" stage --slice-manifest tdr/verification/slices/t.json --repo-root tdr \
+  --deps-root td --vendor-dir "$SCRATCH/tdv" --cargo-home tdcargo
+expect_log "H1-0 fixture: the toy trusted up-core is staged offline from its pinned rev (verified vendor copy)" tdstage pass
+python3 -IB - "$B" tdr/verification/slices/t.json "$SCRATCH/tdv" "$TD_REV" <<'PY' && ok "H3-1 trusted_dep_args (verify_slice.sh): --trusted-dep and vendor --dep pairs, no f-string SyntaxError" || bad "H3-1 trusted_dep_args"
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+m, vendor, rev = sys.argv[2:5]
+want_t = ["--trusted-dep", f"up-core=https://github.com/PLeVasseur/up-rust#{rev}"]
+want_d = ["--dep", f"up_core={vendor}/up-core/src/lib.rs"]
+got_t, got_d = U.trusted_dep_args(m), U.trusted_dep_args(m, vendor)
+print("    got", got_t, got_d) if (got_t, got_d) != (want_t, want_d) else None
+sys.exit(0 if (got_t, got_d) == (want_t, want_d) else 1)
+PY
+mkdir -p or/crate-dep/src
+printf '[package]\nname = "toy-oracle-dep"\nversion = "0.1.0"\nedition = "2021"\n' > or/crate-dep/Cargo.toml
+printf '#![no_std]\n#![forbid(unsafe_code)]\npub fn classify(x: u64) -> u8 { up_mid::level2(x) }\n' > or/crate-dep/src/lib.rs
+sed -e 's/toy_oracle::classify(f\[2\].parse().unwrap())/{ let v: u64 = f[2].parse().unwrap(); std::hint::black_box(up_core::level(v)); toy_oracle_dep::classify(v) }/' or/runner.rs > or/runner-dep.rs
+grep -q 'up_core::level' or/runner-dep.rs || bad "fixture runner-dep.rs does not use up_core directly"
+printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -3 +3 @@\n-pub fn classify(x: u64) -> u8 { up_mid::level2(x) }\n+pub fn classify(x: u64) -> u8 { if x == 100 { 1 } else { up_mid::level2(x) } }\n' > or/dep-mutant.patch
+DEPS=(--dep "up_core=$SCRATCH/tdv/up-core/src/lib.rs" --dep "up_mid=$SCRATCH/td2/up_mid/src/lib.rs")
+ODEP='{"rust_runner": "runner-dep.rs", "mutant": {"patch": "dep-mutant.patch", "case": "0000004", "field": "class"}}'
+OCRATE=or/crate-dep oracle o-dep "$ODEP" "${DEPS[@]}"
+expect "H1-1 check-oracle links trusted deps (declared order, transitive up_mid -> up_core) into crate, runner and mutant" o-dep '.*' PASS
+python3 -IB -c 'import json,sys; d=json.load(open("o-dep.json"))["inputs"]["deps"]; sys.exit(0 if list(d) == ["up_core", "up_mid"] and all(len(v["crate_tree_sha256"]) == 64 for v in d.values()) else 1)' \
+  && ok "      ... and records each dep's crate tree SHA-256 in the receipt" || bad "H1-1 receipt deps"
+OCRATE=or/crate-dep oracle o-dep-none "$ODEP"
+expect "      without --dep the dependent crate cannot build (the M2-R3 E0433 defect)" o-dep-none 'build.rust_runner' FAIL
+OCRATE=or/crate-dep oracle o-dep-order "$ODEP" --dep "up_mid=$SCRATCH/td2/up_mid/src/lib.rs" --dep "up_core=$SCRATCH/tdv/up-core/src/lib.rs"
+expect "      deps out of declared dependency order fail closed (each dep sees only the earlier ones)" o-dep-order 'build.rust_runner' FAIL
+mkdir -p tdl td3/up_x/src && ln -s "$SCRATCH/td2/up_mid" tdl/up_mid && cp td2/up_mid/src/lib.rs td3/up_x/src/lib.rs && ln -s /nonexistent td3/up_x/link
+cp td2/up_mid/src/lib.rs td2/up_mid/src/other.rs
+for bd in "up-mid=$SCRATCH/td2/up_mid/src/lib.rs|must be <crate_name>=" "up_mid|must be <crate_name>=" \
+          "up_mid=$SCRATCH/td2/up_mid/src/lib.rs up_mid=$SCRATCH/td2/up_mid/src/lib.rs|declared twice" \
+          "toy_oracle_dep=$SCRATCH/td2/up_mid/src/lib.rs|names the audited crate" \
+          "up_mid=$SCRATCH/tdl/up_mid/src/lib.rs|without symlinks" "up_x=$SCRATCH/td3/up_x/src/lib.rs|symlink" \
+          "up_mid=$SCRATCH/td2/up_mid/src/other.rs|is not a crate's src/lib.rs"; do
+  args=(); for x in ${bd%%|*}; do args+=(--dep "$x"); done
+  OCRATE=or/crate-dep oracle o-dep-bad "$ODEP" "${args[@]}"
+  expect_log "H1-2 check-oracle rejects --dep ${bd%%|*} (${bd#*|})" o-dep-bad fail "${bd#*|}"
+done
 echo '-- locally edited' >> or/spec/UPProtocol/Spec/Prelude.lean
 oracle o-spec '{}'
 expect "R2-O4 the oracle's Lean spec must be the pinned A02 blob (edited copy rejected)" o-spec 'spec.pinned_origin' FAIL "!= pinned"
@@ -652,6 +852,120 @@ expect "      twin: a fully known bound passes without --stack-budget" e-thumb-n
 audit e-rec-nb --crate-dir rec --probe probe-rec.rs --target thumbv7em-none-eabihf
 expect "R3-E4 recursion without --stack-budget also fails the bound check (not only call_graph_no_recursion)" e-rec-nb 'thumbv7em-none-eabihf.stack_bounded' FAIL "walk"
 
+# R4 (M2R4-1): every BX/BLX register operand except the plain `bx lr` return is a transfer (seat-1/2 R3:
+# `bxne sp` and `bxne pc` used to leave a finite bound), plus `bxj`, `ldm rN, {.., pc}` and any pc write.
+for mode in arm thumb; do
+  it() { [[ $mode == thumb ]] && printf '  it %s\\n' "$1"; }
+  forms=("bxne sp" "bxne pc" "bx sp" "bx pc" "blx sp" "blxne pc" "bxj r3")
+  [[ $mode == arm ]] && forms+=("ldm r3, {r0, pc}" "orr pc, r3, #1" "sub pc, r3, #4")
+  for ins in "${forms[@]}"; do
+    tag=$(tr -c 'a-z0-9\n' '_' <<< "$ins")
+    pre=""; [[ ${ins%% *} == *ne ]] && pre=$(it ne)
+    armfix "r4-$tag-$mode" $mode "$pre  $ins" "${ins%% *}" && \
+      listing "e-r4-$tag-$mode" --arch arm --linked --listing "r4-$tag-$mode.dis" --symbols "r4-$tag-$mode.sym" --stack-root _start --stack-sizes sz32 && \
+      expect "R4-E1 \`$ins\` ($mode) is an indirect transfer: no finite bound" "e-r4-$tag-$mode" 'stack_bound' FAIL "indirect or unresolved transfer"
+  done
+  armfix "r4-bxlr-$mode" $mode "  nop\\n  bx lr" bx && \
+    listing "e-r4-bxlr-$mode" --arch arm --linked --listing "r4-bxlr-$mode.dis" --symbols "r4-bxlr-$mode.sym" --stack-root _start --stack-sizes sz32 && \
+    expect "      twin: a plain \`bx lr\` return ($mode) keeps the bound finite" "e-r4-bxlr-$mode" 'stack_bound' PASS "worst=32"
+done
+
+# R4 (M2R4-5): a RISC-V `auipc t1, hi; jr off(t1) <f>` tail call is an edge only when <f> is ONE function
+# start and the auipc+jr pair computes exactly that address. Real llvm-mc-21 (no relaxation) + ld.lld-21.
+rvfix() {  # rvfix <name> <_start body> <after _start> [second object source]: assert a jr row is listed
+  printf '.option norelax\n.globl _start\n.type _start,@function\n_start:\n%b\n.size _start, .-_start\n%b\n' "$2" "$3" > "$1.s"
+  local extra=(); if [[ -n ${4:-} ]]; then printf '%b' "$4" > "$1-b.s"; llvm-mc-21 -triple=riscv32 -mattr=+c,-relax -filetype=obj "$1-b.s" -o "$1-b.o" 2>"$1.err"; extra=("$1-b.o"); fi
+  llvm-mc-21 -triple=riscv32 -mattr=+c,-relax -filetype=obj "$1.s" -o "$1.o" 2>>"$1.err" && ld.lld-21 -Ttext=0x80000000 -e _start "$1.o" "${extra[@]}" -o "$1.elf" 2>>"$1.err" \
+    && llvm-objdump-21 -d -r -z --demangle "$1.elf" > "$1.dis" && llvm-objdump-21 -t --demangle "$1.elf" > "$1.sym" \
+    && grep -qP "\tjr\t" "$1.dis" || { bad "fixture $1 did not assemble/link to a jr row: $(head -2 "$1.err")"; return 1; }
+}
+rvfn() { printf '.globl %s\n.type %s,@function\n%s:\n  addi sp, sp, -16\n  addi sp, sp, 16\n  ret\n.size %s, .-%s\n' "$1" "$1" "$1" "$1" "$1"; }
+printf '_start\t16\nhelper\t48\nother\t8\n' > szrv
+rvfix rv-tail "  addi sp, sp, -16\n  addi sp, sp, 16\n  tail helper" "$(rvfn helper)\n$(rvfn other)" && \
+  listing e-rv-tail --arch riscv --linked --listing rv-tail.dis --symbols rv-tail.sym --stack-root _start --stack-sizes szrv && \
+  expect "R4-E2 twin: a verified auipc+jr tail call to a unique function is an edge (16 + callee 48 = 64)" e-rv-tail 'stack_bound' PASS "worst=64"
+rvfix rv-self "  addi sp, sp, -16\n  addi sp, sp, 16\n  tail _start" "" && \
+  listing e-rv-self --arch riscv --linked --listing rv-self.dis --symbols rv-self.sym --stack-root _start --stack-sizes szrv && \
+  expect "R4-E3 a resolved self tail call (\`jr off(t1) <_start>\` in _start) is a cycle: no finite bound" e-rv-self 'stack_bound' FAIL "_start -> _start"
+rvfix rv-reg "  auipc t1, 0\n  jr t1" "" && \
+  listing e-rv-reg --arch riscv --linked --listing rv-reg.dis --symbols rv-reg.sym --stack-root _start --stack-sizes szrv && \
+  expect "R4-E4 \`jr t1\` without a symbol is an indirect transfer" e-rv-reg 'stack_bound' FAIL "indirect or unresolved transfer"
+rvfix rv-notfn "  tail notfn" ".globl notfn\nnotfn:\n  ret" && \
+  listing e-rv-notfn --arch riscv --linked --listing rv-notfn.dis --symbols rv-notfn.sym --stack-root _start --stack-sizes szrv && \
+  expect "R4-E5 a jr to a symbol that is not a function start (NOTYPE label) stays unresolved" e-rv-notfn 'stack_bound' FAIL "indirect or unresolved transfer"
+rvfix rv-dup "  tail dup" ".type dup,@function\ndup:\n  ret\n.size dup, .-dup" ".type dup,@function\ndup:\n  ret\n.size dup, .-dup\n" && \
+  [[ $(grep -c ' F .text.* dup$' rv-dup.sym) == 2 ]] && \
+  listing e-rv-dup --arch riscv --linked --listing rv-dup.dis --symbols rv-dup.sym --stack-root _start --stack-sizes szrv && \
+  expect "R4-E6 a jr to an ambiguous symbol (two FUNC symbols named dup) stays unresolved" e-rv-dup 'stack_bound' FAIL "indirect or unresolved transfer"
+sed 's/\(\tjr\t.*(t1) \)<helper>$/\1<other>/' rv-tail.dis > rv-lie.dis
+grep -q '(t1) <other>$' rv-lie.dis && listing e-rv-lie --arch riscv --linked --listing rv-lie.dis --symbols rv-tail.sym --stack-root _start --stack-sizes szrv && \
+  expect "R4-E7 an annotation that disagrees with the auipc+jr computed address is unresolved (tampered listing)" e-rv-lie 'stack_bound' FAIL "indirect or unresolved transfer"
+
+# R4 (M2R4-6): an A32/Thumb frame-pointer epilogue (`sub sp, r11, #k` / `mov sp, r7`) is a release only when
+# the prologue set that register from sp with the same offset and nothing rewrote it; realignment
+# (bfc/bic on sp) adds its full slack. _start (8 B recorded) calls a memcpy with no .stack_sizes record.
+armfp() {  # armfp <name> <arm|thumb> <memcpy body>: real llvm-mc-21 + ld.lld-21 image
+  local tf=""; [[ $2 == thumb ]] && tf=".thumb_func"
+  printf '.syntax unified\n.arch armv7-a\n.%s\n.globl _start\n.type _start,%%function\n%s\n_start:\n  push {r4, lr}\n  bl memcpy\n  pop {r4, pc}\n.size _start, .-_start\n.globl memcpy\n.type memcpy,%%function\n%s\nmemcpy:\n%b\n.size memcpy, .-memcpy\n' \
+    "$2" "$tf" "$tf" "$3" > "$1.s"
+  llvm-mc-21 -triple=armv7a-none-eabi -filetype=obj "$1.s" -o "$1.o" 2>"$1.err" && ld.lld-21 -Ttext=0x20000 -e _start "$1.o" -o "$1.elf" 2>>"$1.err" \
+    && llvm-objdump-21 -d -r -z --demangle "$1.elf" > "$1.dis" && llvm-objdump-21 -t --demangle "$1.elf" > "$1.sym" \
+    && grep -q '<memcpy>:' "$1.dis" || { bad "fixture $1 did not assemble/link: $(head -2 "$1.err")"; return 1; }
+}
+printf '_start\t8\n' > sz8
+PRO='  push {r4, r5, r6, r7, r8, r9, r10, r11, lr}\n  add r11, sp, #28\n  sub sp, sp, #12\n'
+BODY='  ldrb r3, [r1]\n  strb r3, [r0]\n'
+EPI='  sub sp, r11, #28\n  pop {r4, r5, r6, r7, r8, r9, r10, r11, pc}'
+fp() {  # fp <name> <mode> <body> <PASS|FAIL> <detail> <label>
+  armfp "$1" "$2" "$3" && listing "e-$1" --arch arm --linked --listing "$1.dis" --symbols "$1.sym" --stack-root _start --stack-sizes sz8 && \
+    expect "$6" "e-$1" 'stack_bound' "$4" "$5"
+}
+fp fp-c6 arm "$PRO$BODY$EPI" PASS "'memcpy': 48" \
+  "R4-E8 twin: the C6 Armv8-R memcpy frame (push 9 regs; add r11, sp, #28; sub sp, sp, #12; ...; sub sp, r11, #28) derives 36 + 12 = 48"
+fp fp-bfc arm "$PRO  bfc sp, #0, #4\n$BODY$EPI" PASS "'memcpy': 63" \
+  "      twin: a realigned frame (bfc sp, #0, #4) adds the full 15-byte slack: 48 + 15 = 63"
+fp fp-bic arm "$PRO  bic sp, sp, #7\n$BODY$EPI" PASS "'memcpy': 55" \
+  "      twin: a realigned frame (bic sp, sp, #7) adds the full 7-byte slack: 48 + 7 = 55"
+fp fp-thumb thumb "  push {r4, r7, lr}\n  mov r7, sp\n  sub sp, #16\n$BODY  mov sp, r7\n  pop {r4, r7, pc}" PASS "'memcpy': 28" \
+  "      twin: Thumb \`mov r7, sp\` ... \`mov sp, r7\` derives 12 + 16 = 28"
+fp fp-nosetup arm "  push {r4, r5, r6, r7, r8, r9, r10, r11, lr}\n  sub sp, sp, #12\n$BODY$EPI" FAIL "memcpy (no .stack_sizes record)" \
+  "R4-E9 a spurious \`sub sp, r11, #28\` without a prologue \`add r11, sp, #28\` leaves the frame unknown"
+fp fp-offset arm "$PRO$BODY  sub sp, r11, #20\n  pop {r4, r5, r6, r7, r8, r9, r10, r11, pc}" FAIL "memcpy (no .stack_sizes record)" \
+  "      an epilogue offset (#20) that differs from the setup (#28) leaves the frame unknown"
+fp fp-rewrite arm "$PRO  mov r11, r0\n$BODY$EPI" FAIL "memcpy (no .stack_sizes record)" \
+  "      a frame pointer rewritten after its setup (mov r11, r0) leaves the frame unknown"
+fp fp-scratch arm "$PRO  bic r4, sp, #15\n  mov sp, r4\n$BODY$EPI" FAIL "memcpy (no .stack_sizes record)" \
+  "      a realignment through a scratch register (mov sp, r4) leaves the frame unknown"
+fp fp-thumb-nosetup thumb "  push {r4, r7, lr}\n  sub sp, #16\n$BODY  mov sp, r7\n  pop {r4, r7, pc}" FAIL "memcpy (no .stack_sizes record)" \
+  "      Thumb \`mov sp, r7\` without \`mov r7, sp\` leaves the frame unknown"
+
+# H1: check-target-elf builds the trusted deps per target (same profile, .stack_sizes, -F unsafe_code) and
+# links them into the crate rlib, the probe image and the QEMU smoke image (direct up_core use in both).
+mkdir -p sod/src
+printf '[package]\nname = "toy-so-dep"\nversion = "0.1.0"\nedition = "2021"\n' > sod/Cargo.toml
+printf '#![no_std]\n#![forbid(unsafe_code)]\npub fn mix2(x: u64) -> u8 { up_mid::level2(x) }\n' > sod/src/lib.rs
+printf 'use core::hint::black_box;\npub fn uvh_audit_entry() { black_box(toy_so_dep::mix2(black_box(7))); black_box(up_core::level(black_box(9))); }\n' > probe-dep.rs
+printf 'use core::hint::black_box;\npub fn uvh_smoke(check: &mut dyn FnMut(&'"'"'static str, bool)) {\n    check("mix2", toy_so_dep::mix2(black_box(7)) == 1);\n    check("level", up_core::level(black_box(0)) == 0);\n}\n' > smoke-dep.rs
+audit e-dep --crate-dir sod --probe probe-dep.rs --smoke smoke-dep.rs --qemu --target thumbv7em-none-eabihf --stack-budget 4096 "${DEPS[@]}"
+expect "H1-3 check-target-elf links trusted deps into the rlib, probe and QEMU smoke images (bounded stack, 2/2 smoke)" e-dep \
+  '.*(llvm_pin|qemu_pin|build_deps|build_rlib|zero_trap|link_.*|undefined|stack_sizes|call_graph|stack_budget|qemu_smoke).*' PASS
+python3 -IB -c 'import json,sys; r=json.load(open("e-dep.json")); sys.exit(0 if r["verdict"] == "PASS" and open("e-dep.rc").read().strip() == "0" and list(r["inputs"]["deps"]) == ["up_core", "up_mid"] else 1)' \
+  && ok "      ... with a PASS verdict (exit 0) and both deps' tree digests in the receipt" || bad "H1-3 verdict/deps"
+expect "      ... the deps are built per target in declared order" e-dep 'thumbv7em-none-eabihf.build_deps' PASS "['up_core', 'up_mid']"
+expect "      ... and the QEMU smoke ran 2 checks (QEMU_EMULATED_ONLY)" e-dep 'thumbv7em-none-eabihf.qemu_smoke' PASS "passed=2 failed=0"
+audit e-dep-none --crate-dir sod --probe probe-dep.rs --target thumbv7em-none-eabihf --stack-budget 4096
+expect "      without --dep the dependent crate cannot build (the M2-R3 E0433 defect)" e-dep-none 'thumbv7em-none-eabihf.build_rlib' FAIL
+audit e-dep-order --crate-dir sod --probe probe-dep.rs --target thumbv7em-none-eabihf --stack-budget 4096 \
+  --dep "up_mid=$SCRATCH/td2/up_mid/src/lib.rs" --dep "up_core=$SCRATCH/tdv/up-core/src/lib.rs"
+expect "      deps out of declared dependency order fail build_deps" e-dep-order 'thumbv7em-none-eabihf.build_deps' FAIL "up_mid"
+for bd in "up-mid=$SCRATCH/td2/up_mid/src/lib.rs|must be <crate_name>=" \
+          "up_mid=$SCRATCH/td2/up_mid/src/lib.rs up_mid=$SCRATCH/td2/up_mid/src/lib.rs|declared twice" \
+          "up_mid=$SCRATCH/tdl/up_mid/src/lib.rs|without symlinks" "up_x=$SCRATCH/td3/up_x/src/lib.rs|symlink"; do
+  args=(); for x in ${bd%%|*}; do args+=(--dep "$x"); done
+  audit e-dep-bad --crate-dir sod --probe probe-dep.rs --target thumbv7em-none-eabihf "${args[@]}"
+  expect_log "H1-4 check-target-elf rejects --dep ${bd%%|*} (${bd#*|})" e-dep-bad fail "${bd#*|}"
+done
+
 echo "## verify_slice.sh"
 mkdir -p vs/shell/crates/toy-shell/src vs/verification/slices
 printf '[workspace]\nmembers = ["crates/toy-shell"]\nresolver = "3"\n' > vs/shell/Cargo.toml
@@ -699,6 +1013,15 @@ slice "echo '1 scenarios (1 passed)'"
 vslice v-owned --staged-tree
 [[ $(cat v-owned.rc) != 0 && -f vo-v-owned/stages/mine.txt ]] && grep -q 'is not harness-owned' v-owned.log \
   && ok "R2-V5 an existing non-harness <out>/stages directory is never deleted" || bad "R2-V5 stages ownership"
+# H3: verify_slice.sh with a declared trusted dep and --deps-root stages it offline and hands the pinned
+# --trusted-dep to check-workspace-boundary (M2-R3 dropped it through a SyntaxError).
+slice "echo '1 scenarios (1 passed)'" "$TDJSON"
+vslice v-dep --staged-tree --deps-root "$SCRATCH/td"
+vreceipt "H3-2 verify_slice.sh stages a declared trusted dep and passes its pinned --trusted-dep (receipt records it)" v-dep pass \
+  "d['HOST_VERIFICATION_PASS'] is True and any(s['stage'] == 'offline_deps' and s['status'] == 'PASS' for s in d['stages']) and json.load(open('vo-v-dep/stages/workspace_boundary.json'))['inputs']['trusted_deps'] == {'up-core': 'git+https://github.com/PLeVasseur/up-rust?rev=$TD_REV#$TD_REV'}"
+vslice v-dep-noroot --staged-tree
+vreceipt "      without --deps-root the declared dep is offline_deps MISSING (no --dep is ever passed)" v-dep-noroot fail \
+  "'offline_deps: MISSING' in d['problems']"
 
 echo
 echo "NEGATIVE_CONTROLS passed=$PASS failed=$FAILN PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO"
