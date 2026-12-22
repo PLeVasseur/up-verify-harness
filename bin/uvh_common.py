@@ -589,6 +589,113 @@ def lean_header_imports(text: str):
         i = end
 
 
+def _lean_letter_like(c: str) -> bool:
+    v = ord(c)
+    return ((0x3B1 <= v <= 0x3C9 and v != 0x3BB) or (0x391 <= v <= 0x3A9 and v not in (0x3A0, 0x3A3))
+            or 0x3CA <= v <= 0x3FB or 0x1F00 <= v <= 0x1FFE or 0x2100 <= v <= 0x214F or 0x1D49C <= v <= 0x1D59F)
+
+
+def _lean_id_first(c: str) -> bool:  # Lean 4 isIdFirst: ASCII letter, _, or letter-like
+    return (c.isascii() and (c.isalpha() or c == "_")) or _lean_letter_like(c)
+
+
+def _lean_id_rest(c: str) -> bool:  # Lean 4 isIdRest: adds ASCII digits, ' ! ? and subscripts
+    v = ord(c)
+    return (_lean_id_first(c) or (c.isascii() and (c.isdigit() or c in "'!?"))
+            or 0x2080 <= v <= 0x2089 or 0x2090 <= v <= 0x209C or 0x1D62 <= v <= 0x1D6A)
+
+
+_LEAN_CHAR = re.compile(r"'(?:\\(?:[\\\"'nrt]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})|[^\\])'", re.S)
+_LEAN_NUMBER = re.compile(r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+
+
+def lean_build_eval(text: str) -> list:
+    """Build-time evaluation commands (`#eval`, `#eval!`, and any `#eval...` token) in a hand-written
+    Lean source. Lean runs them, with full IO, whenever the file is elaborated, `lake build`
+    included. A Lean-faithful tokenizer (nested block comments, `--` comments ending at LF,
+    strings with escapes, raw strings, char literals, «escaped» and Lean identifiers, numerals)
+    decides what is code. Only an occurrence inside a plain `--` or `/- -/` comment is exempt.
+    One inside a doc comment (`/--`, `/-!`), a string or a char literal is still reported, and
+    the comment exemption is withdrawn for the whole file when its lexing is ambiguous: a `{`
+    inside a string literal (Lean's interpolated-string parser is chosen by context), a lone CR,
+    or an unterminated comment, string or escape. Returns ["line N: ..."] (empty: none)."""
+    hits, exempt, ambiguous = [], [], []
+    line = lambda k: text.count("\n", 0, k) + 1  # noqa: E731
+
+    def evals(a, b):
+        k = text.find("#eval", a, b)
+        while k >= 0:
+            yield k
+            k = text.find("#eval", k + 1, b)
+
+    if cr := LONE_CR.search(text):
+        ambiguous.append(f"line {line(cr.start())}: lone CR (U+000D not followed by LF)")
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("--", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            exempt += list(evals(i, j))
+            i = j
+        elif text.startswith("/-", i):
+            doc, depth, j = text.startswith(("/--", "/-!"), i), 1, i + 2
+            while j < n and depth:
+                if text.startswith("/-", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("-/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            if depth:
+                ambiguous.append(f"line {line(i)}: unterminated block comment")
+            for k in evals(i, j):
+                (hits.append(f"line {line(k)}: `#eval` inside a doc comment") if doc else exempt.append(k))
+            i = j
+        elif c == '"' or (c == "r" and (m := re.match(r'r(#*)"', text[i:i + 64]))):
+            close = '"' if c == '"' else '"' + m.group(1)
+            j = i + (1 if c == '"' else len(m.group(0)))
+            while j < n and not text.startswith(close, j):
+                if c == '"' and text[j] == "\\":
+                    j += 1
+                elif c == '"' and text[j] == "{":
+                    ambiguous.append(f"line {line(j)}: `{{` inside a string literal (possible interpolation)")
+                j += 1
+            if j >= n:
+                ambiguous.append(f"line {line(i)}: unterminated string literal")
+            hits += [f"line {line(k)}: `#eval` inside a string literal" for k in evals(i, min(j + len(close), n))]
+            i = j + len(close)
+        elif c == "'" and (m := _LEAN_CHAR.match(text, i)):
+            i = m.end()
+        elif c == "«":
+            j = text.find("»", i + 1)
+            if j < 0:
+                ambiguous.append(f"line {line(i)}: unterminated «...» identifier")
+                j = n
+            i = j + 1
+        elif _lean_id_first(c):
+            j = i + 1
+            while j < n and (_lean_id_rest(text[j]) or (text[j] == "." and j + 1 < n and
+                                                        (_lean_id_first(text[j + 1]) or text[j + 1] == "«"))):
+                if text[j] == "." and text[j + 1] == "«":
+                    k = text.find("»", j + 2)
+                    j = n if k < 0 else k + 1
+                else:
+                    j += 1
+            i = j
+        elif c.isascii() and c.isdigit():
+            i = _LEAN_NUMBER.match(text, i).end()
+        elif text.startswith("#eval", i):
+            hits.append(f"line {line(i)}: `{text[i:i + 6].rstrip()}` runs arbitrary IO when the file is elaborated "
+                        f"(lake build included)")
+            i += 5
+        else:
+            i += 1
+    if ambiguous and exempt:  # an exemption is only granted where the lexing is unambiguous
+        hits += ambiguous[:1] + [f"line {line(k)}: `#eval` in a comment of an ambiguously lexed file" for k in exempt]
+    return hits
+
+
 def has_workspace_inheritance(doc) -> bool:
     if isinstance(doc, dict):
         return doc.get("workspace") is True or any(has_workspace_inheritance(v) for v in doc.values())

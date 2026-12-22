@@ -22,6 +22,10 @@ stage_lake_deps.py and check_lake_lockstep.py.)
                statement-level axiom,
                opaque, unsafe, extern/implemented_by, elab/macro/syntax/initialize/run_* or
                `import Lean`. Generated files are never text-grepped (`.admit` is a method name).
+               EVERY .lean file of the proofs tree except the pinned UPProtocol spec (a glob lib
+               can build a module outside the import closure; generated files included) has no
+               `#eval` / `#eval!` (uvh_common.lean_build_eval: a Lean-faithful tokenizer; only a
+               plain comment is exempt), because Lean runs it with full IO during `lake build`.
 5. A02         read-only up-spec-lean4: the checkout HEAD is the registry/SPEC_PIN.json commit,
                the root UPProtocol.lean (if staged) and every staged UPProtocol/** file has the
                pinned Git blob id, the Lake config cannot redirect UPProtocol or the generated
@@ -40,6 +44,12 @@ stage_lake_deps.py and check_lake_lockstep.py.)
                blob-verified set (shared with check-oracle).
 6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh` on the
                release root and the witness module; the build must not rewrite lake-manifest.json.
+               After the build, leanchecker and the kernel sweep, lean.post_build_source_integrity
+               re-hashes the built scratch copy: the whole proofs tree (top-level .lake, the
+               harness's UvhSweep.lean and lake-manifest.json, which a03.lake_manifest_used_unchanged
+               binds, excluded) equals the same digest of the audited proofs dir, every staged
+               UPProtocol file and <generated-dir>/{Types,Funs}.lean keeps its pre-build SHA-256,
+               and the spec files still carry the pinned blob ids.
 7. kernel      out-of-process sweep (`lake env lean --run`, importModules loadExts:=false):
                0 sorryAx / custom axioms in every transitive closure (local prefixes include the
                witness module, and every obligation/witness closure is walked explicitly),
@@ -329,6 +339,30 @@ def import_closure(proofs: Path, roots) -> list[Path]:
     return files
 
 
+def eval_scope(proofs: Path) -> list[Path]:
+    """Every .lean file of the proofs tree (any .lake directory skipped, as the scratch copy skips it)
+    except the pinned UPProtocol spec, which A02 binds to its blob ids."""
+    out = []
+    for cur, dirs, files in os.walk(proofs):
+        dirs[:] = sorted(d for d in dirs if d != ".lake" and not (Path(cur) == proofs and d == "UPProtocol"))
+        out += [Path(cur) / f for f in sorted(files) if f.endswith(".lean")
+                and not (Path(cur) == proofs and f == "UPProtocol.lean")]
+    return out
+
+
+INTEGRITY_SKIP = ("target", ".lake", ".git", "UvhSweep.lean", "lake-manifest.json")
+
+
+def integrity(pdir: Path, gen: str) -> dict:
+    """Pre/post-build digests of a Lean scratch copy: the tree (top-level .lake, the harness's own
+    UvhSweep.lean and lake-manifest.json, which a03.lake_manifest_used_unchanged binds, excluded) and
+    each staged UPProtocol file plus <gen>/{Types,Funs}.lean."""
+    files = [pdir / "UPProtocol.lean"] + (sorted((pdir / "UPProtocol").rglob("*")) if (pdir / "UPProtocol").is_dir() else [])
+    files += [pdir / gen / "Types.lean", pdir / gen / "Funs.lean"]
+    return {"tree": U.tree_sha256(pdir, skip=INTEGRITY_SKIP),
+            "files": {f.relative_to(pdir).as_posix(): U.sha256_file(f) for f in files if f.is_file() and not f.is_symlink()}}
+
+
 def ident(url):
     """Canonical `owner/repo` of a GitHub URL (scheme, `git@`, `.git`, trailing `/`, `?query`,
     `#fragment` and case normalised), else None."""
@@ -392,8 +426,9 @@ def main() -> int:
     names = [*sweep_mods, a.namespace] + [str(o[k]) for o in rows for k in ("theorem", "function", "spec", "witness") if o.get(k)]
     if not all(NAME.fullmatch(n) for n in names):  # pasted into the Lean driver: plain names only
         raise SystemExit(f"UVH FAIL: not a plain Lean name: {[n for n in names if not NAME.fullmatch(n)][:3]}")
+    proofs_tree = U.tree_sha256(proofs)
     rc = U.Receipt("check-proofs", a.receipt, crate_dir=str(crate_dir), crate_tree_sha256=U.tree_sha256(crate_dir),
-                   proofs_tree_sha256=U.tree_sha256(proofs), spec_pin=pin, namespace=a.namespace,
+                   proofs_tree_sha256=proofs_tree, spec_pin=pin, namespace=a.namespace,
                    release_root=a.release_root, witness_module=wmod, obligations_sha256=U.sha256_file(a.obligations),
                    only=sorted(only) or None)
     if not rc.check("a01.generated_dir_single_identifier", bool(GEN_DIR.fullmatch(a.generated_dir)),
@@ -462,11 +497,14 @@ def main() -> int:
                 code = line.split("--")[0]
                 if STATEMENT_BANS.search(code):
                     hits.append(f"{f.relative_to(proofs)}:{n}: {code.strip()[:90]}")
+        for f in eval_scope(proofs):  # build-time IO: every file Lake could elaborate, not only the closure
+            hits += [f"{f.relative_to(proofs)}: {h}" for h in U.lean_build_eval(U.read_lean(f))]
         rc.check("lean.hand_written_hygiene", not hits, "; ".join(hits[:10]))
 
     if want("lean"):
         lw = work / "lean"
         shutil.copytree(proofs, lw / "proofs", ignore=shutil.ignore_patterns(".lake"))
+        pre = integrity(lw / "proofs", a.generated_dir)
         if tc:
             (lw / "tc").mkdir()
             U.run(["cp", "-a", tc, lw / "tc" / "aeneas"], log=log)
@@ -516,6 +554,18 @@ def main() -> int:
         rc.check("a01.spec_anchor_and_witness", bool(rows) and len(a01) == len(rows) and not fails,
                  f"{len(a01) - len(fails)}/{len(rows)} obligations anchored + witnessed; " + "; ".join(fails[:6]),
                  failing=fails)
+        # Defence in depth behind the #eval ban: nothing the build ran may have left a changed source.
+        post = integrity(pdir, a.generated_dir)
+        respec = U.verify_spec_files(Path(a.spec_checkout).resolve(), pdir)
+        changed = sorted(k for k in set(pre["files"]) | set(post["files"]) if pre["files"].get(k) != post["files"].get(k))
+        audited = U.tree_sha256(proofs, skip=INTEGRITY_SKIP)
+        probs = ([f"scratch copy {pre['tree'][:16]} != audited proofs tree {audited[:16]}"] if pre["tree"] != audited else []) \
+            + ([f"proofs tree changed during the Lean stage: {pre['tree'][:16]} -> {post['tree'][:16]}"] if post["tree"] != pre["tree"] else []) \
+            + [f"{k} changed during the Lean stage" for k in changed] \
+            + ([f"spec blob identity after the build: {respec['bad'][:4]}"] if respec["bad"] or respec["verified"] != spec["verified"] else [])
+        rc.check("lean.post_build_source_integrity", not probs,
+                 f"{len(post['files'])} spec/generated files and the proofs tree unchanged after lake build, leanchecker and "
+                 f"the sweep" if not probs else "; ".join(probs[:6]), pre_build=pre, post_build=post)
     return rc.finish(partial=bool(only))
 
 
