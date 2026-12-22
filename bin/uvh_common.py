@@ -273,23 +273,41 @@ def _config_problems(cfg: dict, where: str) -> list:
     return out
 
 
+def _glob_matches(glob, parts: list) -> bool:
+    """Lake 5.0.0 Glob.matches on a TOML glob string (Glob.ofString?): `M` is Glob.one (exactly M),
+    `M.+` Glob.submodules (strictly below M), `M.*` Glob.andSubmodules (M and below). Anything else
+    is not a glob Lake accepts and matches nothing."""
+    if not isinstance(glob, str) or not glob:
+        return False
+    kind = glob[-2:] if glob.endswith((".+", ".*")) else ""
+    base = (glob[:-2] if kind else glob).split(".")
+    if not all(base):
+        return False
+    if kind == ".+":
+        return parts[:len(base)] == base and len(parts) > len(base)
+    if kind == ".*":
+        return parts[:len(base)] == base
+    return parts == base
+
+
 def _owns(lib: dict, mod: str) -> bool:
-    """Whether a lean_lib owns module `mod` the way Lake decides it: a root that is a name prefix of
-    `mod`, or a glob `M` (exact), `M.*` (M and below) or `M.+` (strictly below M)."""
+    """Whether a lean_lib can build module `mod`, exactly as Lake 5.0.0 decides it for
+    LeanLib.findModule? (LeanLibConfig.isBuildableModule): a glob matches `mod`, or a root is a
+    name prefix of `mod` AND some glob matches that root. `roots` defaults to [name] and `globs`
+    to Glob.one of each root; either may be a TOML array or a single string. A non-list value,
+    `globs = []` or globs disjoint from the roots own nothing below the roots."""
+    def arr(v):
+        return [v] if isinstance(v, str) else (v if isinstance(v, list) else None)
+    roots = arr(lib.get("roots", [lib.get("name")]))
+    globs = arr(lib["globs"]) if "globs" in lib else roots
+    if roots is None or globs is None:
+        return False
     parts = mod.split(".")
-    roots = lib.get("roots", [lib.get("name")])
-    globs = lib.get("globs", roots)
-    for r in roots if isinstance(roots, list) else []:
-        if isinstance(r, str) and r and parts[:len(r.split("."))] == r.split("."):
-            return True
-    for g in globs if isinstance(globs, list) else []:
-        if not isinstance(g, str):
-            continue
-        if g.endswith((".*", ".+")):
-            base = g[:-2].split(".")
-            if parts[:len(base)] == base and (g.endswith(".*") or len(parts) > len(base)):
-                return True
-        elif g == mod:
+    if any(_glob_matches(g, parts) for g in globs):
+        return True
+    for r in roots:
+        rp = r.split(".") if isinstance(r, str) and r else None
+        if rp and parts[:len(rp)] == rp and any(_glob_matches(g, rp) for g in globs):
             return True
     return False
 
@@ -377,6 +395,9 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
     except (OSError, ValueError) as exc:
         mdoc = {}
         out.append(f"lake-manifest.json is unreadable: {exc}")
+    if not isinstance(mdoc, dict):
+        out.append(f"lake-manifest.json is not a JSON object: {type(mdoc).__name__}")
+        mdoc = {}
     if str(mdoc.get("packagesDir", _PACKAGES)).rstrip("/") != _PACKAGES:
         out.append(f"lake-manifest.json packagesDir={mdoc.get('packagesDir')!r} (only {_PACKAGES} is accepted)")
     mpkgs = [p for p in _entries(mdoc.get("packages", [])) if isinstance(p, dict) and isinstance(p.get("name"), str)]
@@ -638,7 +659,9 @@ def has_workspace_inheritance(doc) -> bool:
 def git_bytes(repo, *args) -> bytes:
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
-    proc = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), *args], env=env,
+    # Repository-local config is still read by git: neutralise the hooks and fsmonitor it could name.
+    proc = subprocess.run(["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                           "-C", str(repo), *args], env=env,
                           capture_output=True, check=False)
     if proc.returncode:
         raise SystemExit(f"UVH FAIL: git {' '.join(args)} in {repo}: {proc.stderr.decode(errors='replace').strip()}")
