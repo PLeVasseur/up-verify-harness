@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Contributors to the Eclipse uProtocol Project
+# SPDX-License-Identifier: Apache-2.0
+"""check-proofs: Charon -> Aeneas -> Lean proof gate with kernel-level evidence.
+
+(Evolved from R2b audit_llbc.py, check_lean_hygiene.py, check_obligations.py, gen_env_sweep.py,
+stage_lake_deps.py and check_lake_lockstep.py.)
+
+1. charon      `charon cargo --preset=aeneas` on a scratch copy of the crate's workspace.
+2. llbc        has_errors=false; every local declaration transparent; Charon "Rec" groups are
+               accepted and every member is audited; no Drop impl or drop statement in local
+               code; Tier-3 guard only: the 12 Aeneas-opened lowercase names (ok fail div cont
+               done lift loop massert panic undef some none), 5 Aeneas Error constructors and
+               7 Lean type names as local item/field names, the 9 Lean kernel names as struct
+               fields (and enum variants, except mk), and at most one `Copy` clause per trait.
+               There is NO keyword ban: `matches`, `open`, `admit`, `initialize`... are fine.
+3. aeneas      `aeneas -backend lean -impl-namespace -split-files` must reproduce the committed
+               generated Types/Funs byte-for-byte (an SPDX first line is tolerated).
+4. hygiene     hand-written modules reachable from the release root: no statement-level axiom,
+               opaque, unsafe, extern/implemented_by, elab/macro/syntax/initialize/run_* or
+               `import Lean`. Generated files are never text-grepped (`.admit` is a method name).
+5. A02         read-only up-spec-lean4: the checkout HEAD is the registry/SPEC_PIN.json commit,
+               every staged UPProtocol/** file has the pinned Git blob id, and every loaded
+               UPProtocol.* module comes from a verified file.
+6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh`.
+7. kernel      out-of-process sweep (`lake env lean --run`, importModules loadExts:=false):
+               0 sorryAx / custom axioms in every transitive closure, 0 axiom/opaque/unsafe/
+               partial declarations in local and spec modules.
+8. A01         every obligation theorem's STATEMENT mentions the extracted function and a
+               constant declared in a pinned UPProtocol.Spec module, its conclusion is not
+               `a = a`, `a <-> a` or `True`, and a closed witness theorem whose proof term is
+               the obligation applied to concrete arguments proves its premises inhabited.
+9. A03         every producer repository present in both Cargo.lock and lake-manifest.json is
+               pinned to the same full commit; Rust and proof directory digests are recorded.
+
+Usage: check-proofs --crate-dir <dir> --proofs-dir <dir> --namespace <NS> --generated-dir <D>
+         --release-root <Mod> --obligations <json> --spec-checkout <dir> --aeneas-dir <dir>
+         --lean-packages <dir> --work <dir> [--cargo-lock <file>]... [--receipt <json>]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import uvh_common as U  # noqa: E402
+
+SHADOW = {"ok", "fail", "div", "cont", "done", "lift", "loop", "massert", "panic", "undef", "some", "none",
+          "assertionFailure", "integerOverflow", "divisionByZero", "arrayOutOfBounds", "maximumSizeExceeded"}
+LEAN_TYPES = {"Result", "Option", "Array", "Slice", "Str", "Unit", "Bool"}
+KERNEL = {"mk", "rec", "casesOn", "recOn", "noConfusion", "noConfusionType", "ctorIdx", "below", "brecOn"}
+STATEMENT_BANS = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
+    r"(axiom|opaque|unsafe|elab|elab_rules|macro|macro_rules|syntax|initialize|builtin_initialize|run_cmd|"
+    r"run_elab|run_meta|run_tac|declare_syntax_cat)\b|@\[\s*(extern|implemented_by)\b|"
+    r"set_option\s+debug\.skipKernelTC|^\s*import\s+Lean\s*$|(?<![\w.'])(sorry|admit|native_decide)(?![\w.'])")
+
+SWEEP = r"""import Lean
+-- up-verify-harness check-proofs kernel sweep (generated; runs out of process, imports only Lean).
+open Lean
+
+def roots : Array Name := #[{roots}]
+def localPrefixes : List Name := [{locals}]
+def specPrefix : Name := `UPProtocol.Spec
+def allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
+def obligations : List (Name × Name × Name) := [{obligations}]
+
+def fail (msg : String) : IO α := throw (IO.userError msg)
+def isLocalMod (m : Name) : Bool := localPrefixes.any (·.isPrefixOf m)
+
+def constDeps (ci : ConstantInfo) : Array Name :=
+  match ci with
+  | .defnInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
+  | .thmInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
+  | .opaqueInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
+  | .inductInfo v => v.type.getUsedConstants ++ v.ctors.toArray
+  | ci => ci.type.getUsedConstants
+
+partial def peel : Expr → Expr
+  | .forallE _ _ b _ => peel b
+  | .mdata _ e => peel e
+  | e => e
+
+def vacuous (e : Expr) : Bool :=
+  e.isConstOf ``True ||
+  (e.isAppOfArity ``Eq 3 && e.appFn!.appArg! == e.appArg!) ||
+  (e.isAppOfArity ``Iff 2 && e.appFn!.appArg! == e.appArg!) ||
+  (e.isAppOfArity ``HEq 4 && e.appFn!.appFn!.appArg! == e.appArg!)
+
+def badKind (n : Name) (ci : ConstantInfo) : Option String :=
+  match ci with
+  | .axiomInfo _ => some "axiom declaration"
+  | .opaqueInfo _ => some "opaque declaration"
+  | .defnInfo v =>
+    -- Lean's own `_`-prefixed compiler auxiliaries (`_unsafe_rec`, `ctorIdx._impl`) are code-generation
+    -- only: the kernel forbids safe declarations from referencing unsafe constants.
+    if v.safety == .safe || (match n with | .str _ s => s.startsWith "_" | _ => false) then none
+    else some "unsafe/partial definition"
+  | _ => none
+
+def checkObligation (env : Environment) (modOf : Name → Name) (thm fn wit : Name) : String :=
+  match env.find? thm with
+  | some (.thmInfo t) =>
+    let refs := t.type.getUsedConstants
+    let anchors := refs.filter fun c => specPrefix.isPrefixOf (modOf c)
+    let why : List String :=
+      (if refs.contains fn then [] else [s!"statement does not mention {{fn}}"]) ++
+      (if anchors.isEmpty then ["statement has no pinned UPProtocol.Spec anchor"] else []) ++
+      (if vacuous (peel t.type) then ["vacuous conclusion (a = a / a <-> a / True)"] else []) ++
+      (match env.find? wit with
+       | some (.thmInfo w) =>
+         (if peel w.type == w.type.consumeMData then [] else ["witness is not closed"]) ++
+         (if w.value.consumeMData.getAppFn.isConstOf thm then []
+          else ["witness proof is not the obligation applied to concrete arguments"])
+       | _ => [s!"no concrete witness {{wit}}"])
+    if why.isEmpty then s!"A01\tPASS\t{{thm}}\tanchors={{anchors.toList}}"
+    else s!"A01\tFAIL\t{{thm}}\t{{", ".intercalate why}}"
+  | _ => s!"A01\tFAIL\t{{thm}}\tobligation theorem missing"
+
+def main : IO UInt32 := do
+  let some bin := (← IO.appPath).parent | fail "no lean binary directory"
+  let some sysroot := bin.parent | fail "no lean sysroot"
+  initSearchPath sysroot
+  let env ← importModules (roots.map fun r => {{ module := r }}) {{}} (trustLevel := 0) (loadExts := false)
+  let env := env.setExporting false
+  let modOf (c : Name) : Name :=
+    match env.getModuleIdxFor? c with
+    | some i => env.header.moduleNames[i.toNat]!
+    | none => .anonymous
+  let mut visited : Std.HashSet Name := {{}}
+  let mut checked := 0
+  let mut bad := 0
+  for mod in env.header.moduleNames, data in env.header.moduleData do
+    if (`UPProtocol).isPrefixOf mod then
+      IO.println s!"MODULE\t{{mod}}"
+    if isLocalMod mod || specPrefix.isPrefixOf mod then
+      for n in data.constNames do
+        let some ci := env.find? n | fail s!"unresolved {{n}}"
+        checked := checked + 1
+        if let some k := badKind n ci then
+          IO.println s!"BAD\t{{k}}\t{{mod}}\t{{n}}"
+          bad := bad + 1
+        let mut stack : Array Name := #[n]
+        while _h : stack.size > 0 do
+          let c := stack.back!
+          stack := stack.pop
+          if visited.contains c then continue
+          visited := visited.insert c
+          let some cci := env.find? c | fail s!"unresolved dependency {{c}}"
+          if let .axiomInfo _ := cci then
+            unless allowed.contains c do
+              IO.println s!"BAD\tdisallowed axiom {{c}}\t{{mod}}\t{{n}}"
+              bad := bad + 1
+          stack := stack ++ constDeps cci
+  for (thm, fn, wit) in obligations do
+    IO.println (checkObligation env modOf thm fn wit)
+  IO.println s!"SWEEP\tconstants={{checked}}\tclosure={{visited.size}}\tbad={{bad}}"
+  return 0
+"""
+
+
+def pretty_items(text: str, crate: str):
+    for block in text.split("// Full name: ")[1:]:
+        name, _, body = block.partition("\n")
+        if name.startswith(crate + "::"):
+            yield name.strip(), body
+
+
+def llbc_audit(rc, llbc: Path, pretty: str, crate: str):
+    raw = U.load_json(llbc)
+    tr = raw["translated"]
+    rc.check("llbc.no_errors", raw.get("has_errors") is False, f"charon {raw.get('charon_version')}")
+    opaque, groups = [], {"NonRec": 0, "Rec": 0}
+    rec_members = []
+    for kind in ("fun_decls", "global_decls", "type_decls", "trait_decls", "trait_impls"):
+        for i, row in enumerate(tr[kind]):
+            item = row.get("Ok") if isinstance(row, dict) else None
+            if not item:
+                continue
+            meta = item["item_meta"]
+            if meta.get("is_local") and (meta.get("opacity") != "Transparent" or item.get("body") == "Opaque"
+                                         or item.get("kind") == "Opaque"):
+                opaque.append(f"{kind}[{i}]")
+    for g in tr["ordered_decls"]:
+        for kind, grp in g.items():
+            if "Rec" in grp:
+                groups["Rec"] += 1
+                for mid in grp["Rec"]:
+                    table = {"Fun": "fun_decls", "Type": "type_decls", "TraitImpl": "trait_impls",
+                             "TraitDecl": "trait_decls", "Global": "global_decls"}.get(kind)
+                    item = (tr[table][mid] or {}).get("Ok") if table else None
+                    src = (item or {}).get("item_meta", {}).get("source_text") or ""
+                    head = re.sub(r"\s+", " ", src.split("{")[0])[:80]
+                    rec_members.append(f"{kind}:{head}")
+                    if item is None or (item["item_meta"].get("is_local") and item.get("body") == "Opaque"):
+                        opaque.append(f"Rec member {kind}[{mid}]")
+            else:
+                groups["NonRec"] += 1
+    rc.check("llbc.local_transparent", not opaque, f"opaque local declarations: {opaque}")
+    rc.check("llbc.rec_groups_audited", True, f"{groups['Rec']} Rec group(s) accepted, every member audited; "
+             f"{groups['NonRec']} NonRec", rec_members=rec_members)
+    tier3, drops = [], []
+    for name, body in pretty_items(pretty, crate):
+        head = body.lstrip().split("\n", 1)[0]
+        last = re.sub(r"\{[^{}]*\}::", "", name).split("::")[-1]
+        if "{impl Drop for" in name or re.search(r"\b(drop|drop_glue|conditional_drop)\b", body.split("// Full name")[0]):
+            drops.append(name)
+        if re.search(r"\bfn\b", head) and last in SHADOW | LEAN_TYPES:
+            tier3.append(f"function/method name `{last}` shadows an Aeneas-opened name ({name})")
+        m = re.search(r"\b(struct|enum|trait)\s+(\w+)", head)
+        if m and m.group(2) in LEAN_TYPES:
+            tier3.append(f"type name `{m.group(2)}` collides with a Lean/Aeneas type ({name})")
+        if m and m.group(1) in ("struct", "enum"):
+            inner = body.split("{", 1)[1].split("\n}", 1)[0] if "{" in body else ""
+            for line in inner.splitlines():
+                fm = re.match(r"\s*(\w+)\s*(:|,|\(|\{|$)", line)
+                if not fm or fm.group(1) in ("where",):
+                    continue
+                nm = fm.group(1)
+                if m.group(1) == "struct" and fm.group(2) == ":" and nm in KERNEL | SHADOW | LEAN_TYPES:
+                    tier3.append(f"struct field `{nm}` is a reserved Lean/Aeneas name ({name})")
+                if m.group(1) == "enum" and nm in KERNEL - {"mk"}:
+                    tier3.append(f"enum variant `{nm}` is a Lean kernel name ({name})")
+        if m and m.group(1) == "trait" and len(re.findall(r"\bCopy<", body.split("\n}\n")[0])) > 1:
+            tier3.append(f"trait has more than one Copy clause (Trap D) ({name})")
+    rc.check("llbc.drop_free", not drops, f"Drop impls/statements in local code: {drops[:8]}")
+    rc.check("llbc.tier3_guard", not tier3, "; ".join(tier3[:12]))
+
+
+def import_closure(proofs: Path, root: str) -> list[Path]:
+    seen, todo, files = set(), [root], []
+    while todo:
+        mod = todo.pop()
+        if mod in seen:
+            continue
+        seen.add(mod)
+        f = proofs / (mod.replace(".", "/") + ".lean")
+        if f.is_file():
+            files.append(f)
+            todo += re.findall(r"^import\s+([\w.]+)", f.read_text(encoding="utf-8"), re.M)
+    return files
+
+
+def a03(rc, locks: list[Path], manifest: Path):
+    def ident(url):
+        m = re.search(r"github\.com[:/]([^/]+)/([^/#?]+?)(?:\.git)?(?:[#?].*)?$", url or "")
+        return f"{m.group(1)}/{m.group(2)}".lower() if m else None
+
+    cargo, problems = {}, []
+    for lock in locks:
+        text = lock.read_text(encoding="utf-8")
+        for src in re.findall(r'^source = "git\+([^"]+)"', text, re.M):
+            repo, rev = ident(src.split("#")[0]), src.rpartition("#")[2]
+            if not re.fullmatch(r"[0-9a-f]{40}", rev):
+                problems.append(f"Cargo git source without a full commit: {src}")
+            if repo in cargo and cargo[repo] != rev:
+                problems.append(f"{repo}: two Cargo commits {cargo[repo]} / {rev}")
+            cargo[repo] = rev
+    lake = {}
+    for pkg in U.load_json(manifest).get("packages", []) if manifest.is_file() else []:
+        if pkg.get("type") == "git":
+            repo, rev = ident(pkg.get("url")), pkg.get("rev", "")
+            if not re.fullmatch(r"[0-9a-f]{40}", rev):
+                problems.append(f"Lake package {pkg.get('name')} without a full commit")
+            lake[repo] = rev
+    shared = sorted(set(cargo) & set(lake))
+    for repo in shared:
+        if cargo[repo] != lake[repo]:
+            problems.append(f"A03 SHA drift for {repo}: Cargo {cargo[repo]} != Lake {lake[repo]}")
+    rc.check("a03.cargo_lake_producer_lockstep", not problems,
+             f"shared producers={shared}; " + "; ".join(problems),
+             cargo_git_producers=cargo, lake_git_producers=lake)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    for opt in ("--crate-dir", "--proofs-dir", "--namespace", "--generated-dir", "--release-root", "--obligations",
+                "--spec-checkout", "--work"):
+        ap.add_argument(opt, required=True)
+    ap.add_argument("--aeneas-dir", help="Aeneas+Charon toolchain dir (tc/aeneas); staged as ../tc/aeneas")
+    ap.add_argument("--lean-packages", help="prebuilt .lake/packages to stage (mathlib, ...)")
+    ap.add_argument("--cargo-lock", action="append", default=[])
+    ap.add_argument("--receipt")
+    ap.add_argument("--only", default="", help="comma list of stages (a03, a02...) for focused negative controls")
+    a = ap.parse_args()
+    only = set(filter(None, a.only.split(",")))
+    want = lambda s: not only or s in only  # noqa: E731
+    crate_dir, proofs = U.checked_path(a.crate_dir), U.checked_path(a.proofs_dir)
+    work = Path(a.work).resolve()
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    pin = U.load_json(U.HARNESS / "registry" / "SPEC_PIN.json")["authoritative"]["commit"]
+    oblig = U.load_json(a.obligations)
+    rc = U.Receipt("check-proofs", a.receipt, crate_tree_sha256=U.tree_sha256(crate_dir),
+                   proofs_tree_sha256=U.tree_sha256(proofs), spec_pin=pin, namespace=a.namespace,
+                   release_root=a.release_root, obligations_sha256=U.sha256_file(a.obligations))
+    tc = Path(a.aeneas_dir).resolve() if a.aeneas_dir else None
+    charon, aeneas = (tc / "charon", tc / "aeneas") if tc else (None, None)
+    nightly = Path.home() / ".rustup/toolchains" / "nightly-2026-11-25-x86_64-unknown-linux-gnu" / "bin"
+    log = work / "check-proofs.log"
+    crate = crate_dir.name.replace("-", "_")
+
+    if want("a03"):
+        a03(rc, [Path(x) for x in a.cargo_lock], proofs / "lake-manifest.json")
+    if want("a02"):
+        spec = Path(a.spec_checkout).resolve()
+        head = U.git_bytes(spec, "rev-parse", "HEAD").decode().strip()
+        dirty = U.git_bytes(spec, "status", "--porcelain").decode().strip()
+        rc.check("a02.spec_checkout_pinned_clean", head == pin and not dirty, f"HEAD={head} pin={pin} dirty={bool(dirty)}")
+        bad, ok = [], 0
+        for f in sorted((proofs / "UPProtocol").rglob("*.lean")):
+            rel = f.relative_to(proofs).as_posix()
+            want_blob = U.run(["git", "-C", str(spec), "rev-parse", f"{pin}:{rel}"])[1].strip()
+            have_blob = U.run(["git", "hash-object", str(f)])[1].strip()
+            if want_blob != have_blob:
+                bad.append(f"{rel}: blob {have_blob[:12]} != pinned {want_blob[:40]}")
+            else:
+                ok += 1
+        rc.check("a02.staged_spec_blob_identity", ok > 0 and not bad, f"{ok} verified; " + "; ".join(bad[:6]))
+
+    if want("llbc") or want("aeneas"):
+        ws = crate_dir.parent.parent
+        shutil.copytree(ws, work / "ws", ignore=shutil.ignore_patterns("target", "*.llbc"))
+        cwd = work / "ws" / crate_dir.relative_to(ws)
+        env = U.base_env(PATH=f"{nightly}:{U.base_env()['PATH']}", CARGO_TARGET_DIR=work / "target")
+        r, out = U.run([charon, "cargo", "--preset=aeneas"], cwd=cwd, env=env, log=log)
+        llbc = cwd / f"{crate}.llbc"
+        if rc.check("charon.extract", r == 0 and llbc.is_file(), out.strip()[-300:] if r else str(llbc)):
+            pretty = U.run([charon, "pretty-print", llbc], env=env)[1]
+            (work / "pretty.llbc.txt").write_text(pretty, encoding="utf-8")
+            if want("llbc"):
+                llbc_audit(rc, llbc, pretty, crate)
+            for label, extra in [] if not want("aeneas") else (("impl_namespace", ["-impl-namespace"]), ("legacy_no_impl_namespace", [])):
+                dest = work / f"aeneas-{label}"
+                r, out = U.run([aeneas, "-backend", "lean", *extra, "-split-files", "-dest", dest, "-no-progress-bar",
+                                "-namespace", a.namespace, llbc], env=env, log=log)
+                diffs = []
+                for f in ("Types", "Funs"):
+                    gen, com = dest / f"{f}.lean", proofs / a.generated_dir / f"{f}.lean"
+                    g = gen.read_text(encoding="utf-8") if gen.is_file() else None
+                    c = com.read_text(encoding="utf-8") if com.is_file() else ""
+                    if c.startswith("-- SPDX-License-Identifier"):
+                        c = c.split("\n", 1)[1]
+                    if g != c:
+                        diffs.append(f"{f}.lean differs ({len((g or '').splitlines())} vs {len(c.splitlines())} lines)")
+                warn = re.findall(r"\b(?:Warning|Error)\b.*", out)
+                if label == "impl_namespace":
+                    rc.check("aeneas.impl_namespace_translation", r == 0 and not warn, "; ".join(warn[:3]))
+                    rc.check("aeneas.generated_identity_impl_namespace", r == 0 and not diffs,
+                             "; ".join(diffs) + (" -> re-extract under -impl-namespace (F3)" if diffs else ""))
+                else:
+                    rc.check("aeneas.generated_identity_legacy", "PASS" if not diffs else "WARN",
+                             "informational: committed files vs pre-F3 extraction: " + ("identical" if not diffs else "; ".join(diffs)))
+
+    if want("hygiene"):
+        hits = []
+        gen_dir = (proofs / a.generated_dir).resolve()
+        for f in import_closure(proofs, a.release_root):
+            if f.resolve().is_relative_to(gen_dir) and f.name in ("Types.lean", "Funs.lean"):
+                continue
+            text = re.sub(r"/-.*?-/", lambda m: "\n" * m.group(0).count("\n"), f.read_text(encoding="utf-8"), flags=re.S)
+            for n, line in enumerate(text.splitlines(), 1):
+                code = line.split("--")[0]
+                if STATEMENT_BANS.search(code):
+                    hits.append(f"{f.relative_to(proofs)}:{n}: {code.strip()[:90]}")
+        rc.check("lean.hand_written_hygiene", not hits, "; ".join(hits[:10]))
+
+    if want("lean"):
+        lw = work / "lean"
+        shutil.copytree(proofs, lw / "proofs", ignore=shutil.ignore_patterns(".lake"))
+        if tc:
+            (lw / "tc").mkdir()
+            U.run(["cp", "-a", tc, lw / "tc" / "aeneas"], log=log)
+        if a.lean_packages:
+            (lw / "proofs" / ".lake").mkdir(exist_ok=True)
+            r, out = U.run(["cp", "-a", Path(a.lean_packages).resolve(), lw / "proofs" / ".lake" / "packages"], log=log)
+            rc.check("lean.stage_packages", r == 0, out.strip()[-200:])
+        pdir = lw / "proofs"
+        sweep_mods = [a.release_root] + ([oblig["witness_module"]] if oblig.get("witness_module") else [])
+        r, out = U.run(["lake", "--no-cache", "--wfail", "build", *sweep_mods], cwd=pdir, env=U.base_env(), log=log,
+                       timeout=7200)
+        rc.check("lake.build_wfail", r == 0, out.strip()[-500:] if r else f"built {sweep_mods}")
+        r, out = U.run(["lake", "env", "leanchecker", "--fresh", a.release_root], cwd=pdir, env=U.base_env(),
+                       log=log, timeout=7200)
+        rc.check("lean.leanchecker_fresh", r == 0, out.strip()[-300:])
+        prefixes = sorted({m.split(".")[0] for m in [a.release_root, a.namespace, a.generated_dir]})
+        rows = oblig.get("obligations", [])
+        driver = SWEEP.format(
+            roots=", ".join("`" + m for m in sweep_mods), locals=", ".join("`" + p for p in prefixes),
+            obligations=", ".join(f"(`{o['theorem']}, `{o['function']}, `{o['witness']}" + ")" for o in rows))
+        (pdir / "UvhSweep.lean").write_text(driver, encoding="utf-8")
+        r, out = U.run(["lake", "env", "lean", "--run", "UvhSweep.lean"], cwd=pdir, env=U.base_env(), log=log,
+                       timeout=3600)
+        (work / "sweep.txt").write_text(out, encoding="utf-8")
+        bad = [x for x in out.splitlines() if x.startswith("BAD\t")]
+        summ = next((x for x in out.splitlines() if x.startswith("SWEEP\t")), None)
+        rc.check("kernel.axiom_opaque_unsafe_sweep", r == 0 and summ is not None and not bad,
+                 (summ or out.strip()[-300:]) + "; " + "; ".join(bad[:8]))
+        mods = [x.split("\t")[1] for x in out.splitlines() if x.startswith("MODULE\t")]
+        unverified = [m for m in mods if not (proofs / (m.replace(".", "/") + ".lean")).is_file()]
+        rc.check("a02.loaded_spec_modules_verified", bool(mods) and not unverified,
+                 f"{len(mods)} UPProtocol modules loaded; not from a verified staged file: {unverified}")
+        a01 = [x.split("\t") for x in out.splitlines() if x.startswith("A01\t")]
+        fails = [f"{x[2]}: {x[3]}" for x in a01 if x[1] != "PASS"]
+        rc.check("a01.spec_anchor_and_witness", bool(rows) and len(a01) == len(rows) and not fails,
+                 f"{len(a01) - len(fails)}/{len(rows)} obligations anchored + witnessed; " + "; ".join(fails[:6]),
+                 failing=fails)
+    return rc.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
