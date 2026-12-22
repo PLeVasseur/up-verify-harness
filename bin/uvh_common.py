@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,13 +39,15 @@ def sha256_file(path) -> str:
     return h.hexdigest()
 
 
-def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False) -> str:
+def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False, cargo_targets=False) -> str:
     """Digest of every regular file below `root` (sorted relative path + content digest). The `skip`
     names are ignored ONLY as top-level entries of `root` (root/target, root/.lake and root/.git:
     build output and VCS data), so a nested source directory such as src/target/mod.rs is always
     hashed. nested_skip=True skips them at any depth; only the repository snapshot of verify_slice.sh
     (whose scratch copy deletes every target/ directory) and the harness digest use it. A symlink in
-    the hashed part fails closed."""
+    the hashed part fails closed. cargo_targets=True additionally skips, at any depth, exactly the
+    Cargo build directories (a `target` directory beside a Cargo.toml; see is_cargo_build_dir), and
+    nothing else named target: verify_slice.sh hashes its repository snapshot this way."""
     root = Path(root)
     h = hashlib.sha256()
     files = []
@@ -52,7 +55,7 @@ def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False) -> st
         rel_cur = Path(cur).relative_to(root)
         for n in sorted(dirs):
             rel = rel_cur / n
-            if n in skip and (nested_skip or rel_cur == Path(".")):
+            if (n in skip and (nested_skip or rel_cur == Path("."))) or (cargo_targets and is_cargo_build_dir(root / rel)):
                 dirs.remove(n)
             elif (root / rel).is_symlink():
                 raise SystemExit(f"UVH FAIL: symlink inside audited tree: {root / rel}")
@@ -67,6 +70,39 @@ def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False) -> st
     for rel in sorted(files):  # Path order (by component), exactly as before
         h.update(f"{rel.as_posix()}\0{sha256_file(root / rel)}\n".encode())
     return h.hexdigest()
+
+
+def is_cargo_build_dir(path) -> bool:
+    """A Cargo build directory: a real (non-symlink) directory named `target` directly beside a
+    Cargo.toml (a workspace or package root). A Rust module directory such as src/target/ or a Lean
+    source directory named target/ is never one."""
+    path = Path(path)
+    return path.name == "target" and path.is_dir() and not path.is_symlink() and (path.parent / "Cargo.toml").is_file()
+
+
+def ignore_cargo_build_dirs(*patterns):
+    """shutil.copytree ignore= callable: the Cargo build directories (is_cargo_build_dir) plus any
+    fnmatch `patterns`; a nested src/target/ module is copied."""
+    import fnmatch
+
+    def ignore(d, names):
+        out = {n for n in names for pat in patterns if fnmatch.fnmatch(n, pat)}
+        return out | ({"target"} if "target" in names and is_cargo_build_dir(Path(d) / "target") else set())
+    return ignore
+
+
+def prune_cargo_build_dirs(root) -> list:
+    """Delete every Cargo build directory below `root` (verify_slice.sh's scratch copy) and return
+    their paths; every other directory named target is kept."""
+    found = []
+    for cur, dirs, _ in os.walk(root, followlinks=False):
+        for n in list(dirs):
+            if is_cargo_build_dir(Path(cur) / n):
+                found.append(Path(cur) / n)
+                dirs.remove(n)
+    for d in found:
+        shutil.rmtree(d)
+    return [str(d) for d in found]
 
 
 def tree_symlinks(root) -> list:

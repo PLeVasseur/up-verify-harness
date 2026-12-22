@@ -333,7 +333,7 @@ def main() -> int:
              out2.strip()[-400:] + ("" if lean_bin.is_file() else f"; executable {lean_bin} was not produced")
              + ("" if kept else f"; staged spec files changed during the build: {after['bad'][:4]}"))
     mcrate = work / "mutant-crate"
-    shutil.copytree(crate, mcrate, ignore=shutil.ignore_patterns("target"))
+    shutil.copytree(crate, mcrate, ignore=U.ignore_cargo_build_dirs())  # a src/target module is kept
     pr, pout = U.run(["patch", "-p1", "--forward", "--batch", "-d", mcrate, "-i", base / mut["patch"]], log=log)
     mr, mout = build_rust(a.rustc, mcrate, base / m["rust_runner"], work / "mutant", log, deps) if pr == 0 else (pr, pout)
     mut_bin = work / "mutant" / "runner"

@@ -47,9 +47,9 @@ stage_lake_deps.py and check_lake_lockstep.py.)
 6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh` on the
                release root and the witness module; the build must not rewrite lake-manifest.json.
                After the build, leanchecker and the kernel sweep, lean.post_build_source_integrity
-               re-hashes the built scratch copy: the whole proofs tree (top-level .lake, the
-               harness's UvhSweep.lean and lake-manifest.json, which a03.lake_manifest_used_unchanged
-               binds, excluded) equals the same digest of the audited proofs dir, every staged
+               re-hashes the built scratch copy: the whole proofs tree (only the Lean-specific
+               top-level .lake and .git, the harness's UvhSweep.lean and lake-manifest.json, which
+               a03.lake_manifest_used_unchanged binds, excluded; a target/ directory is hashed) equals the same digest of the audited proofs dir, every staged
                UPProtocol file and <generated-dir>/{Types,Funs}.lean keeps its pre-build SHA-256,
                and the spec files still carry the pinned blob ids.
 7. kernel      out-of-process sweep (`lake env lean --run`, importModules loadExts:=false):
@@ -356,7 +356,8 @@ def eval_scope(proofs: Path) -> list[Path]:
     return out
 
 
-INTEGRITY_SKIP = ("target", ".lake", ".git", "UvhSweep.lean", "lake-manifest.json")
+# Lean-specific: a directory named target/ holds Lean sources like any other and is hashed.
+INTEGRITY_SKIP = (".lake", ".git", "UvhSweep.lean", "lake-manifest.json")
 
 
 def integrity(pdir: Path, gen: str) -> dict:
@@ -460,7 +461,7 @@ def main() -> int:
 
     if want("llbc") or want("aeneas"):
         ws = crate_dir.parent.parent
-        shutil.copytree(ws, work / "ws", ignore=shutil.ignore_patterns("target", "*.llbc"))
+        shutil.copytree(ws, work / "ws", ignore=U.ignore_cargo_build_dirs("*.llbc"))
         cwd = work / "ws" / crate_dir.relative_to(ws)
         env = U.base_env(PATH=f"{nightly}:{U.base_env()['PATH']}", CARGO_TARGET_DIR=work / "target")
         r, out = U.run([charon, "cargo", "--preset=aeneas"], cwd=cwd, env=env, log=log)
