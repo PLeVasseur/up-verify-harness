@@ -38,7 +38,7 @@ The harness owns every step that decides credit:
             no unverified one, and no staged .lean file outside the pinned spec has `#eval`,
             `#eval!`, run_*, initialize or #guard in any byte (uvh_common.lean_build_eval:
             unconditional and lexer-free, comments and strings included), and no module of that
-            closure outside UPProtocol has a statement-level axiom, opaque, unsafe, macro, elab or an
+            closure outside UPProtocol has an axiom, opaque, unsafe, macro, elab or an
             extern/implemented_by/init attribute (uvh_common.lean_statement_hits, as in check-proofs;
             `partial def` is fine). This proves origin and import, not that every observation is
             computed from a spec declaration: Council reads the runner. After `lake build` the spec files must still carry

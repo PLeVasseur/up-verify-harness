@@ -19,10 +19,10 @@ stage_lake_deps.py and check_lake_lockstep.py.)
 3. aeneas      `aeneas -backend lean -impl-namespace -split-files` must reproduce the committed
                generated Types/Funs byte-for-byte (an SPDX first line is tolerated).
 4. hygiene     hand-written modules reachable from the release root AND the witness module: no
-               statement-level axiom, opaque, unsafe, elab/macro/syntax/initialize/run_* or
-               `import Lean`; no extern, implemented_by, csimp, init, builtin_init or export at any
-               position of an attribute list; and no run_*/initialize/#guard/#eval anywhere in a
-               line (uvh_common.lean_statement_hits, shared with check-oracle). Generated
+               axiom, opaque, unsafe, elab/macro/syntax/initialize/run_*, sorry/admit/native_decide,
+               #guard/#eval or `import Lean`, and no extern, implemented_by, csimp, init, builtin_init
+               or export in an attribute list, at any position of the token stream of a Lean lexer
+               (uvh_common.lean_statement_hits, shared with check-oracle). Generated
                files are never text-grepped (`.admit` is a method name). EVERY .lean file of the
                proofs tree except the pinned UPProtocol spec (a glob lib can build a module outside
                the import closure; generated files included) has no `#eval` / `#eval!`, run_*,

@@ -722,54 +722,140 @@ def lean_build_eval(text: str) -> list:
     return hits
 
 
-# Statement-level bans for hand-written Lean, shared by check-proofs (hygiene) and check-oracle.
-STATEMENT_BANS = re.compile(
-    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
-    r"(axiom|opaque|unsafe|elab|elab_rules|macro|macro_rules|syntax|initialize|builtin_initialize|run_cmd|"
-    r"run_elab|run_meta|run_tac|declare_syntax_cat)\b|"
-    r"set_option\s+debug\.skipKernelTC|^\s*import\s+Lean\s*$|(?<![\w.'])(sorry|admit|native_decide)(?![\w.'])")
+# Statement-level bans for hand-written Lean, shared by check-proofs (hygiene) and check-oracle. They are
+# matched on the tokens of lean_tokens(), at any position. All are reserved words, which Lean reads as a
+# plain name in the few places lean_statement_hits() excuses.
+STATEMENT_BANS = frozenset("""axiom opaque unsafe elab elab_rules macro macro_rules syntax initialize
+    builtin_initialize run_cmd run_elab run_meta run_tac declare_syntax_cat sorry admit native_decide""".split())
 # Attributes that swap or export a declaration's compiled code, or run code at initialisation.
-ATTRIBUTE_BANS = re.compile(r"\b(?:extern|implemented_by|csimp|init|builtin_init|export)\b")
+ATTRIBUTE_BANS = frozenset({"extern", "implemented_by", "csimp", "init", "builtin_init", "export"})
+# Lean 4.36.0 identifier characters (Init/Meta/Defs.lean: isIdFirst, isIdRest).
+_LETTERLIKE = ("\u03b1-\u03ba\u03bc-\u03c9\u0391-\u039f\u03a1\u03a2\u03a4-\u03a9\u03ca-\u03fb\u1f00-\u1ffe\u2100-\u214f"
+               "\U0001d49c-\U0001d59f\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u017f")
+_ID_PART = rf"(?:[A-Za-z_{_LETTERLIKE}][A-Za-z0-9_'!?{_LETTERLIKE}\u2080-\u2089\u2090-\u209c\u1d62-\u1d6a\u2c7c]*|\u00ab[^\u00bb]*\u00bb)"
+_WORD = re.compile(rf"{_ID_PART}(?:\.{_ID_PART})*")
+_NUMBER = re.compile(r"0[xX][0-9a-fA-F_]*|0[bB][01_]*|0[oO][0-7_]*|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?")
+_CHAR = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'])'", re.S)
 _STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+_RAW_STRING = re.compile(r'r(#*)"')
+_INTERPOLATED = re.compile(r'(?:[^"\\{]|\\.)*(["{])', re.S)
+# Words whose string argument is an interpolatedStr(term): the `{...}` parts of it are code.
+_INTERPOLATES = re.compile(r"(?:s|m|f|v|panic|println)!|throwError|dbg_trace|log(?:Info|Warning|Error)")
 
 
-def _attribute_lists(text: str):
-    """(offset, text) of every `@[...]` and `attribute [...]` list: brackets nest to any depth, a list may
-    span lines, and a bracket inside a string literal does not count. An unclosed list runs to the end."""
-    for m in re.finditer(r"@\[|\battribute\s*\[", text):
-        depth, i = 1, m.end()
-        while i < len(text) and depth:
-            if s := _STRING.match(text, i):
-                i = s.end()
-                continue
-            depth += (text[i] == "[") - (text[i] == "]")
+def _skip_comment(text: str, i: int) -> int:
+    """End of the block comment that opens at offset i, or -1. As in Lean, the character after `/-` never
+    closes or nests (`/-/` is no complete comment and `/-/-/` is one), and later `/-` nest."""
+    depth, i = 1, i + 3
+    while i < len(text):
+        two = text[i:i + 2]
+        depth += (two == "/-") - (two == "-/")
+        i += 2 if two in ("/-", "-/") else 1
+        if not depth:
+            return i
+    return -1
+
+
+def lean_tokens(text: str):
+    """(tokens, problem) of a Lean source in one left-to-right pass, as Lean 4.36.0 reads it: `--` comments,
+    nested `/- -/` comments (doc comments too), strings with escapes, raw strings, interpolated strings
+    (their `{...}` parts are code), character literals, names, numbers. A token is (offset, text): a
+    whole dotted name, one punctuation character, or `""` for a literal. An unterminated comment,
+    string or `\u00ab` name is a problem (fail closed) and ends the pass."""
+    toks, i, n = [], 0, len(text)
+    braces = []  # one open-brace count per enclosing `{...}` of an interpolated string
+    while i < n:
+        c, two, end, body = text[i], text[i:i + 2], None, None
+        if c.isspace():
             i += 1
-        yield m.start(), text[m.start():i]
-
-
-def _before_line_comment(line: str) -> str:
-    """`line` up to its first `--` that an even number of `"` precedes, so a string literal holding
-    `--` does not hide the rest of the line."""
-    i = line.find("--")
-    while i >= 0 and line.count('"', 0, i) % 2:
-        i = line.find("--", i + 1)
-    return line if i < 0 else line[:i]
+            continue
+        if two == "--":
+            i = text.find("\n", i)
+            if i < 0:
+                break
+            continue
+        if two == "/-":
+            end = _skip_comment(text, i)
+            if end < 0:
+                return toks, (i, "unterminated block comment")
+            i = end
+            continue
+        if c == "}" and braces and not braces[-1]:  # back into the literal part of the string
+            braces.pop()
+            body = i + 1
+        elif c == '"' and toks and _INTERPOLATES.fullmatch(toks[-1][1]):
+            body = i + 1
+        if body is not None:
+            m = _INTERPOLATED.match(text, body)
+            if not m:
+                return toks, (i, "unterminated interpolated string")
+            if m.group(1) == "{":
+                braces.append(0)
+            toks.append((i, ""))
+            i = m.end()
+            continue
+        if c == '"':
+            m = _STRING.match(text, i)
+            end = m.end() if m else -1
+        elif m := _RAW_STRING.match(text, i):
+            close = text.find('"' + m.group(1), m.end())
+            end = close + 1 + len(m.group(1)) if close >= 0 else -1
+        elif m := _CHAR.match(text, i):
+            end = m.end()
+        if end is not None:
+            if end < 0:
+                return toks, (i, "unterminated string literal")
+            toks.append((i, ""))
+            i = end
+            continue
+        if c == "\u00ab" and "\u00bb" not in text[i:]:
+            return toks, (i, "unterminated \u00ab name")
+        if braces:
+            braces[-1] += (c == "{") - (c == "}")
+        m = _WORD.match(text, i) or _NUMBER.match(text, i)
+        end = m.end() if m else i + 1
+        toks.append((i, text[i:end]))
+        i = end
+    return (toks, None) if not braces else (toks, (n, "unterminated interpolated string"))
 
 
 def lean_statement_hits(text: str) -> list:
-    """Statement-level bans in a hand-written Lean source, as ["<line>: <code>"] ([]: none):
-    STATEMENT_BANS and the build-time commands of lean_build_eval per line, after removing `/- -/`
-    and `--` comments; and ATTRIBUTE_BANS in every attribute list of both that text and the raw text, so neither a
-    comment inside an attribute list nor a string holding a comment opener hides an attribute."""
-    raw = text
-    text = re.sub(r"/-.*?-/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
-    lines = [_before_line_comment(line) for line in text.split("\n")]
-    hits = {n: line for n, line in enumerate(lines, 1) if STATEMENT_BANS.search(line) or lean_build_eval(line)}
-    for view in ("\n".join(lines), raw):
-        for at, attrs in _attribute_lists(view):
-            if ATTRIBUTE_BANS.search(attrs):
-                hits.setdefault(view.count("\n", 0, at) + 1, " ".join(attrs.split()))
-    return [f"{n}: {hits[n].strip()[:90]}" for n in sorted(hits)]
+    """Statement-level bans in a hand-written Lean source, as ["<line>: <code> (<reason>)"] ([]: none), on
+    the tokens of lean_tokens(), so no comment or string hides or fakes one: a STATEMENT_BANS word at
+    any position, `debug.skipKernelTC`, `import Lean`, `#eval` / `#guard...`, and an ATTRIBUTE_BANS name
+    anywhere in an `@[...]` or `attribute [...]` list. A word is excused only where Lean reads a plain
+    name: right after a backquote (a name literal) or a single dot (`(p).admit`, a field), and for a
+    constructor `| opaque (r : R)`, since an axiom or opaque declaration names its constant first."""
+    toks, problem = lean_tokens(text)
+    lines, hits = text.split("\n"), {}
+
+    def hit(at: int, why: str) -> None:
+        n = text.count("\n", 0, at) + 1
+        hits.setdefault(n, f"{n}: {' '.join(lines[n - 1].split())[:90]} ({why})")
+
+    word = lambda k: toks[k][1].replace("\u00ab", "").replace("\u00bb", "") if k < len(toks) else ""  # noqa: E731
+    for k, (at, tok) in enumerate(toks):
+        before = text[max(at - 2, 0):at]
+        named = before[-1:] == "`" or (before[-1:] == "." and before != "..") or (
+            tok in ("axiom", "opaque") and k and toks[k - 1][1] == "|" and not _WORD.match(toks[k + 1][1] if k + 1 < len(toks) else ""))
+        if tok in STATEMENT_BANS and not named:
+            hit(at, f"`{tok}` is banned")
+        elif word(k) == "debug.skipKernelTC":
+            hit(at, "`debug.skipKernelTC` is banned")
+        elif tok == "import" and word(k + 1 + (word(k + 1) == "all")) == "Lean":
+            hit(at, "`import Lean` is banned")
+        elif tok == "#" and re.match(r"eval|guard", word(k + 1)):
+            hit(at, f"`#{word(k + 1)}` is banned")
+        elif tok in ("@", "attribute") and word(k + 1) == "[":
+            depth, j = 1, k + 2
+            while j < len(toks) and depth:  # an unclosed list runs to the end
+                depth += (toks[j][1] == "[") - (toks[j][1] == "]")
+                if bad := ATTRIBUTE_BANS & set(word(j).split(".")):
+                    hit(toks[j][0], f"attribute `{min(bad)}` is banned")
+                j += 1
+    if problem:
+        hit(min(problem[0], len(text)), f"{problem[1]} (fail closed)")
+    return [hits[n] for n in sorted(hits)]
 
 
 def has_workspace_inheritance(doc) -> bool:
