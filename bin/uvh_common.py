@@ -171,51 +171,147 @@ def _entries(value) -> list:
 def _spec_named(root: Path) -> list[str]:
     """Every path below `root` (symlinks not followed) whose name is `UPProtocol` or
     `UPProtocol.<ext>`: a source, directory or build artifact that could supply UPProtocol*."""
-    hits = []
+    return _walk_dep(root, ("UPProtocol",))[0]
+
+
+def _walk_dep(root: Path, protected) -> tuple[list, list]:
+    """One walk of a dependency tree (symlinks never followed): (paths whose name is a protected
+    module root `R` or `R.<ext>` at any depth, symlinks)."""
+    hits, links = [], []
     for cur, dirs, files in os.walk(root, followlinks=False):
         for n in (*dirs, *files):
-            if n == "UPProtocol" or n.startswith("UPProtocol."):
-                hits.append((Path(cur) / n).relative_to(root).as_posix())
-    return sorted(hits)
+            p = Path(cur) / n
+            if any(n == r or n.startswith(r + ".") for r in protected):
+                hits.append(p.relative_to(root).as_posix())
+            if p.is_symlink():
+                links.append(p)
+    return sorted(hits), links
 
 
-def lake_redirects(pdir, trusted=()) -> list[str]:
+# Reviewed lakefile.toml keys (allow-list). Every other key is rejected, among them moreLeanArgs /
+# weakLeanArgs (`--plugin=...`, `--load-dynlib=...`), buildDir and the other output-directory keys,
+# precompileModules, extraDepTargets and the link/leanc argument keys, so a slice cannot change how
+# Lean is invoked or where Lake writes and reads artifacts.
+_PKG_KEYS = frozenset({"name", "version", "versionTags", "description", "keywords", "homepage", "license",
+                       "licenseFiles", "readmeFile", "reservoir", "defaultTargets", "testDriver", "lintDriver",
+                       "require", "lean_lib", "lean_exe", "srcDir", "packagesDir", "leanOptions"})
+_LIB_KEYS = frozenset({"name", "roots", "globs", "srcDir", "leanOptions"})
+_EXE_KEYS = frozenset({"name", "root", "srcDir", "exeName", "leanOptions"})
+_REQ_KEYS = frozenset({"name", "path", "git", "rev", "scope", "version", "source", "subDir"})
+_SRC_KEYS = frozenset({"type", "dir", "url", "rev", "subDir", "scope"})
+_LEAN_OPTION = re.compile(r"autoImplicit|relaxedAutoImplicit|maxHeartbeats|maxRecDepth|synthInstance\.maxHeartbeats|"
+                          r"synthInstance\.maxSize|(?:pp|linter)\.[A-Za-z0-9_.]+")
+_CONFIG_FILES = ("lakefile", "lakefile.toml", "lakefile.lean")
+
+
+def _flatten(table, prefix=""):
+    out = {}
+    for k, v in table.items():
+        if isinstance(v, dict):
+            out.update(_flatten(v, f"{prefix}{k}."))
+        else:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
+def _config_problems(cfg: dict, where: str) -> list:
+    """Allow-list review of a parsed lakefile.toml: package, lean_lib, lean_exe and require keys, and
+    leanOptions limited to elaboration limits, auto-implicit, pp.* and linter.* (bool/int values)."""
+    out = []
+
+    def keys(table, allowed, what):
+        bad = sorted(set(table) - allowed)
+        if bad:
+            out.append(f"{where}: {what} sets unreviewed Lake key(s) {bad}; only {sorted(allowed)} are accepted "
+                       f"(moreLeanArgs, buildDir and the other build-option keys are rejected)")
+        if "leanOptions" in table:
+            opts = table["leanOptions"]
+            flat = _flatten(opts) if isinstance(opts, dict) else None
+            if flat is None or any(not _LEAN_OPTION.fullmatch(k) or not isinstance(v, (bool, int)) for k, v in flat.items()):
+                out.append(f"{where}: {what} leanOptions {opts!r} are outside the reviewed set "
+                           f"(autoImplicit, relaxedAutoImplicit, maxHeartbeats, maxRecDepth, synthInstance.*, pp.*, linter.*)")
+
+    keys(cfg, _PKG_KEYS, "package")
+    for kind, allowed in (("lean_lib", _LIB_KEYS), ("lean_exe", _EXE_KEYS), ("require", _REQ_KEYS)):
+        for e in _entries(cfg.get(kind, [])):
+            if isinstance(e, dict):
+                keys(e, allowed, f"{kind} {e.get('name')!r}")
+                if kind == "require" and isinstance(e.get("source"), dict):
+                    keys(e["source"], _SRC_KEYS, f"require {e.get('name')!r} source")
+    return out
+
+
+def _owns(lib: dict, mod: str) -> bool:
+    """Whether a lean_lib owns module `mod` the way Lake decides it: a root that is a name prefix of
+    `mod`, or a glob `M` (exact), `M.*` (M and below) or `M.+` (strictly below M)."""
+    parts = mod.split(".")
+    roots = lib.get("roots", [lib.get("name")])
+    globs = lib.get("globs", roots)
+    for r in roots if isinstance(roots, list) else []:
+        if isinstance(r, str) and r and parts[:len(r.split("."))] == r.split("."):
+            return True
+    for g in globs if isinstance(globs, list) else []:
+        if not isinstance(g, str):
+            continue
+        if g.endswith((".*", ".+")):
+            base = g[:-2].split(".")
+            if parts[:len(base)] == base and (g.endswith(".*") or len(parts) > len(base)):
+                return True
+        elif g == mod:
+            return True
+    return False
+
+
+def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
     """A02 Lake binding, shared by check-proofs and check-oracle: every way a Lake build of `pdir`
-    could compile UPProtocol* from files other than the blob-verified `pdir/UPProtocol{.lean,/**}`.
-    [] means bound.
+    could compile UPProtocol* (or, given `gen`, the generated `<gen>.Funs` / `<gen>.Types`) from
+    files other than the verified ones in `pdir`. [] means bound.
 
-    Root package: only a lakefile.toml is accepted; it declares exactly one `[[lean_lib]] name =
-    "UPProtocol"` and that entry is bare (Lake 5.0.0 resolves a module in the root package first,
-    and a second provider then fails the build as ambiguous); no package, lean_lib or lean_exe sets
-    a srcDir; every lean_lib/lean_exe is inspected whatever its name, and only the bare UPProtocol
-    lib may claim UPProtocol* through its name, roots, globs or root; packagesDir is the default.
+    Root package: only a lakefile.toml is accepted, and only its reviewed keys (no moreLeanArgs,
+    buildDir, ...; leanOptions limited); it declares exactly one `[[lean_lib]] name = "UPProtocol"`
+    and that entry is bare (Lake 5.0.0 resolves a module in the root package first, and a second
+    provider then fails the build as ambiguous); no package, lean_lib or lean_exe sets a srcDir; every
+    lean_lib/lean_exe is inspected whatever its name, and only the bare UPProtocol lib may claim
+    UPProtocol* through its name, roots, globs or root; packagesDir is the default; given `gen`, a
+    root lean_lib owns both `<gen>.Funs` and `<gen>.Types`, so the byte-verified files are the providers.
 
     Dependencies (the parsed `require` entries of every lakefile.toml in the closure, the packages
     of lake-manifest.json, and every directory below .lake/packages), followed recursively: each
-    must be staged (an unavailable dependency could be fetched later); no dependency tree may hold
-    anything named UPProtocol or UPProtocol.* at any depth (so a dependency srcDir cannot hide it);
-    and a dependency must itself be a lakefile.toml package whose srcDirs stay inside it, with no
-    symlinks, UNLESS it lies inside one of the `trusted` directories that the caller staged from
-    the pinned toolchain cache (Aeneas backend, prebuilt mathlib packages), whose lakefile.lean
-    configurations are harness inputs rather than slice inputs (still scanned for UPProtocol)."""
+    must be staged (an unavailable dependency could be fetched later) inside `pdir` (a path
+    dependency outside it is rejected); every lake-manifest.json entry names a canonical configFile
+    (`lakefile.toml`; a trusted toolchain package may use `lakefile.lean`) and manifestFile; no
+    dependency tree may hold anything named UPProtocol or UPProtocol.* at any depth.
+
+    A dependency is a slice input unless it is EXACTLY a harness-staged toolchain package: one of the
+    `trusted` directories itself, or a direct child of one whose directory name is its verified
+    package name (the name it was reached by, listed in lake-manifest.json); with `pinned_git` such
+    a child must also be a Git checkout at its manifest rev with no modified tracked file. A slice
+    input must be a lakefile.toml package with reviewed keys, contained srcDirs, no symlinks and
+    nothing named `<gen>`. A toolchain package may keep its lakefile.lean, but its tree may hold no
+    directory symlink and only file symlinks that stay inside the package (Git-tracked as symlinks
+    under `pinned_git`), so the UPProtocol scan covers a symlink-free tree; nothing named `<gen>` at
+    its top level or among its top-level build artifacts."""
     pdir = Path(pdir)
+    root = pdir.resolve()
     trusted = [Path(t).resolve() for t in trusted]
     if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
         return ["only a lakefile.toml (no lakefile.lean) is accepted, so the UPProtocol origin is reviewable"]
     cfg = lake_toml(pdir)
     if cfg is None:
         return ["lakefile.toml is unreadable or invalid TOML"]
-    out = []
+    out = _config_problems(cfg, "root lakefile.toml")
     if str(cfg.get("srcDir", ".")) not in _DEFAULT_DIR:
         out.append(f"package srcDir={cfg['srcDir']!r}")
     if str(cfg.get("packagesDir", _PACKAGES)).rstrip("/") != _PACKAGES:
         out.append(f"package packagesDir={cfg['packagesDir']!r} (only the default {_PACKAGES} is accepted)")
-    spec_libs = []
+    spec_libs, libs = [], []
     for kind in ("lean_lib", "lean_exe"):
         for e in _entries(cfg.get(kind, [])):
             if not isinstance(e, dict) or not isinstance(e.get("name"), str):
                 out.append(f"{kind} entry is not a named table: {e!r}")
                 continue
+            if kind == "lean_lib":
+                libs.append(e)
             if kind == "lean_lib" and e["name"] == "UPProtocol":
                 spec_libs.append(e)
             if "srcDir" in e and str(e["srcDir"]) not in _DEFAULT_DIR:
@@ -236,10 +332,13 @@ def lake_redirects(pdir, trusted=()) -> list[str]:
     if len(spec_libs) != 1 or spec_libs[0] != {"name": "UPProtocol"}:
         out.append(f"the root lakefile.toml must declare exactly one bare [[lean_lib]] name = \"UPProtocol\" "
                    f"(found {len(spec_libs)}: {spec_libs!r}), so the staged pinned copy is the module provider")
+    if gen is not None:
+        unowned = [m for m in (f"{gen}.Funs", f"{gen}.Types") if not any(_owns(lib, m) for lib in libs)]
+        if unowned:
+            out.append(f"the root lakefile.toml does not own {unowned} through a lean_lib (roots or globs), so the "
+                       f"byte-verified {gen}/Funs.lean and {gen}/Types.lean are not bound as the module providers")
+    protected = ("UPProtocol",) + ((gen,) if gen else ())
     pkgs = pdir / _PACKAGES
-    todo = []  # (label, directory)
-    for req in _entries(cfg.get("require", [])):
-        todo += _require_dirs(pdir, pkgs, req, "root", out)
     man = pdir / "lake-manifest.json"
     try:
         mdoc = load_json(man) if man.is_file() else {}
@@ -248,45 +347,107 @@ def lake_redirects(pdir, trusted=()) -> list[str]:
         out.append(f"lake-manifest.json is unreadable: {exc}")
     if str(mdoc.get("packagesDir", _PACKAGES)).rstrip("/") != _PACKAGES:
         out.append(f"lake-manifest.json packagesDir={mdoc.get('packagesDir')!r} (only {_PACKAGES} is accepted)")
-    for pkg in _entries(mdoc.get("packages", [])):
-        if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
-            out.append(f"lake-manifest.json package is not a named table: {pkg!r}")
-            continue
+    mpkgs = [p for p in _entries(mdoc.get("packages", [])) if isinstance(p, dict) and isinstance(p.get("name"), str)]
+    out += [f"lake-manifest.json package is not a named table: {p!r}"
+            for p in _entries(mdoc.get("packages", [])) if not (isinstance(p, dict) and isinstance(p.get("name"), str))]
+    by_name = {p["name"]: p for p in mpkgs}
+
+    def toolchain(rd: Path, name: str):
+        """The manifest entry (or {}) when rd is exactly a harness-staged toolchain package, else None."""
+        if rd in trusted and rd != pkgs.resolve():  # the caller staged exactly this package directory
+            entry = next((p for p in mpkgs if p.get("type") == "path" and (pdir / str(p.get("dir", ""))).resolve() == rd), None)
+            return None if entry is not None and entry["name"] != name else (entry or {})
+        if rd.parent in trusted and rd.name == name and name in by_name and by_name[name].get("type") != "path":
+            return by_name[name]
+        return None
+
+    todo = []  # (label, directory, name)
+    for req in _entries(cfg.get("require", [])):
+        todo += _require_dirs(pdir, pkgs, req, "root", out)
+    for pkg in mpkgs:
         d = pdir / str(pkg.get("dir", "")) if pkg.get("type") == "path" else pkgs / pkg["name"] / str(pkg.get("subDir") or "")
-        todo.append((f"manifest package {pkg['name']}", d))
+        todo.append((f"manifest package {pkg['name']}", d, pkg["name"]))
     if pkgs.is_dir():
-        todo += [(f"staged package {d.name}", d) for d in sorted(pkgs.iterdir())]
+        todo += [(f"staged package {d.name}", d, d.name) for d in sorted(pkgs.iterdir())]
     seen = set()
     while todo:
-        label, d = todo.pop(0)
+        label, d, name = todo.pop(0)
         if not d.is_dir():
             out.append(f"{label}: dependency directory {d} is not staged (an unavailable dependency could be "
                        f"fetched at build time)")
             continue
         rd = d.resolve()
-        if rd in seen:
+        if (rd, name) in seen:
             continue
-        seen.add(rd)
-        if spec := _spec_named(rd):
+        seen.add((rd, name))
+        tc = toolchain(rd, name)
+        if tc is None and not rd.is_relative_to(root):
+            out.append(f"{label} ({d}) lies outside the slice's Lake project {root}: a slice dependency must be "
+                       f"staged inside it (only the harness-staged toolchain packages may lie elsewhere)")
+        entry = by_name.get(name) if name in by_name else None
+        if entry is not None:
+            cf, mf = entry.get("configFile", "lakefile"), entry.get("manifestFile", "lake-manifest.json")
+            ok_cf = _CONFIG_FILES if tc is not None else ("lakefile", "lakefile.toml")
+            if cf not in ok_cf or (cf != "lakefile" and not (rd / str(cf)).is_file()) or mf != "lake-manifest.json":
+                out.append(f"{label} ({d}): lake-manifest.json configFile={cf!r} manifestFile={mf!r}; "
+                           f"Lake loads exactly that file, so only {list(ok_cf)} (present in the package) and "
+                           f"lake-manifest.json are accepted")
+        hits, links = _walk_dep(rd, protected if tc is None else ("UPProtocol",))
+        if spec := [h for h in hits if h.split("/")[-1].split(".")[0] == "UPProtocol"]:
             out.append(f"{label} ({d}) ships UPProtocol sources or artifacts: {spec[:4]}")
-        if any(rd == t or rd.is_relative_to(t) for t in trusted):
-            continue  # harness-staged pinned toolchain package: scanned above, configuration not slice-supplied
+        if tc is not None:  # harness-staged pinned toolchain package: lakefile.lean allowed, identity checked
+            out += _toolchain_problems(label, d, rd, tc, gen, links, pinned_git)
+            continue
+        if gens := [h for h in hits if gen and h.split("/")[-1].split(".")[0] == gen]:
+            out.append(f"{label} ({d}) ships {gen} sources or artifacts: {gens[:4]} (the generated modules must "
+                       f"come from the byte-verified root files)")
         if (rd / "lakefile.lean").exists() or not (rd / "lakefile.toml").is_file():
             out.append(f"{label} ({d}): a slice-supplied dependency must be a lakefile.toml package "
                        f"(lakefile.lean is not reviewable)")
             continue
-        links = [p for p in rd.rglob("*") if p.is_symlink()]
         if links:
             out.append(f"{label} ({d}) contains symlinks: {[p.relative_to(rd).as_posix() for p in links[:4]]}")
         dcfg = lake_toml(rd)
         if dcfg is None:
             out.append(f"{label} ({d}): lakefile.toml is unreadable or invalid TOML")
             continue
+        out += _config_problems(dcfg, f"{label} ({d}) lakefile.toml")
         for e in [dcfg] + [x for k in ("lean_lib", "lean_exe") for x in _entries(dcfg.get(k, []))]:
             if isinstance(e, dict) and "srcDir" in e and not (rd / str(e["srcDir"])).resolve().is_relative_to(rd):
                 out.append(f"{label} ({d}): srcDir={e['srcDir']!r} escapes the dependency")
         for req in _entries(dcfg.get("require", [])):
             todo += _require_dirs(rd, pkgs, req, label, out)
+    return out
+
+
+def _toolchain_problems(label, d, rd: Path, entry: dict, gen, links, pinned_git) -> list:
+    """Identity and shape of one harness-staged toolchain package (see lake_redirects)."""
+    out = []
+    if gen and any((rd / x).exists() or (rd / ".lake/build/lib/lean" / x).exists()
+                   for x in (gen, f"{gen}.lean", f"{gen}.olean", f"{gen}.ilean")):
+        out.append(f"{label} ({d}) ships a top-level {gen} module or artifact")
+    tracked = None
+    if pinned_git and entry.get("type") == "git":
+        if not (rd / ".git").exists():  # never let git search a parent repository
+            return out + [f"{label} ({d}): toolchain package is not a Git checkout, so its pinned rev cannot be verified"]
+        try:
+            head = git_bytes(rd, "rev-parse", "HEAD").decode().strip()
+            dirty = git_bytes(rd, "status", "--porcelain", "--untracked-files=no").decode().strip()
+            tracked = {ln.split("\t", 1)[1] for ln in git_bytes(rd, "ls-files", "-s").decode().splitlines()
+                       if ln.startswith("120000 ")}
+        except SystemExit as exc:
+            return out + [f"{label} ({d}): toolchain package identity cannot be verified: {exc}"]
+        if head != entry.get("rev") or dirty:
+            out.append(f"{label} ({d}): toolchain package is not the pinned checkout (HEAD {head[:12]} vs manifest "
+                       f"rev {str(entry.get('rev'))[:12]}; modified tracked files: {dirty.splitlines()[:3]})")
+    for p in links:
+        rel = p.relative_to(rd).as_posix()
+        tgt = os.path.normpath(os.path.join(os.path.dirname(p), os.readlink(p)))
+        real = Path(os.path.realpath(p))
+        if (os.path.isabs(os.readlink(p)) or not Path(tgt).is_relative_to(rd) or not real.is_relative_to(rd)
+                or not real.is_file() or p.is_dir() or (tracked is not None and rel not in tracked)):
+            out.append(f"{label} ({d}) contains a symlink {rel} -> {os.readlink(p)} that is not a pinned file link "
+                       f"inside the package (directory links and links leaving the package are rejected)")
     return out
 
 
@@ -298,11 +459,11 @@ def _require_dirs(base: Path, pkgs: Path, req, owner: str, out: list) -> list:
         return []
     src = req.get("source") if isinstance(req.get("source"), dict) else {}
     if isinstance(req.get("path"), str):
-        return [(f"{owner} requires {req['name']} (path)", base / req["path"])]
+        return [(f"{owner} requires {req['name']} (path)", base / req["path"], req["name"])]
     if src.get("type") == "path" and isinstance(src.get("dir"), str):
-        return [(f"{owner} requires {req['name']} (source path)", base / src["dir"])]
+        return [(f"{owner} requires {req['name']} (source path)", base / src["dir"], req["name"])]
     sub = req.get("subDir") or src.get("subDir") or ""
-    return [(f"{owner} requires {req['name']} (fetched)", pkgs / req["name"] / str(sub))]
+    return [(f"{owner} requires {req['name']} (fetched)", pkgs / req["name"] / str(sub), req["name"])]
 
 
 _HEADER_WORDS = ("import", "module", "prelude", "public", "private", "meta")

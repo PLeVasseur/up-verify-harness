@@ -24,16 +24,20 @@ stage_lake_deps.py and check_lake_lockstep.py.)
                `import Lean`. Generated files are never text-grepped (`.admit` is a method name).
 5. A02         read-only up-spec-lean4: the checkout HEAD is the registry/SPEC_PIN.json commit,
                the root UPProtocol.lean (if staged) and every staged UPProtocol/** file has the
-               pinned Git blob id, the Lake config cannot redirect UPProtocol (shared
-               uvh_common.lake_redirects: lakefile.toml only, exactly one bare root
+               pinned Git blob id, the Lake config cannot redirect UPProtocol or the generated
+               modules (shared uvh_common.lake_redirects: lakefile.toml only, with reviewed keys
+               only (no moreLeanArgs, buildDir, ...), exactly one bare root
                `[[lean_lib]] name = "UPProtocol"`, no srcDir on the package or any lean_lib/lean_exe,
-               only that lib may claim UPProtocol* through its name/roots/globs/root, and the
-               parsed `require` closure (path, source and fetched packages, lake-manifest.json,
-               .lake/packages, recursively) is staged and ships nothing named UPProtocol at any depth;
-               a slice-supplied dependency must be a lakefile.toml package with contained srcDirs,
-               while the Aeneas backend and prebuilt packages this run staged from the pinned
-               toolchain cache may keep their lakefile.lean), and every loaded UPProtocol.* module is
-               in that blob-verified set (shared with check-oracle).
+               only that lib may claim UPProtocol* through its name/roots/globs/root, a root lib owns
+               <generated-dir>.Funs and .Types, and the parsed `require` closure (path, source and
+               fetched packages, lake-manifest.json with canonical configFile/manifestFile,
+               .lake/packages, recursively) is staged inside the project and ships nothing named
+               UPProtocol at any depth; a slice-supplied dependency must be a lakefile.toml package
+               with reviewed keys, contained srcDirs and no symlinks, while exactly the Aeneas
+               backend and the prebuilt packages this run staged from the pinned toolchain cache
+               (verified name, Git checkout at the manifest rev, no directory or escaping symlink)
+               may keep their lakefile.lean), and every loaded UPProtocol.* module is in that
+               blob-verified set (shared with check-oracle).
 6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh` on the
                release root and the witness module; the build must not rewrite lake-manifest.json.
 7. kernel      out-of-process sweep (`lake env lean --run`, importModules loadExts:=false):
@@ -471,9 +475,12 @@ def main() -> int:
             r, out = U.run(["cp", "-a", Path(a.lean_packages).resolve(), lw / "proofs" / ".lake" / "packages"], log=log)
             rc.check("lean.stage_packages", r == 0, out.strip()[-200:])
         pdir = lw / "proofs"
-        # Trusted: only the directories this run staged itself from the pinned toolchain cache.
-        redirects = U.lake_redirects(pdir, trusted=[p for p in (lw / "tc" if tc else None,
-                                                                 pdir / ".lake" / "packages" if a.lean_packages else None) if p])
+        # Trusted: exactly the packages this run staged itself from the pinned toolchain cache (the
+        # Aeneas Lean backend, and each prebuilt package below .lake/packages under its manifest name,
+        # verified as the Git checkout at its manifest rev). Every other dependency is a slice input.
+        redirects = U.lake_redirects(pdir, trusted=[p for p in (lw / "tc" / "aeneas" / "backends" / "lean" if tc else None,
+                                                                 pdir / ".lake" / "packages" if a.lean_packages else None) if p],
+                                     gen=a.generated_dir, pinned_git=True)
         rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects))
         man_before = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
         r, out = U.run(["lake", "--no-cache", "--wfail", "build", *sweep_mods], cwd=pdir, env=U.base_env(), log=log,
