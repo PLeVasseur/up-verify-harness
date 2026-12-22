@@ -24,7 +24,8 @@
 # marked; recreated each run). Nothing else in <out> is touched. The repository is copied into a
 # private scratch tree; the original is never written and is re-hashed at the end. The offline Cargo
 # config of the staged safety dependencies lives in a separate CARGO_HOME outside that copy, used for
-# safety-core/ and safety-bindings/ only, so the copy stays byte-identical and shell/ never sees it.
+# safety-core/ and safety-bindings/ only, so the copy stays byte-identical and shell/ never sees it. The
+# same file is passed with --config, which Cargo prefers to every config file.
 set -euo pipefail
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 BIN=$HARNESS/bin
@@ -195,10 +196,13 @@ for ws in safety-core safety-bindings shell; do
   [[ -f $R/$ws/Cargo.toml ]] || continue
   WSS+=("$ws")
   W=$R/$ws
-  if [[ $ws != shell && -n $VENDOR ]]; then export CARGO_HOME=$SCRATCH/safety-cargo; else export CARGO_HOME=$HOME/.cargo; fi
+  CFG=""
+  if [[ $ws != shell && -n $VENDOR ]]; then
+    export CARGO_HOME=$SCRATCH/safety-cargo; CFG="--config '$CARGO_HOME/config.toml'"
+  else export CARGO_HOME=$HOME/.cargo; fi
   run_stage "$ws.fmt" bash -c "cd '$W' && cargo fmt --all -- --check"
-  run_stage "$ws.clippy" bash -c "cd '$W' && cargo clippy --workspace --all-targets --locked --offline -- -D warnings"
-  COUNT=1 run_stage "$ws.test" bash -c "cd '$W' && cargo test --workspace --all-targets --locked --offline"
+  run_stage "$ws.clippy" bash -c "cd '$W' && cargo $CFG clippy --workspace --all-targets --locked --offline -- -D warnings"
+  COUNT=1 run_stage "$ws.test" bash -c "cd '$W' && cargo $CFG test --workspace --all-targets --locked --offline"
   # cargo test --doc exits 101 in a workspace without any library target (a binary-only shell).
   if [[ $ws == shell ]] && ( cd "$W" && cargo metadata --no-deps --format-version 1 --locked --offline ) > "$SCRATCH/shell-meta.json" 2>/dev/null \
     && python3 -IB -c 'import json, sys
@@ -207,13 +211,13 @@ sys.exit(1 if any(libs & set(t["kind"]) for p in json.load(open(sys.argv[1]))["p
     record "$ws.doctest" NOT_APPLICABLE "no member of shell/ has a library target"
     record "$ws.doctest_count" NOT_APPLICABLE "no member of shell/ has a library target"
   else
-    run_stage "$ws.doctest" bash -c "cd '$W' && cargo test --workspace --doc --locked --offline"
+    run_stage "$ws.doctest" bash -c "cd '$W' && cargo $CFG test --workspace --doc --locked --offline"
     n_doc=$(count_tests "$SD/$ws.doctest.log")
     record "$ws.doctest_count" "$( [[ $n_doc -gt 0 ]] && echo PASS || echo WARN)" "$n_doc doc tests passed (counted)"
   fi
   if [[ $ws == safety-core ]]; then
     run_stage "$ws.forbid_unsafe_rustc" bash -c "cd '$W' && RUSTFLAGS='-F unsafe_code' CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
-      cargo check --workspace --all-targets --locked --offline"
+      cargo $CFG check --workspace --all-targets --locked --offline"
   elif [[ $ws == shell && -f $W/crates/up-rust/Cargo.toml ]]; then
     run_stage shell.up-rust.forbid_unsafe_rustc bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
       cargo rustc -p up-rust --lib --locked --offline -- -F unsafe_code"
@@ -225,14 +229,14 @@ sys.exit(1 if any(libs & set(t["kind"]) for p in json.load(open(sys.argv[1]))["p
     done
     continue
   fi
-  COUNT=1 run_stage "$ws.msrv_1_88" bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/msrv-$ws' cargo +1.88.0 test --workspace --all-targets --locked --offline"
+  COUNT=1 run_stage "$ws.msrv_1_88" bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/msrv-$ws' cargo +1.88.0 $CFG test --workspace --all-targets --locked --offline"
   miri_env
   [[ -z $VENDOR ]] || cat "$SCRATCH/safety-cargo/config.toml" >> "$SCRATCH/miri-home/config.toml"
   for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc-unknown-linux-gnu; do
     COUNT=1 run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' \
       MIRIFLAGS='-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows' \
       CARGO_TARGET_DIR='$SCRATCH/miri-target' && rustup run nightly-2026-12-01 cargo miri setup --offline --target $t \
-      && rustup run nightly-2026-12-01 cargo miri test --workspace --locked --offline --target $t \
+      && rustup run nightly-2026-12-01 cargo miri test --config '$SCRATCH/miri-home/config.toml' --workspace --locked --offline --target $t \
       && ! grep -qiE 'Undefined Behavior|memory leak' '$SD/$ws.miri.${t%%-*}.log'"
   done
 done

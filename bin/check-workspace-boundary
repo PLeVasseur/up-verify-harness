@@ -22,7 +22,8 @@ Profiles (--profile):
   audited-binding  safety-bindings/ [+ safety-core/]: audited unsafe, separately locked
   bootstrap-only   metadata-only repository state: no Cargo manifest anywhere
 Every present workspace has its own Cargo.lock; there is never a top-level Cargo workspace. A safety
-workspace holds no unlisted Cargo.toml, build script, proc macro or binary target.
+workspace holds no unlisted Cargo.toml, build script, proc macro, binary target or `.cargo/config[.toml]`,
+and the repository root holds no `.cargo/config[.toml]` either.
 
 Usage: check-workspace-boundary --repo-root <dir> --profile <p> [--repo-role <role>]
          [--trusted-dep <package>=<git_url>#<rev>]... [--cargo <cargo>] [--safety-cargo-home <dir>]
@@ -132,6 +133,20 @@ def cargo_manifests(root: Path) -> list[Path]:
     return sorted(out)
 
 
+def cargo_configs(root: Path) -> list[str]:
+    """Every `.cargo/config` or `.cargo/config.toml` that Cargo would read for a safety workspace: one at
+    the repository root, and one at any depth of safety-core/ or safety-bindings/ (a `.cargo` symlink
+    counts). Cargo prefers such a file to $CARGO_HOME, so it could replace the verified vendor source,
+    the target directory, the rustc wrapper or the flags of every check. shell/ may keep its own."""
+    out = [root / ".cargo"]
+    for w in SAFETY_WS:
+        for cur, dirs, files in os.walk(root / w, followlinks=False):
+            out += [Path(cur) / n for n in (*dirs, *files) if n == ".cargo"]
+            dirs[:] = [d for d in dirs if d not in (".git", ".lake", ".cargo") and not U.is_cargo_build_dir(Path(cur) / d)]
+    return sorted((c if c.is_symlink() else f).relative_to(root).as_posix() for c in out for f in (c / "config", c / "config.toml")
+                  if c.is_symlink() or os.path.lexists(f))
+
+
 def lint_level(member_toml: dict, ws_toml: dict, table: str, name: str):
     lints = member_toml.get("lints", {})
     if lints.get("workspace") is True:
@@ -141,7 +156,8 @@ def lint_level(member_toml: dict, ws_toml: dict, table: str, name: str):
 
 
 def metadata(cargo: str, ws: Path, log: Path, cargo_home=None):
-    rc, out = U.run([cargo, "metadata", "--format-version", "1", "--locked", "--offline"],
+    config = ["--config", Path(cargo_home) / "config.toml"] if cargo_home else []  # above any config file
+    rc, out = U.run([cargo, *config, "metadata", "--format-version", "1", "--locked", "--offline"],
                     cwd=ws, env=U.base_env(**({"CARGO_HOME": cargo_home} if cargo_home else {})), log=log)
     if rc:
         return None, out.strip().splitlines()[-1:] if out.strip() else ["cargo metadata failed"]
@@ -183,6 +199,10 @@ def main() -> int:
     stray = [m.as_posix() for m in manifests if m.parts[0] not in present or len(m.parts) == 1]
     rc.check("layout.no_undeclared_cargo_manifests", not stray,
              f"Cargo manifests outside the declared workspaces (incl. any top-level workspace): {stray}")
+    configs = sorted(set(cargo_configs(root)))
+    rc.check("layout.no_cargo_config_override", not configs,
+             f"no .cargo/config or .cargo/config.toml at the repository root or in a safety workspace, because Cargo would "
+             f"prefer it to the harness's CARGO_HOME: {configs}")
     if a.profile == "bootstrap-only" or not present:
         for cid in ("edition", "dependencies", "unsafe_policy"):
             rc.not_applicable(cid, "bootstrap-only: no Cargo workspace exists")
