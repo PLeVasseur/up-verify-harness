@@ -47,7 +47,12 @@ image, hardware stack evidence and the safety case do not exist here).
 Usage:
   check-target-elf audit --crate-dir <dir> --probe <probe.rs> [--smoke <smoke.rs>] --work <dir>
       --target <triple>... [--qemu] [--stack-budget <bytes>] [--audited-binding] [--rustc <rustc>]
-      [--receipt <json>]
+      [--dep <crate_name>=<src/lib.rs>]... [--receipt <json>]
+  --dep is a reviewed trusted safety dependency (verify_slice.sh passes the verified offline vendor
+  copy; uvh_common.parse_deps validates it). Per target, deps are built in declared order with the
+  same profile, stack-size and -F unsafe_code flags, each seeing the earlier ones, then linked with
+  --extern and -L dependency= into the crate rlib, the probe image and the QEMU smoke image, so their
+  code (with .stack_sizes records) is part of every audited image; tree digests are recorded.
   check-target-elf scan <elf-or-object>... [--receipt <json>]
   check-target-elf scan-listing --arch <x86_64|arm|aarch64|riscv> --listing <file> --symbols <file>
       [--linked] [--stack-root <fn> --stack-sizes <file of "name<TAB>bytes">] [--receipt <json>]
@@ -769,9 +774,11 @@ def cmd_audit(a) -> int:
     rc_ = U.Receipt("check-target-elf", a.receipt, crate_dir=a.crate_dir, probe=a.probe, smoke=a.smoke,
                     targets=a.target, stack_budget=a.stack_budget, audited_binding=a.audited_binding)
     crate_dir = U.checked_path(a.crate_dir)
-    work = U.fresh_work_dir(a.work, "elf", crate_dir)
     rustc = a.rustc
     cname = re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
+    deps = U.parse_deps(a.dep, own_crate=cname)
+    work = U.fresh_work_dir(a.work, "elf", crate_dir)
+    rc_.data["inputs"]["deps"] = {n: {"src": str(p), "crate_tree_sha256": U.tree_sha256(p.parent.parent)} for n, p in deps}
     rc_.data["inputs"]["crate_dir"] = str(crate_dir)
     rc_.data["inputs"]["crate_tree_sha256"] = U.tree_sha256(crate_dir)
     rc_.data["inputs"]["probe_sha256"] = U.sha256_file(a.probe)
@@ -799,9 +806,22 @@ def cmd_audit(a) -> int:
         log = tdir / "build.log"
         rlib = tdir / f"lib{cname}.rlib"
         lint = [] if a.audited_binding else ["-F", "unsafe_code"]
+        ext, dep_rc, dep_out, libdir = [], 0, "", ["-L", f"dependency={tdir}"]
+        for dname, dsrc in deps:  # reviewed trusted safety deps, declared order, each seeing the earlier ones
+            drlib = tdir / f"lib{dname}.rlib"
+            dep_rc, dep_out = U.run([rustc, *PROFILE, "--target", triple, *STACK_FLAG, "-F", "unsafe_code", "--crate-type",
+                                     "rlib", "--crate-name", dname, *ext, *libdir, str(dsrc), "-o", str(drlib)], log=log,
+                                    env=BUILD_ENV)
+            if dep_rc:
+                dep_out = f"{dname}: {dep_out}"
+                break
+            ext += ["--extern", f"{dname}={drlib}"]
+        if deps and not rc_.check(f"{triple}.build_deps", dep_rc == 0,
+                                  dep_out.strip()[-600:] if dep_rc else f"{[n for n, _ in deps]} built in declared order"):
+            continue
         rc, out = U.run([rustc, *PROFILE, "--target", triple, *STACK_FLAG, "-D", "warnings", *lint, "--crate-type",
-                         "rlib", "--crate-name", cname, str(crate_dir / "src" / "lib.rs"), "-o", str(rlib)], log=log,
-                        env=BUILD_ENV)
+                         "rlib", "--crate-name", cname, *ext, *libdir, str(crate_dir / "src" / "lib.rs"), "-o", str(rlib)],
+                        log=log, env=BUILD_ENV)
         if not rc_.check(f"{triple}.build_rlib", rc == 0, out.strip()[-600:]):
             continue
         U.run(["ar", "x", str(rlib)], cwd=tdir / "obj")
@@ -815,7 +835,7 @@ def cmd_audit(a) -> int:
         rc_.check(f"{triple}.objects_zero_trap_zero_panic", not v_obj and bool(objs),
                   f"{len(objs)} object(s), {stats.get('instructions', 0)} rows; " + "; ".join(f"{c}: {d}" for c, d in v_obj[:12]),
                   violations=len(v_obj))
-        image = build_image(rustc, triple, cname, rlib, Path(a.probe), "probe", "audit", tdir / "audit", log, rc_)
+        image = build_image(rustc, triple, cname, rlib, Path(a.probe), "probe", "audit", tdir / "audit", log, rc_, ext)
         if image is None:
             continue
         lstats, v_img = {}, []
@@ -859,7 +879,7 @@ def cmd_audit(a) -> int:
             elif not a.smoke:
                 rc_.check(f"{triple}.qemu_smoke", False, "--qemu requires --smoke <smoke.rs>")
             else:
-                smoke = build_image(rustc, triple, cname, rlib, Path(a.smoke), "smoke", "smoke", tdir / "smoke", log, rc_)
+                smoke = build_image(rustc, triple, cname, rlib, Path(a.smoke), "smoke", "smoke", tdir / "smoke", log, rc_, ext)
                 if smoke is not None:
                     argv = [*qemu, "-display", "none", "-monitor", "none", "-serial", "null",
                             "-semihosting-config", "enable=on,target=native", "-kernel", str(smoke)]
@@ -922,6 +942,7 @@ def main() -> int:
     au.add_argument("--qemu", action="store_true")
     au.add_argument("--stack-budget", type=int)
     au.add_argument("--rustc", default="rustc")
+    au.add_argument("--dep", action="append", default=[], help="<crate_name>=<path to src/lib.rs> (repeatable)")
     au.add_argument("--receipt")
     sc = sub.add_parser("scan", allow_abbrev=False)
     sc.add_argument("files", nargs="+")

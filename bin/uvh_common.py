@@ -410,6 +410,49 @@ def load_slice_manifest(path, repo_root=None) -> dict:
     return m
 
 
+CRATE_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+
+
+def parse_deps(values, own_crate=None) -> list:
+    """`--dep <crate_name>=<path to src/lib.rs>` (repeatable, used by check-oracle and check-target-elf)
+    -> [(crate_name, resolved src/lib.rs)] in declared order. Fails closed (UVH FAIL) on bad syntax,
+    a crate name outside [a-z_][a-z0-9_]*, a duplicate name or the audited crate's own name, a path
+    with a symlink component or that is not a regular `<crate>/src/lib.rs`, or a symlink anywhere in
+    the dependency crate tree (whose digest the receipts record)."""
+    deps, seen = [], set()
+    for v in values:
+        name, sep, src = str(v).partition("=")
+        if not sep or not src or not CRATE_NAME.fullmatch(name):
+            raise SystemExit(f"UVH FAIL: --dep must be <crate_name>=<path to src/lib.rs> with a crate name "
+                             f"matching {CRATE_NAME.pattern}: {v!r}")
+        if name in seen or name == own_crate:
+            raise SystemExit(f"UVH FAIL: --dep {name} is declared twice or names the audited crate itself")
+        p = Path(src)
+        if raw_path_has_symlink(p) is not None or p.is_symlink() or not p.is_file():
+            raise SystemExit(f"UVH FAIL: --dep {name}: {src} is not a regular file reached without symlinks")
+        p = p.resolve()
+        if p.name != "lib.rs" or p.parent.name != "src":
+            raise SystemExit(f"UVH FAIL: --dep {name}: {src} is not a crate's src/lib.rs")
+        tree_sha256(p.parent.parent)  # raises on any symlink inside the dependency crate
+        seen.add(name)
+        deps.append((name, p))
+    return deps
+
+
+def trusted_dep_args(manifest, vendor=None) -> list:
+    """verify_slice.sh arguments for a slice manifest's trusted_safety_deps: `--trusted-dep
+    <package>=<git_url>#<rev>` pairs for check-workspace-boundary, or, given the verified offline
+    vendor directory, `--dep <crate_name>=<vendor>/<package>/src/lib.rs` pairs in declared order for
+    check-oracle and check-target-elf."""
+    out = []
+    for d in load_slice_manifest(manifest)["trusted_safety_deps"]:
+        if vendor is None:
+            out += ["--trusted-dep", d["package"] + "=" + d["git_url"] + "#" + d["rev"]]
+        else:
+            out += ["--dep", d["package"].replace("-", "_") + "=" + str(Path(vendor) / d["package"] / "src" / "lib.rs")]
+    return out
+
+
 class Receipt:
     """Collects check results and publishes one atomic JSON receipt."""
 

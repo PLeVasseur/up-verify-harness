@@ -139,17 +139,26 @@ fi
 
 # 2. reviewed cross-repo safety dependencies, staged offline into the scratch copy's .cargo/
 NDEPS=$(python3 -IB -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("trusted_safety_deps", [])))' "$M")
-TRUSTED=()
+TRUSTED=() DEPARGS=()
+# dep_args [<vendor>]: uvh_common.trusted_dep_args, one argument per line. A failure here aborts the run
+# (never an empty argument list that silently drops the trusted dependencies).
+dep_args() { python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
+print("\n".join(U.trusted_dep_args(sys.argv[2], *sys.argv[3:])))' "$BIN" "$M" "$@"; }
 if [[ $NDEPS -gt 0 ]]; then
+  out=$(dep_args) || die "cannot build the --trusted-dep arguments from $MANIFEST"
+  mapfile -t TRUSTED <<< "$out"
   if [[ -z $DEPS ]]; then record offline_deps MISSING "$NDEPS trusted_safety_deps declared; --deps-root is required"
   else
     mkdir -p "$R/.cargo"
     run_stage offline_deps python3 -IB "$BIN/stage_offline_deps.py" stage --slice-manifest "$M" --repo-root "$REPO" \
       --deps-root "$DEPS" --vendor-dir "$SCRATCH/vendor" --cargo-home "$R/.cargo" --record "$SD/offline_deps.json"
+    # The oracle and ELF builds compile the verified vendor copies (declared order) and link them with
+    # --extern; only a successfully staged vendor directory is ever passed.
+    if [[ $(tail -1 "$STAGES" | cut -f1,2) == $'offline_deps\tPASS' ]]; then
+      out=$(dep_args "$SCRATCH/vendor") || die "cannot build the --dep arguments from $MANIFEST"
+      mapfile -t DEPARGS <<< "$out"
+    fi
   fi
-  mapfile -t TRUSTED < <(python3 -IB -c 'import json,sys
-for d in json.load(open(sys.argv[1]))["trusted_safety_deps"]:
-    print("--trusted-dep"); print(f"{d[\"package\"]}={d[\"git_url\"]}#{d[\"rev\"]}")' "$M")
 fi
 run_stage workspace_boundary python3 -IB "$BIN/check-workspace-boundary" --repo-root "$R" --profile "$PROFILE" \
   --repo-role "$ROLE" "${TRUSTED[@]}" --receipt "$SD/workspace_boundary.json"
@@ -214,7 +223,8 @@ elif has safety-core; then record proofs MISSING "safety-core requires check-pro
 else record proofs NOT_APPLICABLE "no safety-core workspace: nothing to extract (audited bindings are not Aeneas-extractable)"; fi
 if [[ -n $(mf oracle) && -n $SPEC ]]; then
   run_stage oracle python3 -IB "$BIN/check-oracle" --manifest "$R/$(mf oracle.manifest)" \
-    --crate-dir "$R/$(mf oracle.crate_dir)" --spec-checkout "$SPEC" --work "$SCRATCH/oracle" --receipt "$SD/oracle.json"
+    --crate-dir "$R/$(mf oracle.crate_dir)" --spec-checkout "$SPEC" --work "$SCRATCH/oracle" "${DEPARGS[@]}" \
+    --receipt "$SD/oracle.json"
 elif [[ -n $(mf oracle) ]]; then record oracle MISSING "check-oracle needs --spec-checkout (pinned spec origin)"
 elif has safety-core; then record oracle MISSING "safety-core requires check-oracle (G10 + A05 mutant); manifest declares none"
 else record oracle NOT_APPLICABLE "no safety-core operation to differentially test"; fi
@@ -226,7 +236,7 @@ if [[ -n $(mf elf) ]]; then
   [[ $(mf elf.crate_dir) == safety-bindings/* ]] && args+=(--audited-binding)
   run_stage target_elf python3 -IB "$BIN/check-target-elf" audit --crate-dir "$R/$(mf elf.crate_dir)" \
     --probe "$R/$(mf elf.probe)" --work "$SCRATCH/elf" --rustc "$(rustup run stable rustc --print sysroot)/bin/rustc" \
-    "${args[@]}" --receipt "$SD/target_elf.json"
+    "${args[@]}" "${DEPARGS[@]}" --receipt "$SD/target_elf.json"
 elif has safety-core || has safety-bindings; then record target_elf MISSING "safety workspaces require check-target-elf"
 else record target_elf NOT_APPLICABLE "no safety workspace ships an image"; fi
 if [[ -n $(mf tck_command) ]]; then

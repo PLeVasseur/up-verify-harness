@@ -140,7 +140,7 @@ def main() -> int:
             raise SystemExit(f"UVH FAIL: --trusted-dep must be <package>=https://github.com/PLeVasseur/<repo>#<rev>: {t}")
         trusted[name] = f"git+{url}?rev={rev}#{rev}"
     rc = U.Receipt("check-workspace-boundary", a.receipt, repo_root=str(root), profile=a.profile,
-                   repo_role=a.repo_role, repo_tree_sha256=U.tree_sha256(root))
+                   repo_role=a.repo_role, repo_tree_sha256=U.tree_sha256(root), trusted_deps=trusted)
     required, optional = PROFILE_WS[a.profile]
     present = {w for w in WORKSPACES if (root / w / "Cargo.toml").is_file()}
     rc.check("profile.required_workspaces", required <= present,

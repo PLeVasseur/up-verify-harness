@@ -35,7 +35,12 @@ required_branches{op:[labels]} (one non-empty list per op), rust_runner, lean_pr
 lean_stage[], mutant{patch, case, field} (all non-empty strings).
 
 Usage: check-oracle --manifest <oracle.json> --crate-dir <dir> --spec-checkout <dir> --work <dir>
-         [--rustc <rustc>] [--receipt <json>]
+         [--rustc <rustc>] [--dep <crate_name>=<src/lib.rs>]... [--receipt <json>]
+  --dep  a reviewed trusted safety dependency (verify_slice.sh passes the verified offline vendor copy
+         staged by stage_offline_deps.py; uvh_common.parse_deps validates it). Deps are compiled in
+         declared order with the same flags and -F unsafe_code, each seeing the earlier ones, and are
+         linked with --extern and -L dependency= into the crate, the runner and the mutant, so direct
+         and transitive imports resolve; their tree digests are recorded in the receipt.
 """
 from __future__ import annotations
 
@@ -224,14 +229,25 @@ def spec_origin(rc, spec, lean_dir: Path, exe: str) -> dict:
     return res
 
 
-def build_rust(rustc, crate_dir: Path, runner: Path, out: Path, log) -> tuple[int, str]:
+def crate_name(crate_dir: Path) -> str:
+    return re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
+
+
+def build_rust(rustc, crate_dir: Path, runner: Path, out: Path, log, deps=()) -> tuple[int, str]:
     out.mkdir(parents=True, exist_ok=True)
-    name = re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
-    rc, o = U.run([rustc, *FLAGS, "-F", "unsafe_code", "--crate-type", "rlib", "--crate-name", name,
+    name = crate_name(crate_dir)
+    ext, libdir = [], ["-L", f"dependency={out}"]
+    for dname, dsrc in deps:  # reviewed trusted safety deps, in declared order, each seeing the earlier ones
+        rc, o = U.run([rustc, *FLAGS, "-F", "unsafe_code", "--crate-type", "rlib", "--crate-name", dname, *ext, *libdir,
+                       dsrc, "-o", out / f"lib{dname}.rlib"], log=log)
+        if rc:
+            return rc, o
+        ext += ["--extern", f"{dname}={out / f'lib{dname}.rlib'}"]
+    rc, o = U.run([rustc, *FLAGS, "-F", "unsafe_code", "--crate-type", "rlib", "--crate-name", name, *ext, *libdir,
                    crate_dir / "src" / "lib.rs", "-o", out / f"lib{name}.rlib"], log=log)
     if rc:
         return rc, o
-    return U.run([rustc, *FLAGS, "--extern", f"{name}={out / f'lib{name}.rlib'}", "-L", out, runner,
+    return U.run([rustc, *FLAGS, "--extern", f"{name}={out / f'lib{name}.rlib'}", *ext, "-L", out, runner,
                   "-o", out / "runner"], log=log)
 
 
@@ -260,17 +276,20 @@ def main() -> int:
     ap.add_argument("--spec-checkout", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--rustc", default="rustc")
+    ap.add_argument("--dep", action="append", default=[], help="<crate_name>=<path to src/lib.rs> (repeatable)")
     ap.add_argument("--receipt")
     a = ap.parse_args()
     mpath = U.checked_path(a.manifest)
     base = mpath.parent
     m = U.load_json(mpath)
     crate = U.checked_path(a.crate_dir)
+    deps = U.parse_deps(a.dep, own_crate=crate_name(crate))
     work = U.fresh_work_dir(a.work, "oracle", base, crate, a.spec_checkout)
     log = work / "oracle.log"
     rc = U.Receipt("check-oracle", a.receipt, manifest_sha256=U.sha256_file(mpath), seed=str(m.get("seed")),
                    crate_dir=str(crate), crate_tree_sha256=U.tree_sha256(crate), spec_pin=U.spec_pin(),
-                   rustc=U.run([a.rustc, "-Vv"])[1].strip())
+                   rustc=U.run([a.rustc, "-Vv"])[1].strip(),
+                   deps={n: {"src": str(p), "crate_tree_sha256": U.tree_sha256(p.parent.parent)} for n, p in deps})
 
     def done() -> int:  # the gate: every required check present and PASS
         st = {c["id"]: c["status"] for c in rc.data["checks"]}
@@ -296,7 +315,7 @@ def main() -> int:
              f"{len(ids)} cases, seed {m['seed']}, sha256 {U.sha256_file(vfile)}; predicted case {mut['case']} "
              f"{'is' if mut['case'] in ids else 'is NOT'} a vector", vectors_sha256=U.sha256_file(vfile))
 
-    r, out = build_rust(a.rustc, crate, base / m["rust_runner"], work / "rust", log)
+    r, out = build_rust(a.rustc, crate, base / m["rust_runner"], work / "rust", log, deps)
     rust_bin = work / "rust" / "runner"
     rc.check("build.rust_runner", r == 0 and rust_bin.is_file(), out.strip()[-400:])
     r2, out2 = U.run(["lake", "--wfail", "build", m["lean_exe"]], cwd=lean_dir, env=U.base_env(), log=log, timeout=7200)
@@ -306,7 +325,7 @@ def main() -> int:
     mcrate = work / "mutant-crate"
     shutil.copytree(crate, mcrate, ignore=shutil.ignore_patterns("target"))
     pr, pout = U.run(["patch", "-p1", "--forward", "--batch", "-d", mcrate, "-i", base / mut["patch"]], log=log)
-    mr, mout = build_rust(a.rustc, mcrate, base / m["rust_runner"], work / "mutant", log) if pr == 0 else (pr, pout)
+    mr, mout = build_rust(a.rustc, mcrate, base / m["rust_runner"], work / "mutant", log, deps) if pr == 0 else (pr, pout)
     mut_bin = work / "mutant" / "runner"
     rc.check("a05.mutant_patch_applies_and_compiles", pr == 0 and mr == 0 and mut_bin.is_file(),
              (pout + mout).strip()[-400:])
