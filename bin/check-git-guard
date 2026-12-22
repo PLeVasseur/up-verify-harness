@@ -5,23 +5,28 @@
 # check-git-guard: fork-only push routing, provenance and commit-message guard.
 # (Evolved from R2b bin/check_fork_guard.sh.)
 #
-# Repository mode (--repo + --repo-role), driven by registry/ECOSYSTEM_REPO_REGISTRY.json:
+# Repository mode (--repo + --repo-role), driven by registry/ECOSYSTEM_REPO_REGISTRY.json (the
+# Track C0 B2-REGISTRY-PROJECTION, SHA-256 pinned below). STOP-1: the three parked write-forbidden
+# repositories (up-binding-core-rust, up-gateway-rust, up-transport-someip-rust) are rejected before
+# any registry lookup, even though the 18-entry projection still lists them.
 #   fork         remotes {origin, upstream}; origin = PLeVasseur/<repo>; upstream fetch =
 #                eclipse-uprotocol/<repo>, upstream push URL = DISABLED; commit1 parent = base.
 #   independent  remote {origin} = PLeVasseur/<repo>; branch proven-from-scratch.
 #   net-new      remote {origin} = PLeVasseur/<repo>; branch main; commit1 is the only root.
 #   All: Git top-level; full history; no url.*.pushInsteadOf; insteadOf only to PLeVasseur;
 #   no push refspecs/mirrors; push routing only to origin; no grafts or refs/replace.
-#   remote.origin.gh-resolved is OPTIONAL (a fresh clone is valid); gh-resolved on any other
-#   remote is rejected because it would route `gh` pull requests away from the fork.
-# Message rules (every commit in range, and --commit-msg-file before committing):
-#   exact `Signed-off-by: Pete LeVasseur <plevasseur@gmail.com>`; no other Signed-off-by;
-#   raw author and committer = Pete LeVasseur <plevasseur@gmail.com> (range mode);
-#   ZERO `Co-Authored-By:` lines (any case, anywhere in the message);
-#   the literal disclosures `PRODUCTION = NO-GO`, `SILICON_QUALIFICATION = NO-GO` and
-#   `ASIL-B = NO-GO` (the pinned registry commit1 is exempt); no `= GO` claim for any of them.
-# --receipt-file <json> checks a harness receipt keeps all three NO-GO values and
-#   PRODUCT_QUALIFICATION_PASS != true.
+#   remote.origin.gh-resolved is OPTIONAL (a fresh clone is valid) but, when set, must be exactly
+#   `base`; any other value (e.g. eclipse-uprotocol/<repo>) would retarget `gh pr create`. gh-resolved
+#   on any other remote is rejected.
+# Message rules (every commit in range, and --commit-msg-file before committing), on raw lines:
+#   the last non-empty line is exactly `Signed-off-by: Pete LeVasseur <plevasseur@gmail.com>` and it
+#   is the only line starting with Signed-off-by (any case/spacing); raw author and committer =
+#   Pete LeVasseur <plevasseur@gmail.com> (range mode); ZERO `Co-Authored-By:` lines (any case);
+#   the three exact lines `PRODUCTION = NO-GO`, `SILICON_QUALIFICATION = NO-GO`, `ASIL-B = NO-GO`
+#   (the pinned registry commit1 is exempt), and no other line assigning or claiming a value for
+#   PRODUCTION, SILICON_QUALIFICATION or ASIL-B / ASIL_B.
+# --receipt-file <json> checks a harness receipt keeps all three NO-GO values and, if present,
+#   PRODUCT_QUALIFICATION_PASS is the JSON value false.
 #
 # Usage: check-git-guard [--repo <path> --repo-role <role>] [--commit-msg-file <file>]...
 #                        [--receipt-file <json>]... [--receipt <out.json>]
@@ -37,7 +42,8 @@ SCRIPT=$1
 shift
 HARNESS_DIR=$(cd "$(dirname "$SCRIPT")/.." && pwd -P)
 readonly REGISTRY="$HARNESS_DIR/registry/ECOSYSTEM_REPO_REGISTRY.json"
-readonly REGISTRY_SHA256='60933b7780462f8e78b0f0e4680395cae75d1042b5de9fb4990a15194f8f8e99'
+readonly REGISTRY_SHA256='0de51d2e9b1a693ff06b3c70fb118cb18637f632e69c48cb7b594ac9784f0184'
+readonly PARKED_ROLES=' up-binding-core-rust up-gateway-rust up-transport-someip-rust '
 readonly SIGNER='Pete LeVasseur <plevasseur@gmail.com>'
 REPO="" ROLE="" OUT=""
 MSG_FILES=() RECEIPTS=() FAILS=() NOTES=()
@@ -59,27 +65,31 @@ done
 [[ -n $REPO || -n $ROLE || ${#MSG_FILES[@]} -gt 0 || ${#RECEIPTS[@]} -gt 0 ]] || die "nothing to check"
 [[ ( -n $REPO && -n $ROLE ) || ( -z $REPO && -z $ROLE ) ]] || die "--repo and --repo-role go together"
 
-# check_message <label> <exempt-disclosure 0|1>: message text on stdin.
+# check_message <label> <exempt-disclosure 0|1>: message text on stdin. Raw lines, no trailer
+# normalisation: `Signed-off-by:  Pete` (two spaces) or `PREPRODUCTION = NO-GO` do not match.
 check_message() {
-  local label=$1 exempt=$2 msg trailers line n_dco=0
+  local label=$1 exempt=$2 msg line last="" n_dco=0
   msg=$(cat)
-  if grep -qiE '^[[:space:]]*co-authored-by[[:space:]]*:' <<< "$msg"; then
-    fail "$label carries a Co-Authored-By: trailer (forbidden)"
-  fi
-  trailers=$(printf '%s\n' "$msg" | git interpret-trailers --parse --no-divider) || { fail "$label: trailer parse failed"; return; }
   while IFS= read -r line; do
-    [[ -n $line ]] || continue
-    if [[ ${line,,} == signed-off-by:* ]]; then
-      if [[ $line == "Signed-off-by: $SIGNER" ]]; then n_dco=$((n_dco + 1)); else fail "$label: foreign sign-off '$line'"; fi
+    [[ -n ${line//[[:space:]]/} ]] && last=$line
+    if [[ ${line,,} =~ ^[[:space:]]*co-authored-by[[:space:]]*: ]]; then
+      fail "$label carries a Co-Authored-By: trailer (forbidden)"
     fi
-  done <<< "$trailers"
-  [[ $n_dco -ge 1 ]] || fail "$label is missing exact DCO 'Signed-off-by: $SIGNER'"
-  if grep -qE '(PRODUCTION|SILICON_QUALIFICATION|ASIL-B)[[:space:]]*=[[:space:]]*GO\b' <<< "$msg"; then
-    fail "$label claims a GO readiness value (PRODUCTION, SILICON_QUALIFICATION and ASIL-B stay NO-GO)"
-  fi
+    if [[ ${line,,} =~ ^[[:space:]]*signed-off-by[[:space:]]*: ]]; then
+      if [[ $line == "Signed-off-by: $SIGNER" ]]; then n_dco=$((n_dco + 1)); else fail "$label: foreign or malformed sign-off '$line'"; fi
+    fi
+    case $line in
+      'PRODUCTION = NO-GO'|'SILICON_QUALIFICATION = NO-GO'|'ASIL-B = NO-GO') ;;
+      *) if [[ ${line^^} =~ (^|[^A-Z0-9_-])(PRODUCTION|SILICON_QUALIFICATION|ASIL[-_[:space:]]?B)[[:space:]]*(=|==|:|:=|IS)[[:space:]]*[A-Z-]*GO([^A-Z0-9_]|$) ]]; then
+           fail "$label: readiness line '$line' is not one of the exact NO-GO disclosures"
+         fi ;;
+    esac
+  done <<< "$msg"
+  [[ $n_dco -eq 1 && $last == "Signed-off-by: $SIGNER" ]] \
+    || fail "$label must end with exactly one exact DCO line 'Signed-off-by: $SIGNER' (found $n_dco)"
   if [[ $exempt == 0 ]]; then
     for k in PRODUCTION SILICON_QUALIFICATION ASIL-B; do
-      grep -qF "$k = NO-GO" <<< "$msg" || fail "$label lacks the literal disclosure '$k = NO-GO'"
+      grep -qxF "$k = NO-GO" <<< "$msg" || fail "$label lacks the exact disclosure line '$k = NO-GO'"
     done
   fi
 }
@@ -97,8 +107,8 @@ import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 r = d.get("readiness", {})
 bad = [k for k in ("PRODUCTION", "SILICON_QUALIFICATION", "ASIL-B") if r.get(k) != "NO-GO"]
-pq = d.get("PRODUCT_QUALIFICATION_PASS")
-if bad or pq is True:
+pq = d.get("PRODUCT_QUALIFICATION_PASS", False)
+if bad or pq is not False:
     sys.exit(f"readiness {r} / PRODUCT_QUALIFICATION_PASS={pq}")
 ' "$r" || fail "receipt $r does not keep PRODUCTION/SILICON_QUALIFICATION/ASIL-B = NO-GO"
 done
@@ -106,6 +116,7 @@ done
 SUMMARY="messages=${#MSG_FILES[@]} receipts=${#RECEIPTS[@]}"
 if [[ -n $REPO ]]; then
   [[ $ROLE =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid --repo-role"
+  [[ $PARKED_ROLES != *" $ROLE "* ]] || die "STOP-1: $ROLE is a parked write-forbidden repository (no writes, no guard pass)"
   [[ -f $REGISTRY && ! -L $REGISTRY ]] || die "missing pinned registry"
   echo "$REGISTRY_SHA256  $REGISTRY" | sha256sum --check --status || die "registry SHA-256 does not match the code pin"
   declare -A R=()
@@ -183,8 +194,8 @@ for rec in recs:
     if low.startswith("remote."):
         if low.endswith((".push", ".mirror")):
             sys.exit(f"push refspec or mirror forbidden: {key}")
-        if low.endswith(".gh-resolved") and low != "remote.origin.gh-resolved":
-            sys.exit(f"gh-resolved on a non-origin remote routes gh away from the fork: {key}={val!r}")
+        if low.endswith(".gh-resolved") and (low != "remote.origin.gh-resolved" or val != "base"):
+            sys.exit(f"gh-resolved may only be remote.origin.gh-resolved=base (unset is fine): {key}={val!r}")
         if low.endswith((".url", ".pushurl")) and "eclipse-uprotocol" in val.lower() \
                 and not (cls == "fork" and low == "remote.upstream.url"):
             sys.exit(f"eclipse-uprotocol URL not permitted here: {key}={val!r}")
@@ -228,12 +239,12 @@ import json, os, sys
 fails = [l for l in sys.stdin.read().splitlines() if l]
 out, status, summary = sys.argv[1], sys.argv[2], sys.argv[3]
 d = {"schema": "up-verify-harness-receipt-v2", "tool": "check-git-guard", "verdict": status,
-     "summary": summary, "failed_checks": fails,
+     "summary": summary, "failed_checks": fails, "registry_sha256": sys.argv[4], "PRODUCT_QUALIFICATION_PASS": False,
      "readiness": {"PRODUCTION": "NO-GO", "SILICON_QUALIFICATION": "NO-GO", "ASIL-B": "NO-GO"}}
 tmp = out + ".tmp"
 open(tmp, "w").write(json.dumps(d, indent=2) + "\n")
 os.replace(tmp, out)
-' "$OUT" "$STATUS" "$SUMMARY"
+' "$OUT" "$STATUS" "$SUMMARY" "$REGISTRY_SHA256"
 fi
 echo "CHECK-GIT-GUARD $STATUS: $SUMMARY failures=${#FAILS[@]} PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO"
 [[ $STATUS == PASS ]]
