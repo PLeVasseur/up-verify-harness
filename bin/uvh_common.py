@@ -13,12 +13,16 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent.parent
 READINESS = {"PRODUCTION": "NO-GO", "SILICON_QUALIFICATION": "NO-GO", "ASIL-B": "NO-GO"}
 DCO = "Signed-off-by: Pete LeVasseur <plevasseur@gmail.com>"
+# STOP-1: parked, write-forbidden repositories. They stay in the 18-entry registry projection but
+# no harness command may accept them as a repository role (also hard-coded in check-git-guard).
+PARKED_ROLES = ("up-binding-core-rust", "up-gateway-rust", "up-transport-someip-rust")
 _GITHUB_FORK = re.compile(r"https://github\.com/PLeVasseur/[A-Za-z0-9._-]+")
 
 
@@ -92,6 +96,49 @@ def overlaps(a: Path, b: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
+def fresh_work_dir(root, tool: str, *inputs) -> Path:
+    """A new private directory below `root` for one run. Nothing that already exists is removed,
+    and the work root may not overlap any input."""
+    root = Path(root).resolve()
+    for i in inputs:
+        if i is not None and overlaps(root, Path(i).resolve()):
+            raise SystemExit(f"UVH FAIL: --work {root} overlaps input {i}")
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"uvh-{tool}-", dir=root))
+
+
+def spec_pin() -> str:
+    return load_json(HARNESS / "registry" / "SPEC_PIN.json")["authoritative"]["commit"]
+
+
+def verify_spec_files(spec_checkout, root) -> dict:
+    """A02, shared by check-proofs and check-oracle: the up-spec-lean4 checkout is clean at the
+    SPEC_PIN commit, and `root/UPProtocol.lean` plus every `root/UPProtocol/**.lean` has the pinned
+    Git blob id. Returns {pin, head, dirty, verified: {module: blob}, bad: [...]}."""
+    pin, root = spec_pin(), Path(root)
+    res = {"pin": pin, "head": None, "dirty": None, "verified": {}, "bad": []}
+    try:
+        res["head"] = git_bytes(spec_checkout, "rev-parse", "HEAD").decode().strip()
+        res["dirty"] = bool(git_bytes(spec_checkout, "status", "--porcelain").strip())
+    except SystemExit as exc:
+        res["bad"].append(f"spec checkout unusable: {exc}")
+        return res
+    files = [root / "UPProtocol.lean"] if (root / "UPProtocol.lean").exists() else []
+    files += sorted((root / "UPProtocol").rglob("*.lean")) if (root / "UPProtocol").is_dir() else []
+    for f in files:
+        rel = f.relative_to(root).as_posix()
+        if f.is_symlink() or not f.is_file():
+            res["bad"].append(f"{rel}: not a regular file")
+            continue
+        r1, want = run(["git", "-C", spec_checkout, "rev-parse", "--verify", "--quiet", f"{pin}:{rel}"])
+        r2, have = run(["git", "hash-object", "--no-filters", f])
+        if r1 or r2 or want.strip() != have.strip():
+            res["bad"].append(f"{rel}: blob {have.strip()[:12]} != pinned {want.strip()[:40] or 'absent'}")
+        else:
+            res["verified"][rel[:-len(".lean")].replace("/", ".")] = have.strip()
+    return res
+
+
 def has_workspace_inheritance(doc) -> bool:
     if isinstance(doc, dict):
         return doc.get("workspace") is True or any(has_workspace_inheritance(v) for v in doc.values())
@@ -115,6 +162,8 @@ def load_registry() -> dict:
 
 
 def registry_repo(registry: dict, role: str) -> dict:
+    if role in PARKED_ROLES:
+        raise SystemExit(f"UVH FAIL: STOP-1: {role} is a parked write-forbidden repository")
     hits = [r for r in registry["repositories"] if r["repo_role"] == role]
     if len(hits) != 1:
         raise SystemExit(f"UVH FAIL: unknown repo role {role!r}")
@@ -133,7 +182,17 @@ def load_slice_manifest(path, repo_root=None) -> dict:
         raise SystemExit(f"UVH FAIL: {path}: profile must be one of {PROFILES}")
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", str(m.get("slice_id", ""))):
         raise SystemExit(f"UVH FAIL: {path}: invalid slice_id")
+    registry_repo(load_registry(), str(m.get("repo_role", "")))  # required; parked roles fail STOP-1
     m.setdefault("trusted_safety_deps", [])
+    for d in m["trusted_safety_deps"]:
+        if not (isinstance(d, dict) and all(isinstance(d.get(k), str) and d[k] for k in
+                                            ("package", "repo_role", "git_url", "rev", "subdir", "crate_tree_sha256"))
+                and re.fullmatch(r"[0-9a-f]{40}", d["rev"])):
+            raise SystemExit(f"UVH FAIL: {path}: malformed trusted_safety_deps entry {d!r}")
+    elf = m.get("elf")
+    if elf is not None and not (isinstance(elf, dict) and isinstance(elf.get("targets"), list) and elf["targets"]
+                                and all(isinstance(t, str) and t for t in elf["targets"])):
+        raise SystemExit(f"UVH FAIL: {path}: elf.targets must be a non-empty list of target triples")
     return m
 
 
@@ -143,7 +202,8 @@ class Receipt:
     def __init__(self, tool: str, out=None, **inputs):
         self.tool, self.out, self.started = tool, out, time.time()
         self.data = {"schema": "up-verify-harness-receipt-v2", "tool": tool, "inputs": inputs,
-                     "harness_sha256": harness_digest(), "checks": [], "readiness": dict(READINESS)}
+                     "harness_sha256": harness_digest(), "checks": [], "readiness": dict(READINESS),
+                     "PRODUCT_QUALIFICATION_PASS": False}
 
     def check(self, cid: str, ok, detail="", **extra) -> bool:
         status = ok if isinstance(ok, str) else ("PASS" if ok else "FAIL")
@@ -160,17 +220,20 @@ class Receipt:
     def failed(self) -> list:
         return [c["id"] for c in self.data["checks"] if c["status"] == "FAIL"]
 
-    def finish(self, **extra) -> int:
+    def finish(self, partial: bool = False, **extra) -> int:
+        """PASS needs at least one check and no FAIL. A focused (--only) run is never a PASS: it is
+        PARTIAL and exits 3, so no orchestrator can take it for a complete gate."""
         self.data.update(extra)
-        self.data["verdict"] = "FAIL" if self.failed or not self.data["checks"] else "PASS"
+        self.data["verdict"] = "FAIL" if self.failed or not self.data["checks"] else ("PARTIAL" if partial else "PASS")
         self.data["failed_checks"] = self.failed
         self.data["seconds"] = round(time.time() - self.started, 3)
         self.data["readiness"] = dict(READINESS)
+        self.data["PRODUCT_QUALIFICATION_PASS"] = False
         if self.out:
             atomic_write_text(self.out, json.dumps(self.data, indent=2, sort_keys=True) + "\n")
         print(f"{self.tool.upper()} {self.data['verdict']} checks={len(self.data['checks'])} "
               f"failed={len(self.failed)} PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO")
-        return 0 if self.data["verdict"] == "PASS" else 1
+        return {"PASS": 0, "PARTIAL": 3}.get(self.data["verdict"], 1)
 
 
 def run(cmd, cwd=None, env=None, log=None, timeout=None, stdin=None):
