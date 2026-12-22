@@ -30,7 +30,10 @@ BOTH the rlib objects and the linked image with llvm-objdump-21 / llvm-readelf-2
 * `.stack_sizes` + the call graph give a worst-case stack per root. Direct self-calls are edges
   (recursion), register-indirect calls and tail jumps (`blx/bx rN`, `blr/br xN`, `jalr`, `jr rN`,
   `call/jmp *`), calls or tail jumps to non-function addresses, and reachable functions with no
-  `.stack_sizes` record make the bound unknown and fail a declared --stack-budget. The only
+  `.stack_sizes` record make the bound unknown. ARM/Thumb condition suffixes and `.w`/`.n`
+  qualifiers are normalised first (`blne <self>` is recursion, `blxne r3`/`bxne r3` are indirect).
+  A bare-metal image fails on an unknown or cyclic bound whether or not --stack-budget is
+  declared; only the host image's bound is report-only. The only
   exception is the precompiled compiler-builtins memory family (memcpy, memset, memmove, memcmp,
   bcmp, __aeabi_mem*), whose frame is derived from its prologue only when every stack-pointer
   write is recognised (recorded in `frames_derived_from_prologue`).
@@ -101,6 +104,17 @@ MEM_BUILTIN = re.compile(r"^(memcpy|memset|memmove|memcmp|bcmp|__aeabi_mem\w+|co
 CALLS = {"x86_64": {"call", "callq"}, "arm": {"bl", "blx"}, "aarch64": {"bl", "blr"},
          "riscv": {"jal", "jalr", "call", "c.jal", "c.jalr"}}
 BRANCH = re.compile(r"^(j|b|call|bl|jal|c\.j|tail|cb|tb)")
+# ARM/Thumb transfers carry an optional condition code (A32, or Thumb inside an IT block) and an optional
+# .w/.n width qualifier; `blne`, `blxne r3`, `bxeq r0`, `bl.w` classify exactly like `bl`, `blx`, `bx`.
+# Alternation order plus backtracking keeps `bls`/`blt`/`ble`/`blo` as conditional `b`, never `bl`.
+ARM_COND_XFER = re.compile(r"^(blx|bx|bl|b)(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?(?:\.w|\.n)?$")
+
+
+def norm_mn(arch, mn: str) -> str:
+    """Transfer mnemonic with ARM condition suffix and width qualifier removed (other arches unchanged)."""
+    if arch == "arm" and (m := ARM_COND_XFER.match(mn)):
+        return m.group(1)
+    return mn
 FORBIDDEN_SYMBOL = re.compile(
     r"core::panicking::|core::panic::|rust_begin_unwind|rust_panic|_Unwind_|rust_eh_personality|"
     r"core::option::(?:unwrap|expect)_failed|core::result::unwrap_failed|core::slice::index::\w*fail|"
@@ -353,7 +367,7 @@ def classify_row(arch, r, where, v, stats, maps=()):
 
 def indirect_transfer(arch, r) -> bool:
     """Register-indirect call or tail jump (returns excluded)."""
-    mn, ops = r["mn"], r["ops"].replace(" ", "")
+    mn, ops = norm_mn(arch, r["mn"]), r["ops"].replace(" ", "")
     first = ops.split(",")[0]
     if arch == "x86_64":
         return mn in ("call", "callq", "jmp", "jmpq") and ops.startswith("*")
@@ -386,9 +400,10 @@ def call_graph(arch, sections, funcs):
                 indirect.setdefault(fn, []).append(r["text"])
                 continue
             tgt = dest(r, by_name)
-            is_call = r["mn"] in CALLS[arch] and not (arch == "riscv" and r["mn"] in ("jal", "jalr")
-                                                      and r["ops"].startswith(("zero", "x0")))
-            if not (is_call or BRANCH.match(r["mn"])):
+            mn = norm_mn(arch, r["mn"])
+            is_call = mn in CALLS[arch] and not (arch == "riscv" and mn in ("jal", "jalr")
+                                                 and r["ops"].startswith(("zero", "x0")))
+            if not (is_call or BRANCH.match(mn)):
                 continue
             if tgt is not None and tgt in starts and (is_call or starts[tgt] != fn):
                 edges.setdefault(fn, set()).add(starts[tgt])  # a call to self is recursion; a jump to self is a loop
@@ -711,13 +726,15 @@ def cmd_audit(a) -> int:
         bounds, cycles, unknown = stack_bound(edges, indirect, sizes, [entry], derived)
         rc_.check(f"{triple}.call_graph_no_recursion", not cycles, f"cycles: {cycles}")
         worst = bounds.get(entry)
-        detail = f"worst-case stack from {entry} = {worst} bytes; unknown: {unknown}"
+        detail = f"worst-case stack from {entry} = {worst} bytes; unknown: {unknown}; cycles: {cycles}"
         if a.stack_budget is not None and link == "bare":
             rc_.check(f"{triple}.stack_budget", not unknown and not cycles and worst is not None and worst <= a.stack_budget,
                       f"{detail}; budget {a.stack_budget}")
+        elif link == "bare":  # no budget declared: the bound must still be known and finite (fail closed)
+            rc_.check(f"{triple}.stack_bounded", not unknown and not cycles and worst is not None,
+                      detail + " (no --stack-budget declared)")
         else:
-            rc_.check(f"{triple}.stack_report", "WARN" if unknown else "PASS",
-                      detail + (" (host image: report only)" if link != "bare" else " (no --stack-budget declared)"))
+            rc_.check(f"{triple}.stack_report", "WARN" if unknown else "PASS", detail + " (host image: report only)")
         results[triple] = {"arch": arch, "image": str(image), "image_sha256": U.sha256_file(image),
                            "frames_derived_from_prologue": derived,
                            "worst_stack": worst, "stack_unknown": unknown, "objects": len(objs), **lstats}

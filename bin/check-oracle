@@ -20,8 +20,10 @@ The harness owns every step that decides credit:
             a divergence elsewhere earns no credit.
 * spec      A02 binding: the staged Lean project's UPProtocol modules must carry the pinned
             up-spec-lean4 blob ids (same verifier and SPEC_PIN as check-proofs), the project
-            declares no Lake `require`, and the executable's import closure reaches >= 1 verified
-            UPProtocol module and no unverified one.
+            declares no Lake `require`, it passes the same Lake redirect guard as check-proofs
+            (uvh_common.lake_redirects: no lakefile.lean, no srcDir anywhere, no other
+            lean_lib/lean_exe claiming UPProtocol*), and the import closure of the manifest's own
+            [[lean_exe]] root reaches >= 1 verified UPProtocol module and no unverified one.
 * gate      PASS only when every required check above ran and passed; an omitted, empty or
             malformed section (`"mutant": {}`, `false`, `[]`, `""`) fails closed.
 
@@ -181,19 +183,37 @@ def import_closure(root: Path, mod: str) -> tuple[set, set]:
     return seen - missing, missing
 
 
-def spec_origin(rc, spec, lean_dir: Path, exe_root: str) -> dict:
+def exe_root(lean_dir: Path, exe: str):
+    """Root module of the manifest's `lean_exe`, read from its unique [[lean_exe]] table, else None."""
+    import tomllib
+    try:
+        cfg = tomllib.loads((lean_dir / "lakefile.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    exes = cfg.get("lean_exe", [])
+    hits = [e for e in (exes if isinstance(exes, list) else []) if isinstance(e, dict) and e.get("name") == exe]
+    root = hits[0].get("root", exe) if len(hits) == 1 else None
+    return root if isinstance(root, str) and root else None
+
+
+def spec_origin(rc, spec, lean_dir: Path, exe: str) -> dict:
     res = U.verify_spec_files(spec, lean_dir)
+    redirects = U.lake_redirects(lean_dir)  # the same Lake binding as check-proofs A02
+    root = exe_root(lean_dir, exe)
+    if root is None:
+        redirects.append(f"no unique [[lean_exe]] name = {exe!r} with a module root in lakefile.toml")
     lake_text = "".join(f.read_text(encoding="utf-8") for f in lean_dir.glob("lakefile.*"))
     requires = bool(re.search(r"^\s*(\[\[require\]\]|require\s)", lake_text, re.M)) or \
         bool((lean_dir / "lake-manifest.json").is_file() and U.load_json(lean_dir / "lake-manifest.json").get("packages"))
-    found, missing = import_closure(lean_dir, exe_root)
+    found, missing = import_closure(lean_dir, root) if root else (set(), set())
     used = sorted(m for m in found | missing if m == "UPProtocol" or m.startswith("UPProtocol."))
     unverified = [m for m in used if m not in res["verified"]]
     ok = (res["head"] == res["pin"] and res["dirty"] is False and not res["bad"] and not requires
-          and bool(used) and not unverified and (lean_dir / "lakefile.toml").is_file())
+          and bool(used) and not unverified and not redirects)
     rc.check("spec.pinned_origin", ok,
              f"pin={res['pin']} head={res['head']} dirty={res['dirty']} verified={len(res['verified'])} "
-             f"imported={used} unverified={unverified} lake_require={requires}; " + "; ".join(res["bad"][:6]),
+             f"exe_root={root} imported={used} unverified={unverified} lake_require={requires} "
+             f"redirects={redirects}; " + "; ".join(res["bad"][:6]),
              spec_pin=res["pin"], spec_modules=res["verified"])
     return res
 
@@ -260,9 +280,7 @@ def main() -> int:
     shutil.copytree(base / m["lean_project"], lean_dir, ignore=shutil.ignore_patterns(".lake"))
     for extra in m.get("lean_stage", []):  # e.g. pinned spec sources copied in read-only by the caller
         shutil.copytree(base / extra, lean_dir / Path(extra).name, dirs_exist_ok=True)
-    root_mod = re.search(r'^\s*root\s*=\s*"([^"]+)"', (lean_dir / "lakefile.toml").read_text(encoding="utf-8"), re.M) \
-        if (lean_dir / "lakefile.toml").is_file() else None
-    spec_origin(rc, a.spec_checkout, lean_dir, root_mod.group(1) if root_mod else m["lean_exe"])
+    spec_origin(rc, a.spec_checkout, lean_dir, m["lean_exe"])
 
     vectors = generate(m)
     vfile = work / "vectors.txt"

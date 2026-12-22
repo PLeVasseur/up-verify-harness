@@ -190,7 +190,10 @@ def main() -> int:
             if pid not in members:
                 local = pkg["source"] is None
                 if w in ("safety-core", "safety-bindings"):
-                    ok = (name in trusted and pkg["source"] == trusted[name] and name != "up-core") or \
+                    # up-core is a member in up-rust itself; a downstream repository (wire, transport,
+                    # streamer) consumes it like any other reviewed trusted dependency from its pinned source.
+                    ok = (name in trusted and pkg["source"] == trusted[name]
+                          and (name != "up-core" or a.repo_role != "up-rust")) or \
                         (local and w == "safety-bindings" and mpath.is_relative_to((root / "safety-core").resolve()))
                     rc.check(f"{w}.dep.{name}", ok,
                              f"{w} admits only workspace members, safety-core path crates (bindings) and reviewed "

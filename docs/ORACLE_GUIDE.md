@@ -34,8 +34,10 @@ specification (`registry/SPEC_PIN.json`, `up-spec-lean4` `695061f8…`) over one
   diverge at the predicted case and field. A crash, duplicate, missing or empty row earns no credit.
 * Spec origin: `check-oracle --spec-checkout <up-spec-lean4>` verifies every staged `UPProtocol.lean` /
   `UPProtocol/**.lean` against the pinned Git blobs (the same verifier as `check-proofs` A02), rejects
-  a Lake `require`, and requires the executable's import closure to reach at least one verified
-  `UPProtocol` module and no unverified one.
+  a Lake `require`, applies the same Lake redirect guard as A02 (`uvh_common.lake_redirects`: only a
+  `lakefile.toml`, no `srcDir` anywhere, and only a bare `[[lean_lib]] name = "UPProtocol"` may own
+  `UPProtocol*`), and requires the import closure of the manifest's own `[[lean_exe]]` root to reach
+  at least one verified `UPProtocol` module and no unverified one.
 * Fail closed: an omitted, empty or mistyped section (`"mutant": {}`, `false`, `[]`, `""`) fails
   `manifest.schema`, and PASS needs `g10.all_required_checks_passed`, so a run that stops early
   never passes.

@@ -24,8 +24,10 @@ stage_lake_deps.py and check_lake_lockstep.py.)
                `import Lean`. Generated files are never text-grepped (`.admit` is a method name).
 5. A02         read-only up-spec-lean4: the checkout HEAD is the registry/SPEC_PIN.json commit,
                the root UPProtocol.lean (if staged) and every staged UPProtocol/** file has the
-               pinned Git blob id, the Lake config cannot redirect UPProtocol (lakefile.toml only,
-               no srcDir/roots/globs on it, no dependency package ships UPProtocol), and every
+               pinned Git blob id, the Lake config cannot redirect UPProtocol (shared
+               uvh_common.lake_redirects: lakefile.toml only, no srcDir on the package or any
+               lean_lib/lean_exe, only a bare `name = "UPProtocol"` lib may claim UPProtocol*
+               through its name/roots/globs/root, no dependency ships UPProtocol), and every
                loaded UPProtocol.* module is in that blob-verified set (shared with check-oracle).
 6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh` on the
                release root and the witness module; the build must not rewrite lake-manifest.json.
@@ -33,8 +35,8 @@ stage_lake_deps.py and check_lake_lockstep.py.)
                0 sorryAx / custom axioms in every transitive closure (local prefixes include the
                witness module, and every obligation/witness closure is walked explicitly),
                0 axiom/opaque/unsafe/partial declarations in local and spec modules.
-8. A01         per obligation {theorem, function, spec, witness}: `function` is a definition in a
-               generated module and `spec` a declaration in a blob-verified UPProtocol.Spec
+8. A01         per obligation {theorem, function, spec, witness}: `function` is a definition in the
+               byte-verified `<generated-dir>.Funs` module (nowhere else) and `spec` a declaration in a blob-verified UPProtocol.Spec
                module (function != spec); the STATEMENT mentions both; its conclusion is not
                `a = a`, `a <-> a` or `True`; the witness is a closed theorem whose proof term is
                the obligation applied to at least as many arguments as the obligation has binders
@@ -139,11 +141,11 @@ def checkObligation (env : Environment) (modOf : Name → Name) (thm fn spec wit
     let refs := t.type.getUsedConstants
     let anchors := refs.filter fun c => specPrefix.isPrefixOf (modOf c)
     let fnOk := match env.find? fn with
-      | some (.defnInfo _) => genPrefix.isPrefixOf (modOf fn)
+      | some (.defnInfo _) => modOf fn == genPrefix.str "Funs"
       | _ => false
     let n := binders env t.type
     let why : List String :=
-      (if fnOk then [] else [s!"function {{fn}} is not a definition in a generated {{genPrefix}} module"]) ++
+      (if fnOk then [] else [s!"function {{fn}} is not a definition in the byte-verified {{genPrefix}}.Funs module ({{modOf fn}})"]) ++
       (if refs.contains fn then [] else [s!"statement does not mention {{fn}}"]) ++
       (if spec == .anonymous then [s!"no declared spec anchor (candidates {{anchors.toList}})"]
        else if spec == fn then ["function and spec anchor are the same constant"]
@@ -349,26 +351,6 @@ def a03(rc, locks: list[Path], manifest: Path):
              lake_git_producers={str(k): sorted(v) for k, v in lake.items()})
 
 
-def lake_redirects(pdir: Path) -> list[str]:
-    """Ways a Lake build could load UPProtocol from somewhere other than the verified files."""
-    import tomllib
-    out = []
-    if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
-        return ["only a lakefile.toml (no lakefile.lean) is accepted, so the UPProtocol origin is reviewable"]
-    cfg = tomllib.loads((pdir / "lakefile.toml").read_text(encoding="utf-8"))
-    if cfg.get("srcDir", ".") not in (".", "./", ""):
-        out.append(f"package srcDir={cfg['srcDir']!r}")
-    for lib in cfg.get("lean_lib", []):
-        if lib.get("name") == "UPProtocol" and ({"srcDir", "roots", "globs"} & set(lib)):
-            out.append(f"lean_lib UPProtocol redirects its sources: {lib}")
-    man = pdir / "lake-manifest.json"
-    for pkg in U.load_json(man).get("packages", []) if man.is_file() else []:
-        d = (pdir / pkg["dir"]) if pkg.get("type") == "path" else pdir / ".lake" / "packages" / pkg.get("name", "")
-        if (d / "UPProtocol").exists() or (d / "UPProtocol.lean").exists():
-            out.append(f"dependency package {pkg.get('name')} ships UPProtocol sources")
-    return out
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(allow_abbrev=False)
     for opt in ("--crate-dir", "--proofs-dir", "--namespace", "--generated-dir", "--release-root", "--obligations",
@@ -454,7 +436,7 @@ def main() -> int:
         hits = []
         gen_dir = (proofs / a.generated_dir).resolve()
         for f in import_closure(proofs, sweep_mods):
-            if f.resolve().is_relative_to(gen_dir) and f.name in ("Types.lean", "Funs.lean"):
+            if f.resolve().parent == gen_dir and f.name in ("Types.lean", "Funs.lean"):
                 continue
             text = re.sub(r"/-.*?-/", lambda m: "\n" * m.group(0).count("\n"), f.read_text(encoding="utf-8"), flags=re.S)
             for n, line in enumerate(text.splitlines(), 1):
@@ -474,7 +456,7 @@ def main() -> int:
             r, out = U.run(["cp", "-a", Path(a.lean_packages).resolve(), lw / "proofs" / ".lake" / "packages"], log=log)
             rc.check("lean.stage_packages", r == 0, out.strip()[-200:])
         pdir = lw / "proofs"
-        redirects = lake_redirects(pdir)
+        redirects = U.lake_redirects(pdir)
         rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects))
         man_before = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
         r, out = U.run(["lake", "--no-cache", "--wfail", "build", *sweep_mods], cwd=pdir, env=U.base_env(), log=log,

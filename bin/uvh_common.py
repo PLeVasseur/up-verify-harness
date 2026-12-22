@@ -139,6 +139,69 @@ def verify_spec_files(spec_checkout, root) -> dict:
     return res
 
 
+_DEFAULT_DIR = (".", "./", "")
+
+
+def _claims_spec(pattern) -> bool:
+    """Whether a Lake module root or glob (`M`, `M.*`, `M.+`) can own `UPProtocol` or any
+    `UPProtocol.*` module (an empty/anonymous root or a bare wildcard owns everything)."""
+    base = re.sub(r"\.?[*+]$", "", str(pattern).replace("\u00ab", "").replace("\u00bb", "").strip())
+    return base == "" or base.split(".")[0] == "UPProtocol"
+
+
+def lake_redirects(pdir) -> list[str]:
+    """A02 Lake binding, shared by check-proofs and check-oracle: every way a Lake build of `pdir`
+    could compile UPProtocol* from files other than the blob-verified `pdir/UPProtocol{.lean,/**}`.
+    Only a lakefile.toml is accepted; no package, lean_lib or lean_exe may set a srcDir; every
+    lean_lib/lean_exe is inspected whatever its name, and the only entry whose name, roots, globs or
+    root may claim UPProtocol* is a bare `[[lean_lib]] name = "UPProtocol"` (no other keys); no
+    required path package or fetched dependency may ship UPProtocol sources. [] means bound."""
+    import tomllib
+    pdir = Path(pdir)
+    if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
+        return ["only a lakefile.toml (no lakefile.lean) is accepted, so the UPProtocol origin is reviewable"]
+    try:
+        cfg = tomllib.loads((pdir / "lakefile.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return [f"lakefile.toml is unreadable: {exc}"]
+    out = []
+    if str(cfg.get("srcDir", ".")) not in _DEFAULT_DIR:
+        out.append(f"package srcDir={cfg['srcDir']!r}")
+    for kind in ("lean_lib", "lean_exe"):
+        entries = cfg.get(kind, [])
+        for e in entries if isinstance(entries, list) else [entries]:
+            if not isinstance(e, dict) or not isinstance(e.get("name"), str):
+                out.append(f"{kind} entry is not a named table: {e!r}")
+                continue
+            if "srcDir" in e and str(e["srcDir"]) not in _DEFAULT_DIR:
+                out.append(f"{kind} {e['name']} redirects its sources: srcDir={e['srcDir']!r}")
+            if kind == "lean_lib":
+                roots = e.get("roots", [e["name"]])
+                globs = e.get("globs", roots)
+                pats = [*roots, *globs] if isinstance(roots, list) and isinstance(globs, list) else None
+            else:
+                pats = [e.get("root", e["name"])]
+            if pats is None or not all(isinstance(x, str) for x in pats):
+                out.append(f"{kind} {e['name']} has non-string roots/globs: {e!r}")
+                continue
+            claims = sorted({x for x in pats if _claims_spec(x)})
+            if claims and not (kind == "lean_lib" and e == {"name": "UPProtocol"}):
+                out.append(f"{kind} {e['name']} claims {claims} with {sorted(set(e) - {'name'}) or 'its name'}; "
+                           f"only a bare lean_lib UPProtocol may own UPProtocol*: {e!r}")
+    reqs = cfg.get("require", [])
+    for req in reqs if isinstance(reqs, list) else [reqs]:
+        if isinstance(req, dict) and isinstance(req.get("path"), str):
+            d = pdir / req["path"]
+            if (d / "UPProtocol").exists() or (d / "UPProtocol.lean").exists():
+                out.append(f"required path package {req.get('name')} ({req['path']}) ships UPProtocol sources")
+    man = pdir / "lake-manifest.json"
+    for pkg in load_json(man).get("packages", []) if man.is_file() else []:
+        d = (pdir / pkg["dir"]) if pkg.get("type") == "path" else pdir / ".lake" / "packages" / pkg.get("name", "")
+        if (d / "UPProtocol").exists() or (d / "UPProtocol.lean").exists():
+            out.append(f"dependency package {pkg.get('name')} ships UPProtocol sources")
+    return out
+
+
 def has_workspace_inheritance(doc) -> bool:
     if isinstance(doc, dict):
         return doc.get("workspace") is True or any(has_workspace_inheritance(v) for v in doc.values())
