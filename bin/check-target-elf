@@ -10,20 +10,30 @@ flags and the stack-size section, links a final image (bare-metal executable wit
 linker script, or a no_std cdylib on x86-64) whose entry drives the slice's probe, then scans
 BOTH the rlib objects and the linked image with llvm-objdump-21 / llvm-readelf-21:
 
-* every listing row is an instruction row (raw bytes + mnemonic), a data row inside a mapping
-  data region, a relocation row, or a label; a bytes-only row (PB-R4-1: a wrapped or malformed
-  continuation), `<unknown>`/`(bad)` bytes and address gaps fail closed;
+* every listing row is an instruction row (raw bytes + mnemonic), a data row inside a `$d`
+  mapping-symbol region, a relocation row, or a label; a bytes-only row (PB-R4-1: a wrapped or
+  malformed continuation), `<unknown>`/`(bad)` bytes, data outside a `$d` region and address
+  gaps fail closed;
 * every instruction is classified twice, from its encoding and from its mnemonic; traps
   (x86 ud0/ud1/ud2/int*/hlt/sys*, ARM udf/bkpt/svc/hlt, AArch64 udf/brk/hlt/svc/hvc/smc,
   RISC-V unimp/ebreak/ecall) and x86 div/idiv (#DE) are rejected;
 * function extents come from the symbol table (value + size). Bytes outside every function are
-  padding only if bounded (shorter than the next function's alignment, at most 64 bytes), x86
-  padding is int3/nop only, the preceding instruction is an unconditional terminator, no branch
-  targets it, and a function label follows at its end. Terminal padding with no following
-  label (PB-R4-2) and any int3 inside a function extent are rejected;
-* panic/unwind/std/alloc symbols and the soft 64/128-bit division builtins are rejected;
-* `.stack_sizes` + the direct call graph give a worst-case stack per root; recursion and
-  reachable indirect calls make the bound unknown and fail a declared --stack-budget.
+  padding only if bounded (shorter than the next function's alignment, at most 64 bytes), made of
+  the architecture's padding encodings only (x86 int3/nop; ARM, AArch64 and RISC-V nop; every
+  non-x86 padding row is also trap-classified), the preceding instruction is an unconditional
+  terminator (ARM `ldr`/`pop` only when they load pc), no branch targets it, and an observed
+  function label and instruction follow at its end. Terminal padding (PB-R4-2) and any int3
+  inside a function extent are rejected;
+* panic/unwind/std/alloc symbols and the soft division/modulo runtime helpers of every width
+  (32-bit `__aeabi_[u]idiv[mod]`, `__[u]{div,mod}si3`, 64/128-bit `__aeabi_[u]ldivmod`,
+  `__[u]{div,mod}{d,t}i3`, `__[u]divmod{s,d,t}i4`) are rejected, referenced or defined;
+* `.stack_sizes` + the call graph give a worst-case stack per root. Direct self-calls are edges
+  (recursion), register-indirect calls and tail jumps (`blx/bx rN`, `blr/br xN`, `jalr`, `jr rN`,
+  `call/jmp *`), calls or tail jumps to non-function addresses, and reachable functions with no
+  `.stack_sizes` record make the bound unknown and fail a declared --stack-budget. The only
+  exception is the precompiled compiler-builtins memory family (memcpy, memset, memmove, memcmp,
+  bcmp, __aeabi_mem*), whose frame is derived from its prologue only when every stack-pointer
+  write is recognised (recorded in `frames_derived_from_prologue`).
 
 `--qemu` links a separate smoke image (slice smoke.rs + harness semihosting runtime) and runs it
 under qemu-system-arm (Cortex-M7, mps2-an500) or qemu-system-riscv32 (virt). Those results are
@@ -33,9 +43,11 @@ image, hardware stack evidence and the safety case do not exist here).
 
 Usage:
   check-target-elf audit --crate-dir <dir> --probe <probe.rs> [--smoke <smoke.rs>] --work <dir>
-      [--target <triple>]... [--qemu] [--stack-budget <bytes>] [--rustc <rustc>] [--receipt <json>]
+      --target <triple>... [--qemu] [--stack-budget <bytes>] [--audited-binding] [--rustc <rustc>]
+      [--receipt <json>]
   check-target-elf scan <elf-or-object>... [--receipt <json>]
   check-target-elf scan-listing --arch <x86_64|arm|aarch64|riscv> --listing <file> --symbols <file>
+      [--linked] [--stack-root <fn> --stack-sizes <file of "name<TAB>bytes">] [--receipt <json>]
 """
 from __future__ import annotations
 
@@ -79,10 +91,13 @@ TRAP_MNEMONICS = {
 }
 UNCONDITIONAL = {
     "x86_64": re.compile(r"^(retq?|jmpq?|ud2)$"),
-    "arm": re.compile(r"^(bx|b|b\.w|b\.n|pop|pop\.w|ldm|ldmia\.w|ldr|ldr\.w)$"),
+    "arm": re.compile(r"^(bx|b|b\.w|b\.n|pop|pop\.w|ldm|ldmia|ldmia\.w|ldr|ldr\.w)$"),
     "aarch64": re.compile(r"^(ret|b|br)$"),
     "riscv": re.compile(r"^(ret|j|jr|tail|c\.j|c\.jr)$"),
 }
+PAD_OK = {"x86_64": re.compile(r"^(int3|nop[wl]?|data16|xchg)$"), "arm": re.compile(r"^nop(\.w|\.n)?$"),
+          "aarch64": re.compile(r"^nop$"), "riscv": re.compile(r"^(c\.)?nop$")}
+MEM_BUILTIN = re.compile(r"^(memcpy|memset|memmove|memcmp|bcmp|__aeabi_mem\w+|compiler_builtins::mem::\w+)$")
 CALLS = {"x86_64": {"call", "callq"}, "arm": {"bl", "blx"}, "aarch64": {"bl", "blr"},
          "riscv": {"jal", "jalr", "call", "c.jal", "c.jalr"}}
 BRANCH = re.compile(r"^(j|b|call|bl|jal|c\.j|tail|cb|tb)")
@@ -91,8 +106,7 @@ FORBIDDEN_SYMBOL = re.compile(
     r"core::option::(?:unwrap|expect)_failed|core::result::unwrap_failed|core::slice::index::\w*fail|"
     r"core::str::slice_error_fail|core::cell::panic_|panic_bounds_check|panic_const_|\bstd::|\balloc::|"
     r"__rust_alloc|__rust_dealloc|__rg_alloc")
-SOFT_DIVISION = re.compile(r"^(__aeabi_[u]?ldivmod|__[u]?(div|mod)[dt]i3|__[u]?divmod[dt]i4)$")
-X86_PAD = re.compile(r"^(int3|nop[wl]?|data16|xchg)$")
+SOFT_DIVISION = re.compile(r"^(__aeabi_u?(l?divmod|idiv|idivmod)|__u?(div|mod)[sdt]i3|__u?divmod[sdt]i4)$")
 LABEL = re.compile(r"^([0-9a-f]+) <(.+)>:$")
 ROW = re.compile(r"^\s*([0-9a-f]+):\s([0-9a-f]{2,8}(?: [0-9a-f]{2,8})*)\s*(?:\t(.*))?$")
 RELOC = re.compile(r"^\s+([0-9a-f]+):\s+(R_[A-Z0-9_]+)\s+(.*)$")
@@ -169,8 +183,9 @@ def dest(r, by_name):
 
 
 def parse_symbols(text: str):
-    """`llvm-objdump -t` -> {section: [(start, size, name)]} for FUNC symbols, plus all names."""
-    funcs, names = {}, []
+    """`llvm-objdump -t` -> ({section: [(start, size, name)]} for FUNC symbols, all names,
+    {section: sorted [(addr, is_data)]} from the `$d`/`$t`/`$a`/`$x` mapping symbols)."""
+    funcs, names, maps = {}, [], {}
     for line in text.splitlines():
         m = SYMROW.match(line)
         if not m:
@@ -178,9 +193,28 @@ def parse_symbols(text: str):
         value, flags, section, size, name = m.groups()
         name = re.sub(r"^\.(hidden|protected|internal) ", "", name.strip())
         names.append((section, name))
+        if mm := re.fullmatch(r"\$([dtax])(?:\.\S*)?", name):
+            maps.setdefault(section, []).append((int(value, 16), mm.group(1) == "d"))
         if "F" in flags and section != "*UND*":
             funcs.setdefault(section, []).append((int(value, 16), int(size, 16), name.strip()))
-    return funcs, names
+    return funcs, names, {k: sorted(v) for k, v in maps.items()}
+
+
+def in_data(maps: list, addr: int) -> bool:
+    last = [d for a, d in maps if a <= addr]
+    return bool(last) and last[-1]
+
+
+def arm_terminator(r) -> bool:
+    """Unconditional ARM transfer: b, bx lr, or a pop/ldm/ldr that writes pc (not `ldr r0, [pc]`)."""
+    mn, ops = r["mn"], r["ops"].replace(" ", "")
+    if mn in ("b", "b.w", "b.n"):
+        return True
+    if mn == "bx":
+        return ops == "lr"
+    if mn.startswith(("pop", "ldm")):
+        return bool(re.search(r"[{,]pc[},]", ops))
+    return mn in ("ldr", "ldr.w") and ops.split(",")[0] == "pc"
 
 
 def parse_listing(text: str, arch: str, v: list):
@@ -226,7 +260,7 @@ def parse_listing(text: str, arch: str, v: list):
 
 
 def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str, v: list, stats: dict):
-    funcs, names = parse_symbols(symtab)
+    funcs, names, maps = parse_symbols(symtab)
     sections = parse_listing(listing, arch, v)
     if linked and (not sections or not any(s["rows"] for s in sections.values())):
         v.append(("missing_disassembly", f"{name}: no instructions decoded"))
@@ -247,7 +281,7 @@ def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str,
             if fn is not None or not linked:
                 if fn is None and extents:
                     v.append(("unattributed_code", f"{name}:{sname}: {r['text']} outside every FUNC extent"))
-                classify_row(arch, r, f"{name}:{sname}", v, stats)
+                classify_row(arch, r, f"{name}:{sname}", v, stats, maps.get(sname, []))
                 i += 1
                 continue
             j = i  # maximal run of rows outside every function extent
@@ -258,21 +292,24 @@ def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str,
             prev = rows[i - 1] if i else None
             align = min(end & -end, 64) if end else 64
             why = None
+            if arch != "x86_64":  # non-x86 padding bytes are trap-classified like code
+                for x in run:
+                    classify_row(arch, x, f"{name}:{sname} (padding)", v, stats, maps.get(sname, []))
             if prev is None:
                 why = "padding opens a section (no preceding function)"
             elif nxt is None or nxt != end:
                 why = (f"terminal padding [{start:#x},{end:#x}) with no following function label (PB-R4-2)"
                        if nxt is None else f"padding ends at {end:#x} but the next function starts at {nxt:#x}")
-            elif not UNCONDITIONAL[arch].match(prev["mn"]) or (arch == "arm" and prev["mn"].startswith(("pop", "ldm", "ldr"))
-                                                               and "pc" not in prev["ops"]) \
-                    or (arch == "arm" and prev["mn"] == "bx" and prev["ops"].strip() != "lr"):
+            elif end not in sec["labels"] or j + 1 >= len(rows) or rows[j + 1]["addr"] != end:
+                why = f"no observed function label and instruction at {end:#x} (symbol table alone is not enough)"
+            elif not UNCONDITIONAL[arch].match(prev["mn"]) or (arch == "arm" and not arm_terminator(prev)):
                 why = f"padding follows non-terminator '{prev['mn']} {prev['ops']}' (fallthrough)"
             elif end - start >= align:
                 why = f"padding [{start:#x},{end:#x}) is not shorter than the {align}-byte alignment"
             elif any(start <= t < end for t in targets):
                 why = "a branch targets the padding"
-            elif arch == "x86_64" and any(not X86_PAD.match(x["mn"]) for x in run):
-                why = "x86 padding must be int3/nop only"
+            elif any(not PAD_OK[arch].match(x["mn"]) for x in run):
+                why = f"{arch} padding must be {PAD_OK[arch].pattern} only"
             if why:
                 for x in run:
                     v.append(("int3_in_code" if x["mn"] == "int3" else "unattributed_code",
@@ -286,7 +323,7 @@ def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str,
         if FORBIDDEN_SYMBOL.search(s):
             v.append(("forbidden_symbol", f"{name}: {s}"))
         if SOFT_DIVISION.match(s):
-            v.append(("soft_division_builtin", f"{name}: {s} (64/128-bit soft division)"))
+            v.append(("soft_division_builtin", f"{name}: {s} (soft division/modulo runtime helper)"))
     for sec in sections.values():
         for r in sec["rows"]:
             if m := ANNOT.search(r["ops"]):
@@ -295,10 +332,11 @@ def audit_listing(arch: str, listing: str, symtab: str, linked: bool, name: str,
     return sections, funcs
 
 
-def classify_row(arch, r, where, v, stats):
+def classify_row(arch, r, where, v, stats, maps=()):
     if r["mn"].startswith("."):
-        if arch == "x86_64":
-            v.append(("undecodable_instruction", f"{where}: {r['text']}"))
+        if arch == "x86_64" or not in_data(maps, r["addr"]):
+            v.append(("unmapped_data" if arch != "x86_64" else "undecodable_instruction",
+                      f"{where}: {r['text']} (data row outside a $d mapping-symbol region)"))
         stats["data_rows"] = stats.get("data_rows", 0) + 1
         return
     if r["mn"] in ("<unknown>", "(bad)"):
@@ -313,8 +351,23 @@ def classify_row(arch, r, where, v, stats):
         v.append(("trap_instruction", f"{where}: {r['text']}"))
 
 
+def indirect_transfer(arch, r) -> bool:
+    """Register-indirect call or tail jump (returns excluded)."""
+    mn, ops = r["mn"], r["ops"].replace(" ", "")
+    first = ops.split(",")[0]
+    if arch == "x86_64":
+        return mn in ("call", "callq", "jmp", "jmpq") and ops.startswith("*")
+    if arch == "arm":
+        return (mn in ("blx", "bx") and re.fullmatch(r"r\d+|ip|sl|fp|sb", ops) is not None) \
+            or (mn.startswith(("mov", "ldr", "add")) and first == "pc")
+    if arch == "aarch64":
+        return mn in ("blr", "br", "blraa", "blrab", "braa", "brab") or (mn == "ret" and ops not in ("", "x30"))
+    return (mn in ("jalr", "c.jalr") and "<" not in r["ops"]) or (mn in ("jr", "c.jr") and first != "ra")
+
+
 def call_graph(arch, sections, funcs):
-    """Direct call/tail-call edges and indirect-call sites per function (linked image)."""
+    """Call/tail-call edges per function, including direct self-calls (recursion), plus the sites that
+    make a bound unknown: register-indirect transfers and calls/jumps to non-function addresses."""
     starts = {f[0]: f[2] for fl in funcs.values() for f in fl}
     by_name = {}
     for fl in funcs.values():
@@ -324,22 +377,34 @@ def call_graph(arch, sections, funcs):
     for sname, sec in sections.items():
         ext = sorted(funcs.get(sname, []))
         for r in sec["rows"]:
-            fn = next((f[2] for f in ext if f[0] <= r["addr"] < f[0] + f[1]), None)
-            if fn is None:
+            f = next((f for f in ext if f[0] <= r["addr"] < f[0] + f[1]), None)
+            if f is None:
                 continue
+            fn = f[2]
             body.setdefault(fn, []).append(r)
+            if indirect_transfer(arch, r):
+                indirect.setdefault(fn, []).append(r["text"])
+                continue
             tgt = dest(r, by_name)
             is_call = r["mn"] in CALLS[arch] and not (arch == "riscv" and r["mn"] in ("jal", "jalr")
                                                       and r["ops"].startswith(("zero", "x0")))
-            if tgt is not None and tgt in starts and starts[tgt] != fn and (is_call or BRANCH.match(r["mn"])):
-                edges.setdefault(fn, set()).add(starts[tgt])
-            elif is_call and tgt is None:
-                indirect.setdefault(fn, []).append(r["text"])
+            if not (is_call or BRANCH.match(r["mn"])):
+                continue
+            if tgt is not None and tgt in starts and (is_call or starts[tgt] != fn):
+                edges.setdefault(fn, set()).add(starts[tgt])  # a call to self is recursion; a jump to self is a loop
+            elif is_call or (tgt is not None and not f[0] <= tgt < f[0] + f[1]):
+                indirect.setdefault(fn, []).append(r["text"])  # unresolved call, or a jump out of fn not to a function
     return edges, indirect, body
 
 
+SP_WRITE = {"arm": re.compile(r"^(sub|add|mov|movs|ldr|ldm|pop|vpop|str|stm|push|vpush)\S*$"),
+            "aarch64": re.compile(r"^(sub|add|mov|stp|str|ldp|ldr)$"), "riscv": re.compile(r"^(c\.)?(addi|addi16sp|mv|add|sub)$"),
+            "x86_64": re.compile(r"^(push|pushq|pop|popq|sub|subq|add|addq|mov|movq|lea|leaq|and|andq)$")}
+
+
 def leaf_frame(arch, rows):
-    """Own-frame bound from stack-pointer adjustments, for functions without .stack_sizes."""
+    """Own-frame bound from stack-pointer decrements, or None when any stack-pointer write is not one of
+    the recognised forms (that frame is then unknown)."""
     total = 0
     for r in rows:
         mn, ops = r["mn"], r["ops"].replace(" ", "")
@@ -348,9 +413,11 @@ def leaf_frame(arch, rows):
                 lo, _, hi = reg.partition("-")
                 n = int(hi[1:]) - int(lo[1:]) + 1 if hi else 1
                 total += n * (8 if reg.startswith("d") else 4)
+        elif arch == "arm" and mn.startswith("str") and (m := re.search(r"\[sp,#-(\w+)\]!$", ops)):
+            total += int(m.group(1), 0)
         elif arch in ("arm", "aarch64") and mn.startswith("sub") and (m := re.match(r"sp,(?:sp,)?#(\w+)$", ops)):
             total += int(m.group(1), 0)
-        elif arch == "aarch64" and mn == "stp" and (m := re.search(r"\[sp,#-(\w+)\]!", ops)):
+        elif arch == "aarch64" and mn in ("stp", "str") and (m := re.search(r"\[sp,#-(\w+)\]!$", ops)):
             total += int(m.group(1), 0)
         elif arch == "riscv" and mn in ("addi", "c.addi16sp", "c.addi") and (m := re.match(r"sp,(?:sp,)?-(\w+)$", ops)):
             total += int(m.group(1), 0)
@@ -358,7 +425,30 @@ def leaf_frame(arch, rows):
             total += 8
         elif arch == "x86_64" and mn in ("sub", "subq") and (m := re.match(r"\$(\w+),%rsp$", ops)):
             total += int(m.group(1), 0)
+        elif SP_WRITE[arch].match(mn) and writes_sp(arch, mn, ops) and not releases_sp(arch, mn, ops):
+            return None
     return total
+
+
+def writes_sp(arch, mn, ops) -> bool:
+    if arch == "x86_64":
+        return ops.endswith(("%rsp", "%esp")) or mn.startswith(("push", "pop"))
+    first = ops.split(",")[0]
+    return first in ("sp", "sp!") or "sp!" in ops or bool(re.search(r"\[sp(,[^\]]*)?\]!|\[sp\],#", ops)) \
+        or (arch == "arm" and mn.startswith(("push", "pop", "vpush", "vpop")))
+
+
+def releases_sp(arch, mn, ops) -> bool:
+    """Stack-pointer increments (epilogues) never enlarge the frame."""
+    if arch == "x86_64":
+        return mn.startswith("pop") or bool(re.match(r"add[q]?\$\w+,%rsp$", mn + ops))
+    if arch == "arm" and mn.startswith(("pop", "vpop", "ldm")):
+        return True
+    if mn.startswith(("ldr", "ldp")) and re.search(r"\[sp\],#\w+$", ops):
+        return True
+    if arch == "riscv":
+        return bool(re.match(r"sp,(sp,)?\d", ops)) and mn.endswith(("addi", "addi16sp"))
+    return mn.startswith("add") and bool(re.match(r"sp,(sp,)?#\w+$", ops))
 
 
 def stack_bound(edges, indirect, sizes, roots, derived=None):
@@ -372,9 +462,9 @@ def stack_bound(edges, indirect, sizes, roots, derived=None):
         if f in memo:
             return memo[f]
         if f not in sizes:
-            unknown.add(f)
+            unknown.add(f"{f} (no .stack_sizes record)")
         if f in indirect:
-            unknown.add(f"{f} (indirect call)")
+            unknown.add(f"{f} (indirect or unresolved transfer)")
         best = 0
         for c in sorted(edges.get(f, ())):
             sub = walk(c, path + [f])
@@ -385,14 +475,32 @@ def stack_bound(edges, indirect, sizes, roots, derived=None):
     return {r: walk(r, []) for r in roots}, sorted(cycles), sorted(unknown)
 
 
-def read_stack_sizes(elf: Path, log) -> dict:
+def split_names(text: str) -> list[str]:
+    """Split a readelf `--stack-sizes` function list at commas outside <>, (), [] (generic names)."""
+    out, depth, cur = [], 0, ""
+    for i, ch in enumerate(text):
+        if ch in "<([":
+            depth += 1
+        elif ch in ")]" or (ch == ">" and text[i - 1:i] != "-"):
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    return [x for x in out + [cur.strip()] if x]
+
+
+def read_stack_sizes(elf: Path, log) -> dict | None:
     rc, out = U.run([READELF, "--stack-sizes", "--demangle", str(elf)], log=log)
+    if rc:
+        return None
     sizes = {}
     for line in out.splitlines():
         m = re.match(r"^\s+(\d+)\s+(.+)$", line)
         if m:
-            for name in m.group(2).split(", "):
-                sizes[name.strip()] = int(m.group(1))
+            for name in split_names(m.group(2)):
+                sizes[name] = max(sizes.get(name, 0), int(m.group(1)))  # collisions keep the larger frame
     return sizes
 
 
@@ -522,31 +630,47 @@ def build_image(rustc, triple, crate, rlib, module_src, module, kind, out_dir, l
 BUILD_ENV = U.base_env(RUSTC_BOOTSTRAP=1)
 
 
+def first_line(argv) -> str:
+    rc, out = U.run(argv)
+    return out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else f"unavailable (exit {rc})"
+
+
 def cmd_audit(a) -> int:
     rc_ = U.Receipt("check-target-elf", a.receipt, crate_dir=a.crate_dir, probe=a.probe, smoke=a.smoke,
-                    targets=a.target, stack_budget=a.stack_budget)
+                    targets=a.target, stack_budget=a.stack_budget, audited_binding=a.audited_binding)
     crate_dir = U.checked_path(a.crate_dir)
-    work = Path(a.work).resolve()
-    work.mkdir(parents=True, exist_ok=True)
+    work = U.fresh_work_dir(a.work, "elf", crate_dir)
     rustc = a.rustc
     cname = re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
+    rc_.data["inputs"]["crate_dir"] = str(crate_dir)
     rc_.data["inputs"]["crate_tree_sha256"] = U.tree_sha256(crate_dir)
     rc_.data["inputs"]["probe_sha256"] = U.sha256_file(a.probe)
-    rc_.data["toolchain"] = {"rustc": U.run([rustc, "-Vv"])[1].strip(), "objdump": U.run([OBJDUMP, "--version"])[1].split("\n")[1:2],
-                             "stack_sizes_flag": " ".join(STACK_FLAG) + " (RUSTC_BOOTSTRAP=1, scoped to ELF builds)", "profile": " ".join(PROFILE)}
+    pins = U.load_json(U.HARNESS / "registry" / "TOOLCHAIN_PINS.json")
+    objdump_v = first_line([OBJDUMP, "--version"])
+    rc_.data["toolchain"] = {"rustc": U.run([rustc, "-Vv"])[1].strip(), "objdump": objdump_v,
+                             "readelf": first_line([READELF, "--version"]),
+                             "stack_sizes_flag": " ".join(STACK_FLAG) + " (RUSTC_BOOTSTRAP=1, scoped to ELF builds)",
+                             "profile": " ".join(PROFILE), "crate_lint": "-F unsafe_code" if not a.audited_binding else
+                             "audited-binding: unsafe_code not forbidden for this crate"}
+    rc_.check("toolchain.llvm_pin", f"LLVM version {pins['llvm_tools']['major']}." in objdump_v, f"{OBJDUMP}: {objdump_v}")
+    if a.qemu:
+        qv = {q: first_line([q, "--version"]) for q in pins["qemu"]["systems"]}
+        rc_.data["toolchain"]["qemu"] = qv
+        rc_.check("toolchain.qemu_pin", all(f"version {pins['qemu']['version']} " in v for v in qv.values()),
+                  f"pinned QEMU {pins['qemu']['version']}: {qv}")
     results = {}
     for triple in a.target:
         if triple not in TARGETS:
             rc_.check(f"{triple}.supported", False, f"unclaimed target; supported: {sorted(TARGETS)}")
             continue
         arch, link, *_rest, qemu = TARGETS[triple]
-        tdir = work / triple
-        shutil.rmtree(tdir, ignore_errors=True)
+        tdir = work / triple  # work is a fresh private directory: no stale objects or images can survive
         (tdir / "obj").mkdir(parents=True)
         log = tdir / "build.log"
         rlib = tdir / f"lib{cname}.rlib"
-        rc, out = U.run([rustc, *PROFILE, "--target", triple, *STACK_FLAG, "-D", "warnings", "--crate-type", "rlib",
-                         "--crate-name", cname, str(crate_dir / "src" / "lib.rs"), "-o", str(rlib)], log=log,
+        lint = [] if a.audited_binding else ["-F", "unsafe_code"]
+        rc, out = U.run([rustc, *PROFILE, "--target", triple, *STACK_FLAG, "-D", "warnings", *lint, "--crate-type",
+                         "rlib", "--crate-name", cname, str(crate_dir / "src" / "lib.rs"), "-o", str(rlib)], log=log,
                         env=BUILD_ENV)
         if not rc_.check(f"{triple}.build_rlib", rc == 0, out.strip()[-600:]):
             continue
@@ -575,12 +699,16 @@ def cmd_audit(a) -> int:
                   violations=len(v_img))
         rc_.check(f"{triple}.linked_image_undefined_symbols", not bad_undef, f"undefined: {undef}")
         sizes = read_stack_sizes(image, log)
+        rc_.check(f"{triple}.stack_sizes_section", bool(sizes), f"{len(sizes or {})} functions with .stack_sizes "
+                  f"records{'' if sizes is not None else ' (llvm-readelf failed)'}")
+        sizes = sizes or {}
         edges, indirect, body = call_graph(arch, sections or {}, funcs or {})
-        derived = {f: leaf_frame(arch, rows) for f, rows in body.items()
-                   if f not in sizes and f not in indirect}  # own frame; direct callees still summed
+        # Only the precompiled compiler-builtins memory family may lack a record; its frame is derived from
+        # the prologue when every stack-pointer write is recognised. Any other missing frame stays unknown.
+        derived = {f: fr for f, rows in body.items() if f not in sizes and f not in indirect and MEM_BUILTIN.match(f)
+                   and (fr := leaf_frame(arch, rows)) is not None}
         entry = "_start" if link == "bare" else "uvh_entry"
         bounds, cycles, unknown = stack_bound(edges, indirect, sizes, [entry], derived)
-        rc_.check(f"{triple}.stack_sizes_section", bool(sizes), f"{len(sizes)} functions with .stack_sizes records")
         rc_.check(f"{triple}.call_graph_no_recursion", not cycles, f"cycles: {cycles}")
         worst = bounds.get(entry)
         detail = f"worst-case stack from {entry} = {worst} bytes; unknown: {unknown}"
@@ -635,8 +763,17 @@ def cmd_scan(a) -> int:
 def cmd_scan_listing(a) -> int:
     rc_ = U.Receipt("check-target-elf", a.receipt, listing=a.listing)
     stats, v = {}, []
-    audit_listing(a.arch, Path(a.listing).read_text(), Path(a.symbols).read_text(), a.linked, Path(a.listing).name, v, stats)
+    sections, funcs = audit_listing(a.arch, Path(a.listing).read_text(), Path(a.symbols).read_text(), a.linked,
+                                    Path(a.listing).name, v, stats)
     rc_.check("scan_listing", not v, "; ".join(f"{c}: {d}" for c, d in v[:12]), classes=sorted({c for c, _ in v}))
+    if a.stack_root:  # the same call-graph / stack-bound path as `audit`, on a given listing
+        sizes = {n: int(b) for n, _, b in (l.rpartition("\t") for l in Path(a.stack_sizes).read_text().splitlines() if l)}
+        edges, indirect, body = call_graph(a.arch, sections, funcs)
+        derived = {f: fr for f, rows in body.items() if f not in sizes and f not in indirect and MEM_BUILTIN.match(f)
+                   and (fr := leaf_frame(a.arch, rows)) is not None}
+        bounds, cycles, unknown = stack_bound(edges, indirect, sizes, [a.stack_root], derived)
+        rc_.check("stack_bound", not cycles and not unknown and bounds.get(a.stack_root) is not None,
+                  f"worst={bounds.get(a.stack_root)} cycles={cycles} unknown={unknown} derived={derived}")
     return rc_.finish(HOST_VERIFICATION_PASS=not rc_.failed, PRODUCT_QUALIFICATION_PASS=False)
 
 
@@ -648,7 +785,8 @@ def main() -> int:
     au.add_argument("--probe", required=True)
     au.add_argument("--smoke")
     au.add_argument("--work", required=True)
-    au.add_argument("--target", action="append", default=None)
+    au.add_argument("--target", action="append", required=True)
+    au.add_argument("--audited-binding", action="store_true", help="crate is an audited binding: no -F unsafe_code")
     au.add_argument("--qemu", action="store_true")
     au.add_argument("--stack-budget", type=int)
     au.add_argument("--rustc", default="rustc")
@@ -661,10 +799,11 @@ def main() -> int:
     sl.add_argument("--listing", required=True)
     sl.add_argument("--symbols", required=True)
     sl.add_argument("--linked", action="store_true")
+    sl.add_argument("--stack-root")
+    sl.add_argument("--stack-sizes")
     sl.add_argument("--receipt")
     a = ap.parse_args()
     if a.cmd == "audit":
-        a.target = a.target or ["x86_64-unknown-linux-gnu"]
         return cmd_audit(a)
     return cmd_scan(a) if a.cmd == "scan" else cmd_scan_listing(a)
 
