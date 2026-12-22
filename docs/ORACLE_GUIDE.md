@@ -34,10 +34,19 @@ specification (`registry/SPEC_PIN.json`, `up-spec-lean4` `695061f8…`) over one
   diverge at the predicted case and field. A crash, duplicate, missing or empty row earns no credit.
 * Spec origin: `check-oracle --spec-checkout <up-spec-lean4>` verifies every staged `UPProtocol.lean` /
   `UPProtocol/**.lean` against the pinned Git blobs (the same verifier as `check-proofs` A02), rejects
-  a Lake `require`, applies the same Lake redirect guard as A02 (`uvh_common.lake_redirects`: only a
-  `lakefile.toml`, no `srcDir` anywhere, and only a bare `[[lean_lib]] name = "UPProtocol"` may own
-  `UPProtocol*`), and requires the import closure of the manifest's own `[[lean_exe]]` root to reach
-  at least one verified `UPProtocol` module and no unverified one.
+  a Lake `require` in any TOML spelling (`[[require]]`, `[[ require ]]`, `require = [...]`,
+  `"require" = [...]`, read from the parsed `lakefile.toml`), applies the same Lake redirect guard as
+  A02 (`uvh_common.lake_redirects`: only a `lakefile.toml`, exactly one bare `[[lean_lib]] name =
+  "UPProtocol"` which alone may own `UPProtocol*`, no `srcDir` anywhere, no dependency shipping
+  anything named `UPProtocol`), and requires the import closure of the manifest's own `[[lean_exe]]`
+  root to reach at least one verified `UPProtocol` module and no unverified one. Imports are read
+  from each module's header with a comment-aware lexer (nested `/- -/`, `--`, one module per
+  `import`), so a commented-out `import` or one inside a string never counts.
+* Trusted safety dependencies: `--dep <crate_name>=<path>/src/lib.rs` (repeatable; `verify_slice.sh`
+  passes the verified offline vendor copy of each declared `trusted_safety_deps` entry) is compiled in
+  declared order with `-F unsafe_code` and linked into the crate, the runner and the mutant, so both
+  direct and transitive imports resolve. A bad name, a duplicate, a symlink or a path that is not a
+  crate's `src/lib.rs` fails closed; each dependency's tree digest is recorded in the receipt.
 * Fail closed: an omitted, empty or mistyped section (`"mutant": {}`, `false`, `[]`, `""`) fails
   `manifest.schema`, and PASS needs `g10.all_required_checks_passed`, so a run that stops early
   never passes.
