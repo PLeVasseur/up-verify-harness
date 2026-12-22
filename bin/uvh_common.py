@@ -979,6 +979,8 @@ def load_slice_manifest(path, repo_root=None) -> dict:
     if elf is not None and not (isinstance(elf.get("targets"), list) and elf["targets"]
                                 and all(isinstance(t, str) and t for t in elf["targets"])):
         raise SystemExit(f"UVH FAIL: {path}: elf.targets must be a non-empty list of target triples")
+    if elf is not None and not isinstance(elf.get("qemu", False), bool):  # "false" / "true" / 1 / null
+        raise SystemExit(f"UVH FAIL: {path}: elf.qemu must be true or false (a JSON boolean): {elf['qemu']!r}")
     return m
 
 
