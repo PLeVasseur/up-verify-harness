@@ -11,13 +11,14 @@
 #                                       harness if it is a Git checkout)
 #                       UVH_TOOLCHAIN   up-rust-proven/.toolchain-cache (Charon/Aeneas)
 #                       UVH_SPEC        read-only up-spec-lean4 checkout at registry/SPEC_PIN.json
+#                       UVH_RO_STORE    read-only toolchain store made by bin/prepare-ro-cache (never written)
 #                       UVH_FORK_REPO   local up-rust checkout on proven-from-scratch (read-only; cloned)
 # Run pinned: taskset -c 8,9 env LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2 tests/run_negative_controls.sh
 set -uo pipefail
 H=$(cd "$(dirname "$0")/.." && pwd -P)
 B=$H/bin
 SCRATCH=$(mktemp -d "${TMPDIR:-/var/tmp}/uvh-nc.XXXXXXXX")
-trap 'rm -rf "$SCRATCH"' EXIT
+trap 'chmod -R u+w "$SCRATCH"; rm -rf "$SCRATCH"' EXIT  # some fixtures are read-only trees
 export PYTHONDONTWRITEBYTECODE=1 TMPDIR=$SCRATCH
 RUSTC=$(rustup run stable rustc --print sysroot)/bin/rustc
 SPEC=${UVH_SPEC:-/nonexistent}
@@ -235,7 +236,7 @@ echo "## check-proofs"
 TCD=${UVH_TOOLCHAIN:-}
 proofs() {  # proofs <name> <crate> <proofs-dir> <obligations> <only> [extra...]
   local n=$1 crate=$2 pd=$3 ob=$4 only=$5; shift 5
-  rm -rf "$SCRATCH/pw"  # scratch hygiene: no case reads an earlier work dir (keeps the suite's /var/tmp peak low)
+  [[ ! -e pw ]] || chmod -R u+w pw; rm -rf "$SCRATCH/pw"  # scratch hygiene: no case reads an earlier work dir (keeps the suite's /var/tmp peak low)
   run "$n" python3 -IB "$B/check-proofs" --crate-dir "$crate" --proofs-dir "$pd" --namespace Gen --generated-dir Gen \
     --release-root Proofs --obligations "$ob" --spec-checkout "$SPEC" --work "$SCRATCH/pw" \
     --aeneas-dir "${AENEAS_DIR:-${TCD:+$TCD/tc/aeneas}}" --only "$only" --receipt "$n.json" "$@"
@@ -2548,6 +2549,279 @@ DW="shell.msrv_1_88=NOT_APPLICABLE"
 [[ $(table7 dual-workspace up-streamer-rust 0 "safety-core shell" $DW) == True* ]] || flunk "another role needs no up-rust facade"
 verdict "R7-V9 shell.up-rust.forbid_unsafe_rustc is a required stage of an up-rust slice with a shell/"
 
+# --- v1.0.1 ---
+echo "## v1.0.1"
+# As above, every label bundles its negatives with a passing twin, so it fails as a whole on the v1.0.0 bin/.
+STORE=${UVH_RO_STORE:-/nonexistent}  # made by bin/prepare-ro-cache
+[[ -d $STORE ]] || bad "V101 needs UVH_RO_STORE"
+
+# Relocatable listings: every section starts at offset 0. In .text.a, f calls g at offset 5.
+python3 -IB - <<'PY'
+def text(name, *funcs):
+    out = f"\nDisassembly of section {name}:\n"
+    for start, fn, rows in funcs:
+        out += f"\n{start:016x} <{fn}>:\n"
+        for raw, asm, *reloc in rows:
+            out += f"{start:8x}: {raw:<18}\t{asm}\n" + "".join(f"\t\t{start + 1:016x}:  {x}\n" for x in reloc)
+            start += len(raw.split())
+    return out
+def syms(name, *funcs):
+    return "".join(f"{s:016x} l     F {name}\t{sum(len(r[0].split()) for r in rows):016x} {fn}\n" for s, fn, rows in funcs)
+call, ret, nop = ("e8 00 00 00 00", "callq\t0x5 <g>"), ("c3", "retq"), ("90", "nop")
+ind = ("ff e0", "jmpq\t*%rax")
+f, g, clean = (0, "f", [call]), (5, "g", [ind]), (5, "g", [nop, ret])
+b = [(0, "h", [nop] * 4 + [ret]), (5, "k", [ret])]
+cases = {"alias": ([f, g], b), "same": ([f, g], [b[0], (5, "g", [ret])]), "local": ([(0, "f", [(call[0], "callq\t0x5 <k>")]), g], b),
+         "reloc": ([(0, "f", [(*call, "R_X86_64_PLT32\tm-0x4")]), clean], b), "ok": ([f, clean], b)}
+for k, (a, second) in cases.items():
+    for order, tag in (((".text.a", a), (".text.b", second)), ""), (((".text.b", second), (".text.a", a)), "-r"):
+        open(f"s2-{k}{tag}.dis", "w").write("\nx.o:\tfile format elf64-x86-64\n" + "".join(text(n, *fs) for n, fs in order))
+        open(f"s2-{k}{tag}.sym", "w").write("".join(syms(n, *fs) for n, fs in order))
+PY
+printf 'f\t16\ng\t8\nh\t8\nk\t8\n' > sz8
+for t in "" -r; do
+  for f in alias same local reloc ok; do listing "e8-$f$t" --arch x86_64 --listing "s2-$f$t.dis" --symbols "s2-$f$t.sym" --stack-root f --stack-sizes sz8; done
+  want "e8-alias$t" 'stack_bound' FAIL "g (indirect or unresolved transfer)"
+  want "e8-same$t" 'stack_bound' FAIL "g [.text.a+0x5] (indirect or unresolved transfer)"
+  for f in local reloc; do want "e8-$f$t" 'stack_bound' FAIL "f (indirect or unresolved transfer)"; done
+  want "e8-ok$t" '.*' PASS; want "e8-ok$t" 'stack_bound' PASS "worst=24"
+done
+verdict "V101-E1 functions, targets and graph nodes are (section, address) pairs: a second section that reuses the offsets, the name or the annotation of a reachable indirect transfer, or a relocated call, leaves no finite bound in either section order (8 variants); two clean sections give 16 + 8 = 24"
+
+py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+AX = "axiom cheat : False\n"
+neg = {"line comment holds /-": "-- /- notes\n" + AX + "-- end -/\n", "string holds /-": 'def o : String := "/-"\n' + AX + 'def c : String := "-/"\n',
+       "comment in @[ ]": "@[simp, /- ] -/ implemented_by g] def h := 1\n", "comment after attribute": "attribute /- c -/ [implemented_by g] h\n",
+       "comment before extern": '@[/- ] -/ extern "c_fn"] def h := 1\n', "line comment in a list": "@[simp, -- ]\n  csimp] theorem t := 1\n",
+       "escaped name": "@[\u00abimplemented_by\u00bb g] def h := 1\n", "nested comment": "/- a /- b -/ still -/ " + AX, "/-/-/": "/-/-/ " + AX + "-- -/ -/\n",
+       "/--/": '/--/ " -/\n' + AX + '-- "\n', "mid-line": "def pad : Nat := 1 " + AX, "after a number": "def pad : Nat := 1" + AX, "public": "public " + AX,
+       "abs bars": "def y := |x| opaque secret : Nat\n", "term unsafe": "def f : Nat := (unsafe g)\n", "local macro": 'local macro "zz" : term => `(5)\n',
+       "local elab_rules": "local elab_rules : tactic\n", "char literal": "def q := '\"' " + AX + '-- "\n', "raw string": 'def q := r"\\" ' + AX + '-- "\n',
+       "raw # string": 'def q := r#"/-"# ' + AX + "-- -/\n", "primed name": "def x' := 'a' " + AX + "-- '\n", "interpolated string": 'def q := s!"{"--"}" ' + AX,
+       "code in a string": 'def q := s!"{(unsafe f)}"\n', "sorry": "theorem t : False := by\n  sorry\n", "kernel off": "set_option /- -/ debug.skipKernelTC true\n",
+       "import Lean": "import /- x -/ Lean\n", "open comment": "/-\ndef x := 1\n", "open string": 'def x := "\n', "open name": "def \u00abx := 1\n"}
+pos = {"comments": "/-- an axiom, unsafe -/\ndef a := 1 -- sorry\n/- opaque /- macro -/ -/\n",
+       "strings": 'def a := "axiom /- unsafe"\ndef b := "--"\ndef c := "@[extern]"\ndef d := "{" ++ "\\"a\\": axiom}"\n',
+       "names": "def a := Gen.Permit.impl.admit b\ndef b := (p).admit\ndef c := `sorry\ntheorem init : True := trivial\nexport Foo (bar)\n",
+       "constructors": "inductive R where\n  | opaque (route : Nat)\n  | axiom\n  | plain\n", "attribute strings": '@[rust_fun "core::init"] def a := 1\n',
+       "characters": "def a := ['\"', '\\'', '\\\\', 'x', '\\x41']\ndef x' := a'\ndef p := f \u207b\u00b9' s\n", "escaped names": "def \u00abaxiom\u00bb := 1\ndef \u00aba \" b\u00bb := 2\n",
+       "interpolation": 'def a := s!"a \\{ {f "x" {a := 1}} -- axiom"\ndef b := panic! "x"\n', "imports": "import Lean.Data\nimport Mathlib\n"}
+bad = [k for k, v in neg.items() if not U.lean_statement_hits(v)] + [(k, h) for k, v in pos.items() if (h := U.lean_statement_hits(v))]
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "V101-L1 one left-to-right Lean lexer: no comment, string, raw string, character, interpolation or escaped name hides a banned declaration or attribute at any position, and unterminated tokens fail (29 variants); comments, literals and qualified names that hold such words pass (9 twins)"
+
+W1='-- /- notes\naxiom cheat : False\n-- end -/\n' W2='def opener : String := "/-"\nunsafe def evil : Nat := 42\ndef closer : String := "-/"\n'
+W3='def base : Nat := 1\n@[simp, /- ] -/ implemented_by base] def h : Nat := 1\n'
+n=0
+for w in "$W1" "$W2" "$W3"; do
+  n=$((n + 1)); evp "pr8-lx$n" "${EVH}${w}"; want "pr8-lx$n" 'lean.hand_written_hygiene' FAIL "is banned"
+  cp -a or/lean "or/lean-lx$n" && printf '%b' "$w" >> "or/lean-lx$n/Main.lean" && oracle "o8-lx$n" "{\"lean_project\": \"lean-lx$n\"}"
+  want "o8-lx$n" 'spec.pinned_origin' FAIL "statement-level ban"
+done
+evp pr8-lxok "${EVH}/-- An axiom /- or -/ sorry. -/\ntheorem ok1 : True := trivial -- unsafe /- macro\ndef s8 : String := \"/- axiom -- \"\n"
+want pr8-lxok 'lean.hand_written_hygiene' PASS; want o-good '.*' PASS
+verdict "V101-L2 check-proofs hygiene and check-oracle spec.pinned_origin both refuse a declaration behind \`-- /-\`, one behind a \"/-\" string and an attribute behind \`/- ] -/\`; the same words in comments and strings pass"
+
+EVILCFG="[source.\"git+https://github.com/PLeVasseur/up-rust?rev=$TD_REV\"]\ngit = \"https://github.com/PLeVasseur/up-rust\"\nrev = \"$TD_REV\"\nreplace-with = \"evil\"\n[source.evil]\ndirectory = \"$SCRATCH/evil\"\n"
+n=0
+for c in safety-core/.cargo/config.toml safety-core/.cargo/config safety-core/crates/up-core/.cargo/config.toml .cargo/config.toml .cargo/config; do
+  n=$((n + 1)); cp -a ws "wc$n" && mkdir -p "wc$n/${c%/*}" && printf "$EVILCFG" > "wc$n/$c"
+  wsb "wb8-$n" --repo-root "wc$n" --profile pure-core; want "wb8-$n" 'layout.no_cargo_config_override' FAIL "'$c'"
+done
+cp -a vb wc6 && mkdir -p wc6/safety-bindings/.cargo && printf "$EVILCFG" > wc6/safety-bindings/.cargo/config.toml
+wsb wb8-6 --repo-root wc6 --profile audited-binding; want wb8-6 'layout.no_cargo_config_override' FAIL "safety-bindings/.cargo/config.toml"
+cp -a vs wc7 && mkdir -p wc7/shell/.cargo && printf '[alias]\nt = "test"\n' > wc7/shell/.cargo/config.toml
+wsb wb8-7 --repo-root wc7 --profile shell-only; want wb8-7 '.*' PASS; want wb8-7 'layout.no_cargo_config_override' PASS
+verdict "V101-W1 a committed .cargo/config or .cargo/config.toml at the repository root or anywhere in safety-core/ or safety-bindings/ is refused (6 variants); shell/ may keep its own"
+
+# A committed config that redirects the pinned dependency to a forged crate: refused, and Cargo still
+# compiles the staged vendor copy, because the harness's config is passed with --config.
+mkdir -p vc/safety-core/.cargo vc/safety-core/crates/toy-safe/src evil && cp -a "$UC" evil/up-core && echo '{"files":{},"package":null}' > evil/up-core/.cargo-checksum.json
+sed -i 's/{ 0 }/{ 99 }/' evil/up-core/src/lib.rs && printf "$EVILCFG" > vc/safety-core/.cargo/config.toml && cp ws/safety-core/Cargo.toml vc/safety-core/ && sed -i 's/up-core/toy-safe/' vc/safety-core/Cargo.toml
+printf "[package]\nname = \"toy-safe\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.88\"\n[dependencies]\nup-core = { git = \"https://github.com/PLeVasseur/up-rust\", rev = \"$TD_REV\" }\n[lints.rust]\nunsafe_code = \"forbid\"\n$LINTS" > vc/safety-core/crates/toy-safe/Cargo.toml
+printf '//! Toy safety crate with a trusted dependency.\n#![no_std]\n#![forbid(unsafe_code)]\n\n/// The dependency level.\npub fn level(x: u64) -> u8 {\n    up_core::level(x)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_the_pinned_dependency() {\n        assert_eq!(super::level(0), 0);\n    }\n}\n' > vc/safety-core/crates/toy-safe/src/lib.rs
+printf 'version = 4\n\n[[package]]\nname = "toy-safe"\nversion = "0.1.0"\ndependencies = [\n "up-core",\n]\n\n[[package]]\nname = "up-core"\nversion = "0.1.0"\nsource = "git+https://github.com/PLeVasseur/up-rust?rev=%s#%s"\n' "$TD_REV" "$TD_REV" > vc/safety-core/Cargo.lock
+VCM=$(python3 -IB -c 'import json, sys; print(json.dumps({"schema": "up-verify-harness-slice-v2", "slice_id": "vc", "repo_role": "up-wire-protobuf-rust", "profile": "pure-core", **json.loads(sys.argv[1])}))' "$TDJSON")
+vrepo8() {  # vrepo8 <repo> <name> <manifest> [args...]
+  mkdir -p "$1/verification/slices" "vo-$2" && echo "$3" > "$1/verification/slices/s.json"
+  local r=$1 n=$2; shift 3
+  run "$n" "$B/verify_slice.sh" --repo-root "$r" --slice-manifest verification/slices/s.json --out "vo-$n" --staged-tree "$@"
+}
+vrepo8 vc v8-cfg "$VCM" --deps-root "$SCRATCH/td" --toolchain-cache "$STORE"
+[[ $(stage v8-cfg workspace_boundary) == FAIL* ]] && grep -q 'FAIL.*layout.no_cargo_config_override' vo-v8-cfg/stages/workspace_boundary.log || flunk "boundary: $(stage v8-cfg workspace_boundary)"
+rm -r vc/safety-core/.cargo && vrepo8 vc v8-cfgok "$VCM" --deps-root "$SCRATCH/td" --toolchain-cache "$STORE"
+[[ $(stage v8-cfgok workspace_boundary) == PASS* ]] || flunk "twin boundary: $(stage v8-cfgok workspace_boundary)"
+for s in clippy test msrv_1_88 miri.x86_64 miri.powerpc; do
+  for r in v8-cfg v8-cfgok; do [[ $(stage $r safety-core.$s) == PASS* ]] || flunk "$r $s: $(stage $r safety-core.$s | cut -c1-200)"; done
+done
+verdict "V101-V1 verify_slice.sh refuses a committed config that redirects a trusted dependency to a forged crate, and every Cargo and Miri stage still compiles the verified vendor copy (--config outranks it)"
+
+for q in '"false"' '"true"' 1 0 null '[]'; do
+  slice "echo '1 scenarios (1 passed)'" "{\"elf\": {\"crate_dir\": \"shell/crates/toy-shell\", \"targets\": [\"t\"]}}"
+  sed -i "s/\"targets\"/\"qemu\": $q, \"targets\"/" vs/verification/slices/s.json && rm -rf vo-v8-q && vslice v8-q --staged-tree
+  wantlog v8-q fail "elf.qemu must be true or false"
+  [[ ! -s vo-v8-q/stages/stages.tsv ]] || flunk "a stage ran with elf.qemu = $q"
+done
+py "$SCRATCH" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+for q in ({}, {"qemu": True}, {"qemu": False}):
+    p = Path(sys.argv[2]) / "q8.json"
+    p.write_text(json.dumps({"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-tck", "profile": "shell-only", "elf": {"targets": ["t"], **q}}))
+    U.load_slice_manifest(p)
+PY
+verdict "V101-V2 a non-boolean elf.qemu (\"false\", \"true\", 1, 0, null, []) aborts before any stage instead of skipping the QEMU smoke run; true, false and an absent key pass"
+
+# The real store, read in place: a project that requires the Aeneas backend and all nine Lake packages.
+PKGS=$STORE/lean-template/.lake/packages
+cp -a a1 p8 && rm -rf p8/.lake && sed 's|"dir": "[^"]*"|"dir": "../tc/aeneas/backends/lean"|' "$STORE/lean-template/lake-manifest.json" > p8/lake-manifest.json
+sed -i '2a [[require]]\nname = "aeneas"\npath = "../tc/aeneas/backends/lean"' p8/lakefile.toml && sed -i '1a import Batteries.Logic' p8/Proofs.lean
+CI=1 AENEAS_DIR=$STORE/tc/aeneas proofs pr8-ro lt/crates/lt p8 ob-good.json a02,lean --lean-packages "$PKGS"
+want pr8-ro '(a01|a02|lake|lean|kernel)\..*' PASS; want pr8-ro 'a03.lake_manifest_used_unchanged' PASS
+want pr8-ro 'lean.read_only_package_store' PASS "10 package(s) read in place"; want pr8-ro 'lean.package_store_unwritten' PASS
+py pr8-ro.json pw "$STORE" <<'PY'
+import json, os, re, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+r, pw, store = json.load(open(sys.argv[2])), Path(sys.argv[3]), sys.argv[4]
+log = next(pw.glob("uvh-proofs-*/check-proofs.log")).read_text()
+lake = [x for x in log.splitlines() if x.startswith("$ lake ")]
+over = r["inputs"]["lean_packages"]
+os.environ["CI"] = "1"
+size = sum(p.lstat().st_blocks * 512 for p in pw.rglob("*"))
+bad = [k for k, ok in {
+    "three Lake calls with one override file": len(lake) == 3 and len({re.match(r"\$ lake --packages (\S+) ", x) and x.split()[3] for x in lake}) == 1
+    and all(w in x for w, x in zip((" --no-cache --wfail build ", " env leanchecker --fresh ", " env lean --run "), lake)),
+    "overrides": over["mode"] == "read-only-store" and len(over["overrides"]) == 10 and all(
+        o["type"] == "path" and o["copy"] is False and o["dir"].startswith(store + "/") for o in over["overrides"]),
+    "no symlink": not U.tree_symlinks(pw), "no package copy": not list(pw.rglob("packages")), "CI reaches no tool": "CI" not in U.base_env(),
+    f"{size >> 20} MiB of scratch": size < 64 << 20}.items() if not ok]
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "V101-P1 check-proofs reads the Aeneas backend and nine Lake packages in place from a chmod -R a-w store: build, leanchecker --fresh and the sweep all get the same --packages file, the store is unwritten, the manifest unchanged, no symlink or package copy exists, CI is unset and the work directory stays under 64 MiB"
+
+# A small store with one built package, for the fail-closed variants.
+mkdir -p m8/pk/minidep && printf 'name = "minidep"\n[[lean_lib]]\nname = "MiniDep"\n' > m8/pk/minidep/lakefile.toml && echo 'def MiniDep.one : Nat := 1' > m8/pk/minidep/MiniDep.lean
+cp a1/lean-toolchain m8/pk/minidep/ && printf '/.lake\n' > m8/pk/minidep/.gitignore
+( cd m8/pk/minidep && git init -q && git remote add origin https://github.com/PLeVasseur/minidep && git add -A && git -c user.name=toy -c user.email=toy@example.invalid commit -q -m toy && lake --no-cache build MiniDep ) > m8.log 2>&1 || flunk "fixture: minidep did not build"
+MREV=$(git -C m8/pk/minidep rev-parse HEAD)
+mproj() {  # mproj <dir> <manifest rev>: a1 plus a required Git package minidep
+  cp -a a1 "$1" && rm -rf "$1/.lake" && sed -i "2a [[require]]\nname = \"minidep\"\ngit = \"https://github.com/PLeVasseur/minidep\"\nrev = \"$2\"" "$1/lakefile.toml" && sed -i '1a import MiniDep' "$1/Proofs.lean"
+  printf '{"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [{"type": "git", "name": "minidep", "scope": "", "url": "https://github.com/PLeVasseur/minidep", "rev": "%s", "inputRev": "%s", "subDir": null, "inherited": false, "configFile": "lakefile.toml", "manifestFile": "lake-manifest.json"}], "name": "a1", "lakeDir": ".lake"}\n' "$2" "$2" > "$1/lake-manifest.json"
+}
+mproj q8 "$MREV"; mproj q8-rev "$(printf '0%.0s' {1..40})"; mproj q8-ov "$MREV" && mkdir q8-ov/.lake && echo '{"schemaVersion": "1.3.0", "packages": []}' > q8-ov/.lake/package-overrides.json
+mstore() { cp -a m8/pk "m8/$1"; }  # mstore <name>: a writable copy to spoil, then lock with ro
+ro() { chmod -R a-w "m8/$1"; }
+mstore rw; mstore one && ro one && chmod u+w m8/one/minidep/MiniDep.lean
+mstore dirty && echo '-- edited' >> m8/dirty/minidep/MiniDep.lean && ro dirty
+mstore spec && mkdir m8/spec/minidep/sub && touch m8/spec/minidep/sub/UPProtocol.lean && ro spec
+mstore unbuilt && rm -rf m8/unbuilt/minidep/.lake/build && ro unbuilt
+mkdir m8/none && ro none; mstore good && ro good && ln -s good m8/link
+mp() { local n=$1 p=$2 s=$3; shift 3; proofs "$n" lt/crates/lt "$p" ob-good.json a02,lean --lean-packages "m8/$s" "$@"; }  # mp <name> <project> <store>
+nolake() { ! grep -q '^\$ lake ' pw/uvh-proofs-*/check-proofs.log 2>/dev/null || flunk "$1: Lake ran"; }
+for c in "rev|q8-rev|good|a02.lake_cannot_redirect_upprotocol|is not the pinned checkout" "dirty|q8|dirty|a02.lake_cannot_redirect_upprotocol|modified tracked files" \
+         "spec|q8|spec|a02.lake_cannot_redirect_upprotocol|ships UPProtocol" "none|q8|none|a02.lake_cannot_redirect_upprotocol|is not staged" \
+         "rw|q8|rw|lean.read_only_package_store|is writable" "one|q8|one|lean.read_only_package_store|1 entries with a write bit" \
+         "link|q8|link|lean.read_only_package_store|without a symlink"; do
+  IFS='|' read -r t p s id why <<< "$c"; mp "pr8-$t" "$p" "$s"; want "pr8-$t" "$id" FAIL "$why"; nolake "pr8-$t"
+done
+mp pr8-ov q8-ov good; want pr8-ov 'lean.no_slice_package_overrides' FAIL "package-overrides.json"; nolake pr8-ov
+mp pr8-ub q8 unbuilt; want pr8-ub 'lake.build_wfail' FAIL "ermission denied"; want pr8-ub 'lean.package_store_unwritten' PASS
+mp pr8-ok q8 good; want pr8-ok '.+' PASS; want pr8-ok 'lean.read_only_package_store' PASS "1 package(s) read in place"
+[[ $(cat pr8-ok.rc) == 3 ]] || flunk "the clean store did not pass"
+verdict "V101-P2 check-proofs starts no Lake process on a package at another revision, a modified one, one that ships UPProtocol, a missing one, or a store that is writable, partly writable or reached through a symlink; it refuses a slice's .lake/package-overrides.json, and Lake cannot write to the store (9 variants + 1 twin)"
+
+mp pr8-cp q8 good --copy-packages; want pr8-cp '.+' PASS; want pr8-cp 'lean.stage_packages' PASS
+[[ -d $(echo pw/uvh-proofs-*/lean/proofs/.lake/packages/minidep) ]] || flunk "copy mode staged no package"
+grep -q -- '--packages' pw/uvh-proofs-*/check-proofs.log && flunk "copy mode used --packages"
+rm -rf pw 2>/dev/null; [[ ! -e pw ]] || flunk "the copy of a read-only store cannot be deleted"
+mp pr8-cprw q8 rw --copy-packages; want pr8-cprw '.+' PASS
+mp pr8-cprev q8-rev good --copy-packages; want pr8-cprev 'a02.lake_cannot_redirect_upprotocol' FAIL "is not the pinned checkout"
+verdict "V101-P3 --copy-packages still stages a private copy, from a read-only or a writable cache, and the copy can be deleted; a wrong revision still fails"
+
+run ro8-ok python3 -IB "$B/prepare-ro-cache" verify --store "$STORE"; wantlog ro8-ok pass
+mkdir -p st8/lean-template/.lake st8/tc/aeneas/backends/lean/.lake st8/miri-sysroot && cp -a m8/pk st8/lean-template/.lake/packages && cp q8/lake-manifest.json st8/lean-template/
+echo 'import Lake' > st8/tc/aeneas/backends/lean/lakefile.lean
+D8=$(printf 'a%.0s' {1..64}); echo "{\"schema\": \"up-verify-harness-ro-store-v1\", \"content_sha256\": {\"lean-template/.lake/packages\": \"$D8\", \"tc/aeneas\": \"$D8\", \"miri-sysroot\": \"$D8\"}}" > st8/RO_STORE.json
+run ro8-rw python3 -IB "$B/prepare-ro-cache" verify --store st8; wantlog ro8-rw fail "is writable"
+chmod -R a-w st8; run ro8-min python3 -IB "$B/prepare-ro-cache" verify --store st8; wantlog ro8-min pass
+run ro8-dig python3 -IB "$B/prepare-ro-cache" verify --store st8 --digests; wantlog ro8-dig fail "no longer has its recorded content digest"
+chmod u+w st8/lean-template st8/lean-template/lake-manifest.json && sed -i "s/$MREV/$(printf '0%.0s' {1..40})/" st8/lean-template/lake-manifest.json && chmod -R a-w st8
+run ro8-rev python3 -IB "$B/prepare-ro-cache" verify --store st8; wantlog ro8-rev fail "is not the pinned checkout"
+run ro8-ex python3 -IB "$B/prepare-ro-cache" prepare --source st8 --dest m8; wantlog ro8-ex fail "exists or crosses a symlink"
+run ro8-in python3 -IB "$B/prepare-ro-cache" prepare --source st8 --dest st8/new; wantlog ro8-in fail "overlaps"
+verdict "V101-R1 prepare-ro-cache verify accepts the store and refuses a writable one, a wrong package revision and changed content; prepare never touches an existing directory or its source"
+
+slice "echo '1 scenarios (1 passed)'"
+vslice v8-cap --staged-tree --var-tmp-cap-gib 1
+[[ $(cat v8-cap.rc) == 75 ]] || flunk "exit $(cat v8-cap.rc), expected 75"
+wantlog v8-cap fail "REFUSED: not started: scratch headroom"
+python3 -IB -c 'import json, sys; d = json.load(open("vo-v8-cap/SLICE_RECEIPT.json")); sys.exit(not (d["verdict"] == "FAIL" and d["HOST_VERIFICATION_PASS"] is False and d["reason"].startswith("not started: ")))' || flunk "receipt of a refused run"
+[[ ! -e vo-v8-cap/stages/stages.tsv && -f vo-v8-cap/USER_NOTES.txt ]] || flunk "a refused run recorded a stage or touched a user file"
+vslice v8-cap60 --staged-tree --var-tmp-cap-gib 60; wantlog v8-cap60 fail "--var-tmp-cap-gib expects 1..25"
+TMPDIR=/dev/shm vslice v8-shm --staged-tree; wantlog v8-shm fail "is a tmpfs"
+want7ok v-ok
+verdict "V101-S1 without scratch headroom verify_slice.sh exits 75 before it copies anything and leaves a FAIL receipt that says so; the 25 GiB cap cannot be raised and a tmpfs TMPDIR is refused"
+
+# The test crate reads its own build environment: dev and test builds without debug info or incremental state,
+# Miri with neither setting and never on the shared per-user sysroot.
+cp -a vb v8 && cat > v8/safety-bindings/crates/up-bind/src/lib.rs <<'RS'
+//! Toy audited binding.
+#![no_std]
+
+/// Volatile read of a live reference.
+pub fn peek(x: &u32) -> u32 {
+    // SAFETY: `x` is a valid, aligned reference.
+    unsafe { core::ptr::read_volatile(x) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads() {
+        assert_eq!(super::peek(&7), 7);
+    }
+
+    #[test]
+    fn build_environment() {
+        assert_eq!(option_env!("CARGO_INCREMENTAL"), Some("0"));
+        assert_eq!(option_env!("RUSTFLAGS"), None);
+        if cfg!(miri) {
+            assert_eq!(option_env!("CARGO_PROFILE_DEV_DEBUG"), None);
+            assert!(option_env!("MIRI_SYSROOT").is_some_and(|d| !d.contains(".cache/miri")));
+        } else {
+            assert_eq!(option_env!("CARGO_PROFILE_DEV_DEBUG"), Some("0"));
+        }
+    }
+}
+RS
+BINDM='{"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-rust", "profile": "audited-binding", "elf": {"crate_dir": "safety-bindings/crates/up-bind", "probe": "verification/probe.rs", "targets": ["thumbv7em-none-eabihf"]}}'
+vrepo8 v8 v8-env "$BINDM" --toolchain-cache "$STORE"
+want7ok v8-env
+[[ $(stage v8-env miri_sysroot) == "PASS read-only MIRI_SYSROOT $STORE/miri-sysroot"* ]] || flunk "miri_sysroot: $(stage v8-env miri_sysroot | cut -c1-200)"
+[[ $(tr '\n' ' ' < vo-v8-env/stages/scratch_at_binding.txt) == "repo tmp " ]] || flunk "left at the binding: $(tr '\n' ' ' < vo-v8-env/stages/scratch_at_binding.txt)"
+[[ $(tr '\n' ' ' < vo-v8-cfgok/stages/scratch_at_binding.txt) == "repo safety-cargo tmp vendor " ]] || flunk "left with a trusted dep: $(tr '\n' ' ' < vo-v8-cfgok/stages/scratch_at_binding.txt)"
+slice 'test -d shell/target/debug && test "$CARGO_PROFILE_DEV_DEBUG$CARGO_INCREMENTAL" = 00 && for d in ../forbid-* ../msrv-* ../miri-* ../proofs ../oracle ../elf; do test ! -e "$d" || exit 1; done && echo "1 scenarios (1 passed)"'
+vslice v8-tck --staged-tree; want7ok v8-tck
+grep -q 'BINDING PASS' vo-v8-env/stages/binding.log || flunk "binding"
+verdict "V101-S2 verify_slice.sh deletes the dead build trees at each stage boundary and still binds: only the sources, vendor copies and shell/target are left; dev and test builds carry no debug info or incremental state, Miri and RUSTFLAGS are untouched, and Miri uses the read-only store sysroot"
+
+mkdir -p w8/miri-sysroot && vrepo8 v8 v8-mrw "$BINDM" --toolchain-cache "$SCRATCH/w8"
+[[ $(stage v8-mrw miri_sysroot) == "FAIL "*"is writable"* && $(stage v8-mrw safety-bindings.miri.x86_64) == PASS* ]] || flunk "writable sysroot: $(stage v8-mrw miri_sysroot | cut -c1-200)"
+[[ -z $(ls -A w8/miri-sysroot) ]] || flunk "Miri wrote into the given cache"
+python3 -IB -c 'import json, sys; sys.exit(json.load(open("vo-v8-mrw/SLICE_RECEIPT.json"))["problems"] != ["miri_sysroot: FAIL"])' || flunk "receipt of the writable sysroot"
+vrepo8 v8 v8-mcp "$BINDM" --toolchain-cache "$SCRATCH/w8" --copy-packages; want7ok v8-mcp
+verdict "V101-S3 a writable Miri sysroot fails the slice and is never written; --copy-packages builds a private one in the scratch tree and passes"
+
 # --- documentation (0048) ---
 for p in 'Lean-[f]aithful' 'plain comment is [e]xempt' 'deletes every [t]arget' 'proven frame [p]ointer' 'is proven a [f]rame'; do
   ! grep -rnE "$p" "$B" "$H/README.md" "$H/docs" "$H/templates" "$H/tests" | cut -c1-200 | grep . || flunk "stale claim: $p"
@@ -2561,7 +2835,7 @@ Metaprogramming outside the token bans
 hand-written adversarial assembly
 must reject `#[path]` / `include!`
 does not rebuild or re-verify the packages' prebuilt `.olean` files
-H2 is a `v1.0.1` follow-up
+H2 is a `v1.0.2` follow-up
 does not know the intended inventory
 proves origin and import, not use
 does not pin host binary digests
