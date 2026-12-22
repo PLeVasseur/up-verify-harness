@@ -11,6 +11,7 @@
 #                                       harness if it is a Git checkout)
 #                       UVH_TOOLCHAIN   up-rust-proven/.toolchain-cache (Charon/Aeneas)
 #                       UVH_SPEC        read-only up-spec-lean4 checkout at registry/SPEC_PIN.json
+#                       UVH_FORK_REPO   local up-rust checkout on proven-from-scratch (read-only; cloned)
 # Run pinned: taskset -c 8,9 env LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2 tests/run_negative_controls.sh
 set -uo pipefail
 H=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -471,8 +472,8 @@ for gd in Gen.Sub ../Gen Gen/Sub; do
   expect "R4-P2 --generated-dir '$gd' is rejected (module identity could leave the byte-verified Funs.lean)" "pr16-${gd//[.\/]/_}" 'a01.generated_dir_single_identifier' FAIL "must match"
 done
 expect "      twin: --generated-dir Gen (one identifier) passes" pr5 'a01.generated_dir_single_identifier' PASS
-# R5 (S3-R4-B1): a build-time `#eval` / `#eval!` is rejected in every hand-written module, found by a
-# Lean-faithful tokenizer (only a plain comment is exempt), and the built scratch copy is re-hashed.
+# R5 (S3-R4-B1): a build-time `#eval` / `#eval!` is rejected in every hand-written module (since R6 by an
+# unconditional scan of every byte, comments included), and the built scratch copy is re-hashed.
 mkdir -p ev/Gen && cp hy2/Gen/Funs.lean ev/Gen/
 evp() {  # evp <name> <Proofs.lean body> [<file>=<body>]: hygiene-only check-proofs on ev/
   printf '%b' "$2" > ev/Proofs.lean; rm -f ev/Stray.lean; [[ -z ${3:-} ]] || printf '%b' "${3#*=}" > "ev/${3%%=*}"
@@ -1580,6 +1581,999 @@ c = cp.integrity(d, "Gen")["tree"]
 print("    ", a[:8], b[:8], c[:8]) if not (a == b != c) else None
 sys.exit(0 if a == b != c else 1)
 PY
+echo "## M2-R7"
+# Every R7 label bundles its negatives with a passing twin, so it fails on the M2-R6 bin/ as a whole.
+# want / wantlog / notrace / flunk collect the unmet conditions of the current label; verdict prints it.
+R7BAD=()
+flunk() { R7BAD+=("$*"); }
+want() { local o; o=$(expect "" "$@"); [[ $o == "ok "* ]] || { flunk "$1: want $2=$3"; grep '^    ' <<< "$o" | cut -c1-600; }; }
+wantlog() { local o; o=$(expect_log "" "$@"); [[ $o == "ok "* ]] || { flunk "$1: want $2 ${3:-}"; cut -c1-400 <<< "    $o"; }; }
+notrace() { local n; for n in "$@"; do ! grep -q 'Traceback (most recent' "$n.log" || flunk "$n: Traceback"; done; }
+verdict() { if ((${#R7BAD[@]})); then printf '    unmet: %s\n' "${R7BAD[@]}"; bad "$1"; else ok "$1"; fi; R7BAD=(); }
+py() { python3 -IB - "$B" "$@" || flunk "python assertion"; }  # body on stdin; argv[1] is the bin/ under test
+
+# --- shared helpers (0039) ---
+py <<'PY'
+import contextlib, io, sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+def verdict(*statuses):
+    rc = U.Receipt("t")
+    for s in statuses:
+        rc.check("x", s)
+    return rc.finish(), rc.data["verdict"]
+with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    got = {k: verdict(*k) for k in [("BOGUS",), ("PASS", "BOGUS"), ("PASS", ""), ("WARN",), ("NOT_APPLICABLE",), ("PASS", "WARN", "NOT_APPLICABLE")]}
+bad = {k: v for k, v in got.items() if v != ((0, "PASS") if k == ("PASS", "WARN", "NOT_APPLICABLE") else (1, "FAIL"))}
+print("    wrong verdicts:", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-C1 a receipt with an unknown or empty status, or with no PASS row at all, is FAIL; PASS + WARN + NOT_APPLICABLE is PASS"
+
+mkdir -p mr/c/src mr/p mr/v && echo x | tee mr/c/src/lib.rs mr/v/o.json mr/v/oracle.json mr/v/probe.rs mr/v/smoke.rs > /dev/null && ln -s v/probe.rs mr/link.rs
+py mr "$SCRATCH" <<'PY'
+import copy, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+root, scratch = Path(sys.argv[2]).resolve(), sys.argv[3]
+good = {"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-rust", "profile": "pure-core",
+        "proofs": {"crate_dir": "c", "proofs_dir": "p", "obligations": "v/o.json"},
+        "oracle": {"manifest": "v/oracle.json", "crate_dir": "c"},
+        "elf": {"crate_dir": "c", "probe": "v/probe.rs", "smoke": "v/smoke.rs", "targets": ["t"]}}
+def accepted(m, *a):
+    p = Path(scratch) / "r7c2.json"
+    p.write_text(json.dumps(m))
+    try:
+        U.load_slice_manifest(p, *a)
+        return True
+    except SystemExit:
+        return False
+bad = [] if accepted(good, root) and accepted(good) else ["the clean manifest is rejected"]
+for sec in ("proofs", "oracle", "elf"):
+    for f in good[sec]:
+        if f != "targets":
+            for v in ("../../outside", scratch, "c/../c", "", "nope", "link.rs", 7):
+                m = copy.deepcopy(good); m[sec][f] = v
+                if accepted(m, root):
+                    bad.append((sec, f, v))
+                if v in ("../../outside", scratch, "") and accepted(m):
+                    bad.append((sec, f, v, "without repo_root"))
+bad += ["proofs is an array"] if accepted({**good, "proofs": []}, root) else []
+print("    accepted:", bad[:6]) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-C2 every slice-manifest path is relative, without \`..\`, and an existing symlink-free path in the repository (8 fields x 7 bad values + 1 twin)"
+
+mkdir -p lk-ext && echo 'pub fn f() {}' > lk-ext/x.rs && cp -a or/crate or/crate-lk && ln -s "$SCRATCH/lk-ext" or/crate-lk/target
+cp -a or/crate or/crate-rt && mkdir or/crate-rt/target && echo junk > or/crate-rt/target/x
+py or/crate-lk or/crate-rt or/crate <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+try:
+    U.tree_sha256(sys.argv[2]); why = "accepted"
+except SystemExit as exc:
+    why = str(exc)
+same = U.tree_sha256(sys.argv[3]) == U.tree_sha256(sys.argv[4])
+print("    ", why, "real target/ skipped:", same) if "symlink inside audited tree" not in why or not same else None
+sys.exit("symlink inside audited tree" not in why or not same)
+PY
+git -C "$SPEC" show "$PIN:UPProtocol/Spec/Prelude.lean" > or/spec/UPProtocol/Spec/Prelude.lean  # undo the R2-O4 edit
+OCRATE=or/crate-lk oracle o7-lk '{}'
+wantlog o7-lk fail "symlink inside audited tree"
+ls -d ow/uvh-oracle-*/rust > /dev/null 2>&1 && flunk "a runner was built from the linked crate"
+verdict "R7-C3 a crate whose target/ is a symlink is refused before anything is copied or built; a real target/ is still skipped"
+
+mkdir -p cn/src cn2/src cn3/src && cp or/crate/src/lib.rs cn/src/ && cp or/crate/src/lib.rs cn2/src/ && cp or/crate/src/lib.rs cn3/src/
+printf "[package]\nname = 'toy-q'\nversion = '0.1.0'\nedition = '2021'\n" > cn/Cargo.toml
+printf '[[bin]]\nname = "decoy"\npath = "src/lib.rs"\n[package]\nname = "toy-q"\nversion = "0.1.0"\nedition = "2021"\n' > cn2/Cargo.toml
+printf '[package]\nname = "toy-q"\nversion = "0.1.0"\nedition = "2021"\n[lib]\nname = "other"\n' > cn3/Cargo.toml
+for c in cn cn2; do OCRATE=$c oracle "o7-$c" '{}' --dep "toy_q=$SCRATCH/td2/up_mid/src/lib.rs"; wantlog "o7-$c" fail "names the audited crate itself"; done
+OCRATE=cn3 oracle o7-cn3 '{"mutant": {}}'
+wantlog o7-cn3 fail '[lib] must keep path = "src/lib.rs"'
+verdict "R7-C4 the crate name is read from the parsed Cargo.toml (single quotes, [[bin]] before [package]); a renamed [lib] is refused"
+
+# --- trusted dependencies (0039, 0040) ---
+py tdr/verification/slices/t.json tdr/verification/slices/t2.json "$SCRATCH" <<'PY'
+import copy, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+t, t2, scratch = json.load(open(sys.argv[2])), sys.argv[3], Path(sys.argv[4])
+def accepted(deps):
+    p = scratch / "r7d1.json"
+    p.write_text(json.dumps({**t, "trusted_safety_deps": deps}))
+    try:
+        U.load_slice_manifest(p)
+        return True
+    except SystemExit:
+        return False
+d = t["trusted_safety_deps"][0]
+bad = [k for k, v in {"../escaped": [{**d, "package": "../escaped"}], "/tmp/escaped": [{**d, "package": "/tmp/escaped"}],
+                      "a/b": [{**d, "package": "a/b"}], ".": [{**d, "package": "."}], "duplicate": [d, d], "up_core twin": [d, {**d, "package": "up_core"}],
+                      "non-hex pin": [{**d, "crate_tree_sha256": "not-hex"}], "subdir ..": [{**d, "subdir": "../x"}], "object": {}}.items() if accepted(v)]
+bad += [] if accepted([d]) and U.load_slice_manifest(t2) else ["a valid manifest is rejected"]
+print("    accepted:", bad) if bad else None
+(scratch / "tdr/verification/slices/esc.json").write_text(json.dumps({**t, "trusted_safety_deps": [{**d, "package": "../escaped7"}]}))
+sys.exit(bool(bad))
+PY
+mkdir -p tdcargo7
+run tdesc python3 -IB "$B/stage_offline_deps.py" stage --slice-manifest tdr/verification/slices/esc.json --repo-root tdr --deps-root td \
+  --vendor-dir "$SCRATCH/tdv7" --cargo-home tdcargo7
+wantlog tdesc fail "malformed trusted_safety_deps entry"
+[[ ! -e escaped7 ]] || flunk "staging created a directory beside the vendor directory"
+verdict "R7-D1 trusted_safety_deps: traversal, absolute, nested, duplicate and non-hex entries and a non-array are refused; staging never leaves the vendor directory"
+
+TK=td7/up-rust/safety-core/crates/up-core
+mkdir -p "$TK/src" "$TK/target" tdcargo7b && cp "$UC/Cargo.toml" "$TK/" && echo 'pub fn hidden() -> u8 { 1 }' > "$TK/target/evil.rs"
+printf '#![no_std]\n#![forbid(unsafe_code)]\ninclude!("../target/evil.rs");\n' > "$TK/src/lib.rs"
+git -C td7/up-rust init -q && git -C td7/up-rust add -A -f && git -C td7/up-rust -c user.name=toy -c user.email=toy@example.invalid commit -q -m toy
+py "$TK" "$(git -C td7/up-rust rev-parse HEAD)" tdr/verification/slices/t.json tdr/verification/slices/t7.json <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+m = json.load(open(sys.argv[4]))
+m["trusted_safety_deps"][0].update(rev=sys.argv[3], crate_tree_sha256=getattr(U, "dep_tree_sha256", U.tree_sha256)(sys.argv[2]))
+json.dump(m, open(sys.argv[5], "w"))
+PY
+run tdstage7 python3 -IB "$B/stage_offline_deps.py" stage --slice-manifest tdr/verification/slices/t7.json --repo-root tdr --deps-root td7 \
+  --vendor-dir "$SCRATCH/tdv7b" --cargo-home tdcargo7b --record "$SCRATCH/tdv7b.record.json"
+wantlog tdstage7 pass
+py tdr/verification/slices/t7.json "$SCRATCH/tdv7b" "$SCRATCH/tdv7b.record.json" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+m, vendor, record = sys.argv[2:5]
+sha = U.sha256_file(record)
+def bind():
+    r = {"inputs": {"deps": U.dep_records(U.parse_deps([f"up_core={vendor}/up-core/src/lib.rs"]))}}
+    return U.dep_digest_binding(m, vendor, {"oracle": r, "target_elf": r}, staged=record, staged_sha256=sha)
+twin = bind()
+evil = Path(vendor) / "up-core/target/evil.rs"
+evil.write_text("pub fn hidden() -> u8 { 2 }\n")
+got = bind()
+ok = not twin and any("changed after it was verified" in x for x in got)
+print("    twin", twin, "edited", got) if not ok else None
+sys.exit(not ok)
+PY
+verdict "R7-D2 a dependency's own tracked target/ is part of its digest: editing an include!d target/evil.rs after staging fails the binding (unedited twin binds)"
+
+py tdr/verification/slices/t.json "$SCRATCH/tdv6" "$SCRATCH/tdv6.record.json" "$SCRATCH" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+m, vendor, record, scratch = sys.argv[2:6]
+sha = U.sha256_file(record)
+r = {"inputs": {"deps": U.dep_records(U.parse_deps([f"up_core={vendor}/up-core/src/lib.rs"]))}}
+both = {"oracle": r, "target_elf": r}
+edited = Path(scratch) / "r7d3.json"; edited.write_text(Path(record).read_text() + " ")
+cut = Path(scratch) / "r7d3cut.json"; cut.write_text(Path(record).read_text()[:40])
+cases = {"no receipts": ({}, record, sha), "oracle only": ({"oracle": r}, record, sha), "no digest": (both, str(edited), None),
+         "parsed dict": (both, json.load(open(record)), sha), "deleted record": (both, scratch + "/absent.json", sha),
+         "directory": (both, scratch, sha), "truncated": (both, str(cut), U.sha256_file(cut)), "receipt is a list": ({"oracle": [], "target_elf": r}, record, sha)}
+bad = {}
+for k, (recs, staged, digest) in cases.items():
+    try:
+        got = U.dep_digest_binding(m, vendor, recs, staged=staged, staged_sha256=digest)
+    except Exception as exc:
+        got = f"raised {type(exc).__name__}"
+    if not isinstance(got, list) or not got:
+        bad[k] = got
+if twin := U.dep_digest_binding(m, vendor, both, staged=record, staged_sha256=sha):
+    bad["twin"] = twin
+print("    not refused:", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-D3 the dependency binding needs both consumer receipts, a record path and its captured digest; missing, parsed, unreadable and truncated records are problems, never exceptions (8 variants + 1 twin)"
+
+py tdr/verification/slices/t.json "$SCRATCH/tdv6" "$SCRATCH/tdv6.record.json" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+m, vendor, record = sys.argv[2:5]
+sha, lib, load = U.sha256_file(record), Path(vendor) / "up-core/src/lib.rs", U.load_json
+orig = lib.read_bytes()
+try:
+    lib.write_bytes(orig + b"// swapped\n")
+    recs = U.dep_records(U.parse_deps([f"up_core={lib}"]))
+    forged = load(record)
+    forged["deps"][0]["staged_tree_sha256"] = recs[0]["crate_tree_sha256"]
+    U.load_json = lambda p: forged if str(p) == record else load(p)  # the record changes between hash and read
+    r = {"inputs": {"deps": recs}}
+    got = U.dep_digest_binding(m, vendor, {"oracle": r, "target_elf": r}, staged=record, staged_sha256=sha)
+finally:
+    lib.write_bytes(orig)
+print("    a swapped record was believed") if not got else None
+sys.exit(not got)
+PY
+verdict "R7-D4 the staging record is read once: the bytes that were hashed are the bytes that are judged"
+
+py tdcargo62/config.toml "$SCRATCH/tdv62.record.json" <<'PY'
+import json, sys, tomllib
+from pathlib import Path
+try:
+    n = len(tomllib.loads(Path(sys.argv[2]).read_text())["source"])
+except tomllib.TOMLDecodeError as exc:
+    n = str(exc)
+order = [d["package"] for d in json.load(open(sys.argv[3]))["deps"]]
+print("    source tables:", n, "record order:", order) if n != 2 or order != ["up-core", "up-adapter"] else None
+sys.exit(n != 2 or order != ["up-core", "up-adapter"])
+PY
+verdict "R7-D5 two dependencies from one repository and rev share one Cargo source table (the config parses, 2 tables), and the ordered record lists both"
+
+cp -a ws wslh && mkdir -p wslh/safety-core/crates/up-core/src/target wslh/safety-core/target && echo '//! m' > wslh/safety-core/crates/up-core/src/target/mod.rs \
+  && echo junk > wslh/safety-core/target/junk
+py wslh td "$(dirname "$RUSTC")/cargo" "$SCRATCH" <<'PY'
+import contextlib, io, sys, types
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import stage_offline_deps as S
+repo, deps, cargo, scratch = sys.argv[2:6]
+seen = {}
+def fake(cmd, cwd=None, **kw):
+    seen.update(module=(Path(cwd) / "crates/up-core/src/target/mod.rs").is_file(), build=(Path(cwd) / "target").exists())
+    (Path(cwd) / "Cargo.lock").write_text("version = 4\n")
+    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+S.subprocess = types.SimpleNamespace(run=fake)
+with contextlib.redirect_stdout(io.StringIO()):
+    S.cmd_lockfile_helper(types.SimpleNamespace(workspace=f"{repo}/safety-core", deps_root=deps, out_lock=f"{scratch}/r7d6.lock", cargo=cargo,
+                                                scratch_root=scratch, map=["https://github.com/PLeVasseur/up-rust=up-rust"]))
+print("    ", seen) if seen != {"module": True, "build": False} else None
+sys.exit(seen != {"module": True, "build": False})
+PY
+verdict "R7-D6 lockfile-helper copies a src/target/ module and leaves out the Cargo build directory"
+
+# --- Lake and Lean text helpers (0039) ---
+py <<'PY'
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+def redirects(lib):
+    d = Path(tempfile.mkdtemp())
+    (d / "lakefile.toml").write_text('name = "p"\n[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Gen"\n' + lib)
+    return U.lake_redirects(d, gen="Gen")
+got = {k: redirects(k + "\n") for k in ('globs = "Gen.*"', 'roots = "Gen"', "globs = 7", "roots = 7", 'globs = "UPProtocol.*"')}
+want = {k: "Gen" not in k for k in got}
+bad = {k: v for k, v in got.items() if bool(v) != want[k]}
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-L1 a single-string Lake globs / roots is read as Lake reads it (no problem reported); a number, or a string claiming UPProtocol, is refused"
+
+mkdir -p flt && git -C flt init -q && echo a > flt/f && echo b > flt/h && printf 'f filter=evil\n' > flt/.gitattributes && git -C flt add -A \
+  && git -C flt -c user.name=t -c user.email=t@x commit -qm x && printf 'h filter=a=b\n' > flt/.git/info/attributes
+for d in evil 'a=b'; do git -C flt config "filter.$d.clean" "touch '$SCRATCH/FILTER_RAN'; cat" && git -C flt config "filter.$d.required" true; done
+py flt "$SCRATCH/FILTER_RAN" <<'PY'
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+rd, marker = Path(sys.argv[2]).resolve(), Path(sys.argv[3])
+head = subprocess.run(["git", "-C", str(rd), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+for f in ("f", "h"):
+    os.utime(rd / f, (1, 1))  # stat-dirty: git must read the content, and would run the clean filter
+probe = lambda: U._toolchain_problems("toolchain package flt", rd, rd, {"type": "git", "rev": head}, None, [], True)
+clean, ran = probe(), marker.exists()
+(rd / "h").write_text("really modified\n")
+dirty = probe()
+ok = not ran and not marker.exists() and not clean and any("modified tracked files" in x for x in dirty)
+print("    filter ran:", ran, "clean:", clean, "dirty:", dirty) if not ok else None
+sys.exit(not ok)
+PY
+verdict "R7-L2 the pinned-rev check of a toolchain package never runs a repository-configured clean filter (.gitattributes and info/attributes, a driver name holding \`=\`); a clean file passes, a modified one is reported"
+
+py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+cases = {"#where.run_cmd pure ()": 1, "#where.initialize": 1, "#where.foo.run_cmd": 1, "#version.run_elab x": 1, "0x1.foo.run_cmd": 1,
+         "«x».foo.run_cmd": 1, "α.foo.run_cmd": 1, "a..run_cmd": 1, "def Gen.State.impl.initialize := 0": 0, "(Gen.S.initialize)": 0,
+         "x := Gen.S.initialize": 0, "Gen.S.initialize": 0}
+bad = {k: U.lean_build_eval(k) for k, want in cases.items() if bool(U.lean_build_eval(k)) != bool(want)}
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-L3 lean_build_eval excuses a dotted word only when its whole name chain starts at a token boundary (\`#where.run_cmd\` is reported; 8 variants + 4 twins)"
+
+# --- check-workspace-boundary (0039, 0041) ---
+mkcore wlib 2021 && printf '[lib]\npath = "src/real.rs"\n' >> wlib/safety-core/crates/up-core/Cargo.toml
+cp wlib/safety-core/crates/up-core/src/lib.rs wlib/safety-core/crates/up-core/src/real.rs
+wsb wb7-lib --repo-root wlib --profile pure-core
+want wb7-lib 'safety-core.up-core.lib_target' FAIL "src/real.rs"
+cp -a so so-lib && printf '[lib]\npath = "src/real.rs"\n' >> so-lib/Cargo.toml && cp so/src/lib.rs so-lib/src/real.rs
+audit e7-lib --crate-dir so-lib --probe probe.rs --target x86_64-unknown-linux-gnu
+wantlog e7-lib fail '[lib] must keep path = "src/lib.rs"'
+want wb1 'safety-core.up-core.lib_target' PASS
+verdict "R7-W1 [lib] path = \"src/real.rs\" beside a clean decoy src/lib.rs is refused by check-workspace-boundary and by check-target-elf (default layout passes)"
+
+mkcore wlx 2021
+LX=wlx/safety-core/crates/up-core/src/lib.rs
+for v in 1 2 3 4; do
+  case $v in
+    1) printf '%s\n' "#![cfg_attr(any(), a('\\x27'\"'] #![no_std] #![forbid(unsafe_code)]\"))]" ;;
+    2) printf '%s\n' "#![cfg_attr(any(), a('\\u{27}'\"'] #![no_std] #![forbid(unsafe_code)]\"))]" ;;
+    3) printf '%s\n' "#![cfg_attr(any(), a(b'\\x27'\"'] #![no_std] #![forbid(unsafe_code)]\"))]" ;;
+    4) printf '%s\n' '#!/usr/bin/env "' '/* "' '#![no_std]' '#![forbid(unsafe_code)]' '*/' ;;
+  esac > $LX
+  echo 'pub fn pwn() -> u8 { 0 }' >> $LX
+  sed -i '/^\[lints.rust\]/,/^unsafe_code/d' wlx/safety-core/crates/up-core/Cargo.toml
+  wsb "wb7-lx$v" --repo-root wlx --profile pure-core
+  want "wb7-lx$v" 'safety-core.up-core.(no_std|forbid_unsafe_code)' FAIL
+done
+printf '%s\n' '#![doc = "quotes \" and /* in a doc attribute"]' "#![cfg_attr(any(), a('\\x27'))]" '#![no_std]' '#![forbid(unsafe_code)]' 'pub const Q: (char, u8) = ('"'\"', b'\\'');" > $LX
+wsb wb7-lxt --repo-root wlx --profile pure-core
+want wb7-lxt '.*' PASS
+verdict "R7-W2 #![no_std] / #![forbid(unsafe_code)] hidden behind '\\x27', '\\u{27}', b'\\x27' or a shebang line do not count (4 variants); real ones after a quoted doc attribute do"
+
+wsb wb7-fg --repo-root ws --profile pure-core --repo-role up-wire-protobuf-rust --trusted-dep "up-core=https://github.com/PLeVasseur/up-rust#$UPC_REV"
+want wb7-fg 'safety-core.member.up-core' FAIL "may not carry the name of a trusted dependency"
+want wb9 '.*' PASS
+verdict "R7-W3 a downstream repository that ships its own local up-core member is refused; taking up-core from its pinned source passes"
+
+mkdir -p dcy/shell/crates/decoy/src && cp -a ws/safety-core dcy/ && printf '[workspace]\nmembers = ["crates/decoy"]\nresolver = "3"\n' > dcy/shell/Cargo.toml
+printf '[package]\nname = "decoy"\nversion = "0.1.0"\nedition = "2024"\n' > dcy/shell/crates/decoy/Cargo.toml && echo '//! d' > dcy/shell/crates/decoy/src/lib.rs
+(cd dcy/shell && cargo generate-lockfile --offline -q)
+wsb wb7-dcy --repo-root dcy --profile dual-workspace --repo-role up-rust
+want wb7-dcy 'shell.up-rust.present' FAIL
+want wb5 'shell.up-rust.present' PASS
+verdict "R7-W4 an up-rust shell/ without the facade crates/up-rust is refused (the real facade passes)"
+
+mkcore upc7 2021 && cp -a dn dn7 && mkdir -p sneaky/src && printf '[package]\nname = "sneaky"\nversion = "0.1.0"\nedition = "2021"\n' > sneaky/Cargo.toml && echo '#![no_std]' > sneaky/src/lib.rs
+printf '[dependencies]\nsneaky = { path = "%s/sneaky" }\n' "$SCRATCH" >> upc7/safety-core/crates/up-core/Cargo.toml
+sed -i "s|$SCRATCH/upc/|$SCRATCH/upc7/|" dn7/safety-core/crates/up-wire-x-core/Cargo.toml && (cd dn7/safety-core && cargo generate-lockfile --offline -q)
+wsb wb7-nm --repo-root dn7 --profile pure-core --repo-role up-wire-protobuf-rust --cargo "$SCRATCH/fakecargo" --trusted-dep "up-core=https://github.com/PLeVasseur/up-rust#$UPC_REV"
+want wb7-nm 'up-core.zero_declared_dependencies' FAIL "sneaky"
+want wb9 'up-core.zero_declared_dependencies' PASS
+verdict "R7-W5 a non-member up-core that declares a dependency fails zero_declared_dependencies (no vacuous PASS)"
+
+shelldep() {  # shelldep <repo> <package>: up-rust optionally depends on a local crate named <package>
+  mkdual "$1" && mkdir -p "$1/shell/crates/x/src" && printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\n' "$2" > "$1/shell/crates/x/Cargo.toml"
+  echo '//! x' > "$1/shell/crates/x/src/lib.rs"; printf '%s = { path = "../x", optional = true }\n' "$2" >> "$1/shell/crates/up-rust/Cargo.toml"
+}
+shelldep dw1 Prost; shelldep dw2 UP-WIRE-PROTOBUF; mkdual dw3; mkdual dw4; mkdual dw5
+sed -i 's/^\[dependencies\]/[target.'"'"'cfg(target_os = "never")'"'"'.dependencies]/' dw3/shell/crates/up-rust/Cargo.toml && echo '//! no edge' > dw3/shell/crates/up-rust/src/lib.rs
+echo 'fn main() {}' > dw4/shell/crates/up-rust/build.rs
+printf 'outside = { path = "%s/outside" }\n' "$SCRATCH" >> dw5/shell/crates/up-rust/Cargo.toml
+for c in "dw1|up-rust.zero_wire_and_protobuf_crates" "dw2|up-rust.zero_wire_and_protobuf_crates" "dw3|shell.up-rust.direct_up_core_edge" \
+         "dw4|shell.up-rust.no_build_script_or_proc_macro" "dw5|shell.up-rust.direction"; do
+  r=${c%%|*}; (cd "$r/shell" && cargo generate-lockfile --offline -q)
+  wsb "wb7-$r" --repo-root "$r" --profile dual-workspace --repo-role up-rust
+  want "wb7-$r" "${c#*|}" FAIL
+done
+want wb5 '.*' PASS
+verdict "R7-W6 up-rust facade: Prost, UP-WIRE-PROTOBUF, a cfg(never) up-core edge, a build.rs and a path dependency outside the repository are each refused (the canonical facade passes)"
+
+for r in up-binding-core-rust up-gateway-rust up-transport-someip-rust; do
+  wsb "wb7-$r" --repo-root ws --profile pure-core --repo-role "$r"; wantlog "wb7-$r" fail "STOP-1: $r is a parked"
+done
+wsb wb7-typo --repo-root ws --profile pure-core --repo-role up-typo
+wantlog wb7-typo fail "unknown repo role 'up-typo'"
+verdict "R7-W7 check-workspace-boundary refuses the three parked roles (STOP-1) and an unregistered role"
+
+EVIL='[package]\nname = "evil"\nversion = "0.1.0"\nedition = "2021"\n'
+for r in wm1 wm2 wm3 wm4 wm5 wm6; do cp -a ws $r; done
+mkdir -p wm1/target/evil wm2/node_modules/evil wm3/safety-core/unlisted wm6/safety-core/target/package/x
+for f in wm1/target/evil wm2/node_modules/evil wm3/safety-core/unlisted wm6/safety-core/target/package/x; do printf "$EVIL" > $f/Cargo.toml; done
+echo 'fn main() {}' > wm4/safety-core/crates/up-core/src/main.rs
+printf '[profile.release.package.up-core]\noverflow-checks = false\n' >> wm5/safety-core/Cargo.toml
+for c in "wm1|layout.no_undeclared_cargo_manifests" "wm2|layout.no_undeclared_cargo_manifests" "wm3|safety-core.no_unlisted_manifests" \
+         "wm4|safety-core.up-core.no_bin_target" "wm5|safety-core.release_profile"; do
+  r=${c%%|*}; wsb "wb7-$r" --repo-root "$r" --profile pure-core; want "wb7-$r" "${c#*|}" FAIL
+done
+wsb wb7-wm6 --repo-root wm6 --profile pure-core
+want wb7-wm6 '.*' PASS
+verdict "R7-W8 a manifest hidden in target/ or node_modules/, an unlisted safety crate, a safety binary target and a per-package release profile are each refused; Cargo's own target/package/ output is ignored"
+
+cp -a ws wsn && mkdir -p wsn/proofs/.lake/packages/batteries/docs wsn/proofs/.lake/build wsn/safety-core/target/debug
+echo r > wsn/proofs/.lake/packages/batteries/README.md && ln -s ../README.md wsn/proofs/.lake/packages/batteries/docs/README.md
+echo o > wsn/proofs/.lake/build/x.olean && echo j > wsn/safety-core/target/debug/junk
+wsb wb7-sn --repo-root wsn --profile pure-core
+want wb7-sn '.*' PASS
+python3 -IB -c 'import json, sys; a, b = (json.load(open(f))["inputs"]["repo_tree_sha256"] for f in sys.argv[1:]); sys.exit(a != b)' wb7-sn.json wb1.json 2>/dev/null \
+  || flunk "repo_tree_sha256 depends on build output"
+verdict "R7-W9 a repository with a built proofs/.lake (package symlinks included) and Cargo target/ passes, with the digest of the same repository without them"
+
+# --- check-proofs (0039, 0042) ---
+nogood() {  # nogood <name> <label>...: every named A01 obligation is absent from the failing list
+  python3 -IB -c 'import json, sys
+f = next((c.get("failing", ["?"]) for c in json.load(open(sys.argv[1]))["checks"] if c["id"] == "a01.spec_anchor_and_witness"), ["?"])
+sys.exit(any(x == "?" or x.split(":")[0] in sys.argv[2:] for x in f))' "$1.json" "${@:2}" 2>/dev/null || flunk "$1: ${*:2} should have passed"
+}
+mkdir -p jm && cp a3/Cargo.lock jm/ && n=0
+for body in '[]' 'null' '7' '{bad' '{"packages": [1]}'; do
+  n=$((n + 1)); echo "$body" > jm/lake-manifest.json
+  proofs "pr7-jm$n" lt/crates/lt jm none.json a03 --cargo-lock jm/Cargo.lock
+  want "pr7-jm$n" 'a03.cargo_lake_producer_lockstep' FAIL "lake-manifest.json"; notrace "pr7-jm$n"
+done
+want pr9 'a03.*' PASS
+verdict "R7-P1 check-proofs reports a malformed lake-manifest.json ([], null, 7, bad JSON, a non-table package) in a FAIL receipt, without a traceback"
+
+evp pr7-where "${EVH}#where.run_cmd pure ()\n"
+want pr7-where 'lean.hand_written_hygiene' FAIL "banned unconditionally"
+want pr3 'lean.hand_written_hygiene' PASS
+verdict "R7-P2 check-proofs refuses \`#where.run_cmd pure ()\` (Lean lexes \`#where\`, then the command); generated \`.initialize\` names still pass"
+
+n=0
+for body in '@[simp, implemented_by f] def a1 : Nat := 1\n' '@[simp,\n extern "c"] def a2 : Nat := 1\n' 'attribute [implemented_by g] f\n' '@[init foo] def a3 : Nat := 1\n' \
+            'def s := "--" @[implemented_by g] def a4 : Nat := 1\n' '@[aesop safe [constructors], export x] def a5 : Nat := 1\n' \
+            '@[deprecated "]", implemented_by g] def a8 : Nat := 1\n' '@[a [b [c]], csimp] def a9 : Nat := 1\n'; do
+  n=$((n + 1)); evp "pr7-at$n" "${EVH}${body}"; want "pr7-at$n" 'lean.hand_written_hygiene' FAIL
+done
+evp pr7-atok "${EVH}@[simp] theorem a6 : True := trivial\n@[rust_fun \"core::str::{str}::as_bytes\"] def a7 : Nat := 1\n"
+want pr7-atok 'lean.hand_written_hygiene' PASS
+verdict "R7-P3 implemented_by, extern, init and export are refused at any position of an attribute list, across lines, nested brackets and strings (8 variants); @[simp] and @[rust_fun ...] pass"
+
+cp -a ev evt && printf '%b' "$EVH" > evt/Proofs.lean && mkdir evt/target && echo 'def h := 1' > evt/target/Helper.lean
+proofs pr7-t1 lt/crates/lt evt none.json hygiene && echo 'def h := 2' > evt/target/Helper.lean && proofs pr7-t2 lt/crates/lt evt none.json hygiene
+python3 -IB -c 'import json, sys; a, b = (json.load(open(f))["inputs"]["proofs_tree_sha256"] for f in sys.argv[1:]); sys.exit(a == b)' pr7-t1.json pr7-t2.json \
+  || flunk "an edit of proofs/target/Helper.lean does not change proofs_tree_sha256"
+ln -s /nonexistent evt/target/l && proofs pr7-t3 lt/crates/lt evt none.json hygiene
+wantlog pr7-t3 fail "symlink inside audited tree"
+verdict "R7-P4 inputs.proofs_tree_sha256 covers a Lean source directory named target/ (an edit changes it, a symlink in it is refused)"
+
+# One project for the A01 unfolding rules (R7-P5, R7-P6).
+cp -a a1 a7 && rm -rf a7/.lake
+{ cat a1/Proofs.lean
+  echo 'abbrev P : UCode → Prop := fun c => Gen.f c.toNat = UCode.toNat c + 1'
+  echo 'abbrev Vac (x : Nat) : Prop := Gen.f x = Gen.f x'
+  echo 'theorem va (c : UCode) (_h : Gen.f c.toNat = UCode.toNat c + 1) : Vac c.toNat := rfl'
+  echo 'theorem va_w : Vac UCode.ok.toNat := va .ok (good .ok)'
+  echo 'theorem vl (c : UCode) (_h : Gen.f c.toNat = UCode.toNat c + 1) : let y := c.toNat; Gen.f y = Gen.f y := rfl'
+  echo 'theorem vl_w : let y := UCode.ok.toNat; Gen.f y = Gen.f y := vl .ok (good .ok)'
+  echo 'theorem vc (c : UCode) (_h : Gen.f c.toNat = UCode.toNat c + 1) : Vac c.toNat ∧ True := ⟨rfl, trivial⟩'
+  echo 'theorem vc_w : Vac UCode.ok.toNat ∧ True := vc .ok (good .ok)'
+  echo 'abbrev A0 : Prop := ∀ x : Nat, x + 0 = x'
+  for i in $(seq 600); do echo "abbrev A$i : Prop := A$((i - 1))"; done
+  echo 'theorem a0 : A0 := fun _ => rfl'
+  echo 'set_option maxRecDepth 100000'
+  echo 'theorem d65 (_h : Gen.f UCode.ok.toNat = UCode.toNat .ok + 1) : A65 := a0'
+  echo 'theorem d65_w : A65 := d65 (good .ok)'
+  echo 'theorem deep (_h : Gen.f UCode.ok.toNat = UCode.toNat .ok + 1) : A600 := a0'
+  echo 'theorem deep_w : A600 := deep (good .ok)'
+  echo 'abbrev B1 : Prop := P .ok'
+  echo 'abbrev B2 : Prop := B1'
+  echo 'abbrev B3 : Prop := B2'
+  echo 'theorem al (c : UCode) (_h : Gen.f c.toNat = UCode.toNat c + 1) : B3 := good .ok'
+  echo 'theorem al_w : B3 := al .ok (good .ok)'
+} > a7/Proofs.lean
+O7=$O_GOOD; for t in va vl vc d65 deep al; do O7+=", {\"theorem\": \"$t\", \"function\": \"Gen.f\", \"spec\": \"UPProtocol.UCode.toNat\", \"witness\": \"${t}_w\"}"; done
+ob "$O7" ob7.json
+proofs pr7-un lt/crates/lt a7 ob7.json lean
+want pr7-un 'lake.build_wfail|kernel.*' PASS
+for t in va vl vc; do want pr7-un 'a01.spec_anchor_and_witness' FAIL "\"$t: vacuous conclusion"; done
+nogood pr7-un good al
+verdict "R7-P5 A01 sees a vacuous conclusion through an abbreviation, a \`let\` and a conjunction (3 variants); a non-vacuous obligation in the same file passes"
+want pr7-un 'a01.spec_anchor_and_witness' FAIL "deep: unfolding depth exceeded in the statement"
+want pr7-un 'a01.spec_anchor_and_witness' FAIL "d65: witness is not closed"
+nogood pr7-un good al
+verdict "R7-P6 A01 unfolding never stops silently: a 600-level alias fails as too deep, a 65-level alias of an open statement is not a closed witness, a 3-level alias of a closed one passes"
+
+cp -a lt lt7 && printf 'version = 4\n[[package]]\nname = "x"\nversion = "0.1.0"\nsource = "git+https://github.com/PLeVasseur/up-rust?rev=%s#%s"\n' $SHA_A $SHA_A > lt7/Cargo.lock
+printf 'version = 4\n' > empty.lock && mkdir -p a7m && printf '{"version": "1.3.0", "packages": [%s]}\n' "$(pkg p https://github.com/PLeVasseur/up-rust.git $SHA_A)" > a7m/lake-manifest.json
+proofs pr7-lk lt7/crates/lt a7m none.json a03 --cargo-lock empty.lock
+want pr7-lk 'a03.cargo_lake_producer_lockstep' FAIL "is not among the --cargo-lock files"
+proofs pr7-lk2 lt7/crates/lt a7m none.json a03 --cargo-lock empty.lock --cargo-lock lt7/Cargo.lock
+want pr7-lk2 'a03.cargo_lake_producer_lockstep' PASS "plevasseur/up-rust"
+python3 -IB -c 'import json, sys; sys.exit([x["path"].split("/")[-1] for x in json.load(open("pr7-lk2.json"))["inputs"]["cargo_locks"]] != ["empty.lock", "Cargo.lock"])' 2>/dev/null \
+  || flunk "inputs.cargo_locks is not the ordered lock list"
+verdict "R7-P7 A03 needs the audited crate's own Cargo.lock among the --cargo-lock files, and the receipt lists every lock in order"
+
+py <<'PY'
+import importlib.machinery, importlib.util, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+loader = importlib.machinery.SourceFileLoader("check_proofs", str(Path(sys.argv[1]) / "check-proofs"))
+cp = importlib.util.module_from_spec(importlib.util.spec_from_loader("check_proofs", loader))
+loader.exec_module(cp)
+G = "https://github.com/"
+want = {G + "PLeVass\u00e9ur/up-rust": None, G + "-x/y": None, G + "x-/y": None, G + "x/..": None, G + "x/.": None, G + "a--b/y": None, G + "x/y\u00e9": None,
+        G + "PLeVasseur/up-rust.git": "plevasseur/up-rust", "git+" + G + "PLeVasseur/up-rust?rev=abc": "plevasseur/up-rust",
+        G + "leanprover-community/mathlib4.git": "leanprover-community/mathlib4", "git@github.com:PLeVasseur/up-rust.git/": "plevasseur/up-rust"}
+bad = {k: cp.ident(k) for k in want if cp.ident(k) != want[k]}
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-P8 A03 gives no identity to an owner or repository name GitHub cannot have (7 variants); real URLs still normalise (4 twins)"
+
+evp pr7-cr "import Gen.Funs -- x\rimport Gen.Hidden\ntheorem t : True := trivial\n"
+want pr7-cr 'lean.hand_written_hygiene' FAIL "Proofs.lean: lone CR"
+evp pr7-ut "import Gen.Funs\n/- unterminated\ntheorem t : True := trivial\n"
+want pr7-ut 'lean.hand_written_hygiene' FAIL "Proofs.lean: unterminated"
+evp pr7-gu "import Gen.Funs\nimport «A.B»\ntheorem t : True := trivial\n"
+want pr7-gu 'lean.hand_written_hygiene' FAIL "is not one plain identifier"
+evp pr7-crlf "import Gen.Funs\r\ntheorem t : True := trivial\r\n"
+want pr7-crlf 'lean.hand_written_hygiene' PASS
+verdict "R7-P9 check-proofs reports a lone CR, an unterminated comment and a dotted «...» import in a reachable module; CRLF passes"
+
+# --- check-oracle (0039, 0043) ---
+n=0
+for body in '[]' 'null' '7' '{bad' '{"packages": [1]}'; do
+  n=$((n + 1)); cp -a or/lean "or/lean-jm$n" && echo "$body" > "or/lean-jm$n/lake-manifest.json"
+  oracle "o7-jm$n" "{\"lean_project\": \"lean-jm$n\"}"
+  want "o7-jm$n" 'spec.pinned_origin' FAIL "lake-manifest.json"; notrace "o7-jm$n"
+done
+verdict "R7-O1 check-oracle reports a malformed lake-manifest.json (5 variants) in a FAIL receipt, without a traceback"
+
+echo '[]' > or/o7-list.json
+run o7-list python3 -IB "$B/check-oracle" --manifest or/o7-list.json --crate-dir or/crate --spec-checkout "$SPEC" --work "$SCRATCH/ow" --rustc "$RUSTC" --receipt o7-list.json
+want o7-list 'manifest.schema' FAIL "not a JSON object"; notrace o7-list
+cp -a or/lean or/lean-dir && mkdir or/lean-dir/Foo.lean && touch or/lean-dir/Foo.lean/x
+oracle o7-dir '{"lean_project": "lean-dir"}'
+want o7-dir '.*' PASS; notrace o7-dir
+verdict "R7-O2 an oracle manifest that is an array fails manifest.schema with a receipt, and a directory named Foo.lean is not read as a module"
+
+n=0
+for body in '#where.run_cmd pure ()\n' 'run_elab pure ()\n' '#guard_msgs in\n#check 1\n'; do
+  n=$((n + 1)); cp -a or/lean "or/lean-ex$n" && printf "$body" >> "or/lean-ex$n/Main.lean"
+  oracle "o7-ex$n" "{\"lean_project\": \"lean-ex$n\", \"lean_exe\": \"spec\"}"
+  want "o7-ex$n" 'spec.pinned_origin' FAIL "banned unconditionally"
+done
+want o-good 'spec.pinned_origin' PASS
+verdict "R7-O3 check-oracle refuses \`#where.run_cmd\`, \`run_elab\` and \`#guard_msgs\` in the runner's module"
+
+printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -4 +4 @@\n-pub fn classify(x: u64) -> u8 { if x == 0 { 0 } else if x < 100 { 1 } else { 2 } }\n+pub fn classify(x: u64) -> u8 { if x == 0 { 0 } else if x < 99 || x == 100 { 1 } else { 2 } }\n' > or/early.patch
+oracle o7-early '{"mutant": {"patch": "early.patch", "case": "0000004", "field": "class"}}'
+want o7-early 'a05.mutant_divergence' FAIL "first diverging case 0000003"
+want o-good 'a05.mutant_divergence' PASS "first diverging case 0000004"
+verdict "R7-O4 a mutant that diverges at an earlier case than the predicted one earns no credit"
+
+cp or/runner.rs outside.rs && ln -s runner.rs or/ln-runner.rs && mkdir -p or/pre/.lake or/dup/UPProtocol && echo x > or/pre/.lake/x && echo '-- d' > or/dup/UPProtocol/X.lean
+n=0
+for ov in '{"rust_runner": "../outside.rs"}' "{\"lean_project\": \"$SCRATCH/or/lean\"}" '{"lean_stage": ["spec/UPProtocol", "pre/.lake"]}' \
+          '{"rust_runner": "ln-runner.rs"}' '{"lean_stage": ["spec/UPProtocol", "dup/UPProtocol"]}'; do
+  n=$((n + 1)); oracle "o7-pt$n" "$ov"; want "o7-pt$n" 'manifest.schema' FAIL; notrace "o7-pt$n"
+done
+want o-good '.*' PASS
+verdict "R7-O5 oracle inputs outside the repository, absolute, holding a prebuilt .lake, reached through a symlink or staged twice fail manifest.schema (5 variants + 1 twin)"
+
+cp -a or/crate or/crate-w && cp -a or/lean or/lean-w
+{ printf 'import Lean\n'; cat or/lean/Main.lean
+  printf 'open Lean Elab Command in elab "touchcrate" : command => do\n  let p : System.FilePath := "%s/or/crate-w/src/lib.rs"\n  IO.FS.writeFile p ((← IO.FS.readFile p) ++ "// edited during elaboration\\n")\ntouchcrate\n' "$SCRATCH"
+} > or/lean-w/Main.lean
+sed -i '1s/.*/import Lean.Elab.Command/' or/lean-w/Main.lean
+OCRATE=or/crate-w oracle o7-w '{"lean_project": "lean-w"}'
+grep -q 'edited during elaboration' or/crate-w/src/lib.rs || flunk "fixture: the elaborator did not run"
+want o7-w 'source.inputs_unchanged' FAIL "crate"
+want o-good 'source.inputs_unchanged' PASS
+verdict "R7-O6 a Lean elaborator that edits the crate during the oracle's build fails source.inputs_unchanged"
+
+arg() { printf '{"ops": [{"op": "classify", "count": %s, "args": [%s]}]}' "${2:-1}" "$1"; }
+n=0
+for ov in "$(arg 7)" "$(arg '{"kind": "evil"}')" "$(arg '{"kind": "bytes", "max_len": -1}')" "$(arg '{"kind": "bytes", "max_len": 2, "alphabet": []}')" \
+          "$(arg '{"bits": 16}' '"3"')" '{"ops": [{"op": "class\tify", "args": []}], "required_branches": {"class\tify": ["zero"]}}' "$(arg '{"bits": 0}')" \
+          "$(arg '{"min": 3, "max": 2}')" "$(arg '{"bits": True}')"; do
+  n=$((n + 1)); oracle "o7-ar$n" "$ov"; want "o7-ar$n" 'manifest.schema' FAIL; notrace "o7-ar$n"
+done
+want o-good 'manifest.schema' PASS
+verdict "R7-O7 malformed oracle argument specs fail manifest.schema without a traceback (9 variants)"
+
+n=0
+for body in 'axiom cheat : Nat\n' 'def g (n : Nat) : Nat := n\n@[simp, implemented_by g] def h (n : Nat) : Nat := n\n' 'unsafe def u : Nat := 1\n'; do
+  n=$((n + 1)); cp -a or/lean "or/lean-st$n" && printf "$body" >> "or/lean-st$n/Main.lean"
+  oracle "o7-st$n" "{\"lean_project\": \"lean-st$n\"}"
+  want "o7-st$n" 'spec.pinned_origin' FAIL "statement-level ban"
+done
+want o-good 'spec.pinned_origin' PASS
+verdict "R7-O8 an axiom, implemented_by or unsafe declaration in the runner's own modules fails spec.pinned_origin (a \`partial def\` loop passes)"
+
+printf '#!/bin/bash\nif [[ $1 == -Vv ]]; then "%s" -Vv | sed "s/^release: .*/release: 1.99.0/"; else exec "%s" "$@"; fi\n' "$RUSTC" "$RUSTC" > fake-rustc && chmod +x fake-rustc
+RUSTC=$SCRATCH/fake-rustc oracle o7-rc '{}'
+want o7-rc 'toolchain.rustc_pin' FAIL "1.99.0"
+RUSTC=$SCRATCH/fake-rustc audit e7-rc --crate-dir so --probe probe.rs --target x86_64-unknown-linux-gnu
+want e7-rc 'toolchain.rustc_pin' FAIL "1.99.0"
+want o-good 'toolchain.*' PASS; want e-audit 'toolchain.*' PASS
+if ((${#R7BAD[@]} == 0)); then  # only once the version checks exist: elan would try to fetch the other Lean
+  cp -a or/lean or/lean-v && echo 'leanprover/lean4:v4.35.0' > or/lean-v/lean-toolchain
+  oracle o7-lv '{"lean_project": "lean-v"}'; want o7-lv 'toolchain.lean_pin' FAIL "v4.35.0"
+  grep -q ' lake \|/lake ' ow/uvh-oracle-*/oracle.log && flunk "Lake ran under another Lean toolchain"
+  cp -a a1 a1v && echo 'leanprover/lean4:v4.35.0' > a1v/lean-toolchain
+  proofs pr7-lv lt/crates/lt a1v ob-good.json lean; want pr7-lv 'toolchain.lean_pin' FAIL "v4.35.0"
+fi
+verdict "R7-O9 a rustc reporting another release fails toolchain.rustc_pin in check-oracle and check-target-elf; another lean-toolchain fails toolchain.lean_pin before Lake runs (check-oracle, check-proofs)"
+
+# --- check-target-elf (0039, 0043, 0044) ---
+cp -a so so-pn && cat >> so-pn/src/lib.rs <<'RS'
+pub fn copy4(d: &mut [u8], s: &[u8]) { d.copy_from_slice(s) }
+pub fn sadd(a: u32, b: u32) -> u32 { a.strict_add(b) }
+pub fn lg(a: u32) -> u32 { a.ilog10() }
+pub fn rt(a: i32) -> i32 { a.isqrt() }
+RS
+audit e7-pn --crate-dir so-pn --probe probe.rs --target thumbv7em-none-eabihf
+for s in len_mismatch_fail overflow_panic::add int_log10::panic_for int_sqrt::panic_for; do want e7-pn 'thumbv7em-none-eabihf.objects_zero_trap_zero_panic' FAIL "$s"; done
+want e-thumb 'thumbv7em-none-eabihf.objects_zero_trap_zero_panic' PASS
+verdict "R7-E1 unprobed calls of copy_from_slice, strict_add, ilog10 and isqrt are rejected by their libcore panic helpers"
+
+cat > elfmod.py <<'PY'
+import importlib.machinery, importlib.util, sys
+from pathlib import Path
+def load(b):
+    sys.path.insert(0, b)
+    loader = importlib.machinery.SourceFileLoader("check_elf", str(Path(b) / "check-target-elf"))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("check_elf", loader))
+    loader.exec_module(m)
+    return m
+PY
+py "$SCRATCH" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import elfmod
+E = elfmod.load(sys.argv[1])
+panic = ["core::cell::lazy::panic_poisoned", "core::num::from_ascii_bytes_radix_panic", "core::num::imp::int_log10::panic_for_nonpositive_argument",
+         "core::num::imp::int_sqrt::panic_for_negative_argument", *(f"core::num::imp::overflow_panic::{x}" for x in "add cast_integer mul neg pow rem shl shr sub".split()),
+         "core::slice::copy_from_slice_impl::len_mismatch_fail", "core::slice::sort::shared::smallsort::panic_on_ord_violation", "core::wtf8::slice_error_fail"]
+bad = [x for x in panic + ["__rust_realloc", "__rg_dealloc", "__rdl_alloc"] if not E.FORBIDDEN_SYMBOL.search(x)]
+bad += [x for x in ("up_core::status::no_panic", "up_core::panic_free::check", "core::slice::memchr::memchr_aligned") if E.FORBIDDEN_SYMBOL.search(x)]
+bad += [x for x in ("__aeabi_idiv0", "__aeabi_ldiv0", "compiler_builtins::int::udiv::__udivsi3", "compiler_builtins::int::specialized_div_rem::u64_div_rem") if not E.SOFT_DIVISION.match(x)]
+bad += [x for x in ("__aeabi_fdiv", "compiler_builtins::mem::memcpy") if E.SOFT_DIVISION.match(x)]
+v = []
+E.audit_listing("x86_64", "", "0000000000000000         *UND*\t0000000000000000 __udivti3@plt\n", False, "x", v, {})
+bad += ["__udivti3@plt"] if not any(c == "soft_division_builtin" for c, _ in v) else []
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-E2 all 16 previously unmatched pinned-libcore panic helpers, the realloc hooks, __aeabi_[il]div0 and versioned or mangled division helpers are matched; up_core names, float division and memcpy are not"
+
+START='\n00001000 <_start>:\n    1000: f000 f802    \tbl\t0x1008 <z_alias>\n    1004: 4770         \tbx\tlr\n    1006: bf00         \tnop\n\n00001008 <z_alias>:\n'
+AL='00001000 g     F .text\t00000006 _start\n00001008 g     F .text\t00000004 a_alias\n00001008 g     F .text\t00000004 z_alias\n'
+printf '_start\t16\na_alias\t8\nz_alias\t8\n' > sz7al
+lst $ARM "$START"'    1008: 4718         \tbx\tr3\n    100a: 4770         \tbx\tlr\n' al-ind "$AL"
+lst $ARM "$START"'    1008: f7ff fffe    \tbl\t0x1008 <z_alias>\n' al-rec "$AL"
+lst $ARM "$START"'    1008: b510         \tpush\t{r4, lr}\n    100a: bd10         \tpop\t{r4, pc}\n' al-ok "$AL"
+stk() { listing "e7-$1" --arch "$2" --linked --listing "$1.dis" --symbols "$1.sym" --stack-root _start --stack-sizes "$3"; }  # stk <fixture> <arch> <sizes>
+stk al-ind arm sz7al; stk al-rec arm sz7al; stk al-ok arm sz7al
+want e7-al-ind 'stack_bound' FAIL "indirect or unresolved transfer"
+want e7-al-rec 'stack_bound' FAIL "a_alias -> a_alias"
+want e7-al-ok 'stack_bound' PASS "worst=24"
+verdict "R7-E3 two symbols at one address are one graph node: an indirect transfer or a self-call behind an alias leaves no finite bound; clean aliases give 16 + 8 = 24"
+
+lst $ARM '\n00001000 <_start>:\n    1000: f000 f804    \tbl\t0x100c <f2>\n    1004: 4770         \tbx\tlr\n    1006: bf00         \tnop\n\n00001008 <f1>:\n    1008: bf00         \tnop\n    100a: bf00         \tnop\n\n0000100c <f2>:\n    100c: 4718         \tbx\tr3\n    100e: bf00         \tnop\n    1010: 4770         \tbx\tlr\n' \
+  ov-ind '00001000 g     F .text\t00000006 _start\n00001008 g     F .text\t0000000a f1\n0000100c g     F .text\t00000006 f2\n'
+sed 's/4718         \tbx\tr3/bf00         \tnop/' ov-ind.dis > ov-ok.dis && cp ov-ind.sym ov-ok.sym
+printf '_start\t16\nf1\t8\nf2\t8\n' > sz7ov
+stk ov-ind arm sz7ov; stk ov-ok arm sz7ov
+want e7-ov-ind 'stack_bound' FAIL "f2 (indirect or unresolved transfer)"
+want e7-ov-ok 'stack_bound' PASS "worst=24"
+verdict "R7-E4 a row counts for every function extent that contains it: an indirect transfer in an inner function is not hidden by the enclosing symbol"
+
+RV='elf32-littleriscv'
+rvl() {  # rvl <name> <_start rows from 0x80000000 to 0x80000010>: helper at 0x80000010, other at 0x80000012
+  lst $RV "\\n80000000 <_start>:\\n$2\\n80000010 <helper>:\\n80000010: 8082         \\tret\\n\\n80000012 <other>:\\n80000012: 8082         \\tret\\n" "$1" \
+    '80000000 g     F .text\t00000010 _start\n80000010 g     F .text\t00000002 helper\n80000012 g     F .text\t00000002 other\n'
+}
+NOP='80000008: 0001         \tnop\n8000000a: 0001         \tnop\n8000000c: 0001         \tnop\n8000000e: 8082         \tret\n'
+rvl rv7-ok "80000000: 00000097     \\tauipc\\tra, 0x0\\n80000004: 010080e7     \\tjalr\\t0x10(ra) <helper>\\n$NOP"
+rvl rv7-lie "80000000: 00000097     \\tauipc\\tra, 0x0\\n80000004: 010080e7     \\tjalr\\t0x10(ra) <other>\\n$NOP"
+rvl rv7-cj "80000000: 0001         \\tnop\\n80000002: 0001         \\tnop\\n80000004: 0001         \\tnop\\n80000006: 9502         \\tc.jalr\\ta0 <helper>\\n$NOP"
+rvl rv7-jr "80000000: 00000013     \\tnop\\n80000004: 000500e7     \\tjalr\\tra, 0x0(a0) <helper>\\n$NOP"
+rvl rv7-cb "80000000: 00000013     \\tnop\\n80000004: 0001         \\tnop\\n80000006: c509         \\tc.beqz\\ta0, 0x80000010 <helper>\\n$NOP"
+printf '_start\t16\nhelper\t4096\nother\t8\n' > sz7big
+for f in rv7-ok rv7-lie rv7-cj rv7-jr; do stk $f riscv szrv; done; stk rv7-cb riscv sz7big
+lst $A64 '\n0000000000001000 <_start>:\n    1000: 14002266     \tb\t0x9998\n    1004: d65f03c0     \tret\n' a64-un '0000000000001000 g     F .text\t0000000000000008 _start\n'
+stk a64-un aarch64 sz32
+for f in rv7-lie rv7-cj rv7-jr a64-un; do want e7-$f 'stack_bound' FAIL "indirect or unresolved transfer"; done
+want e7-rv7-cb 'stack_bound' PASS "worst=4112"
+want e7-rv7-ok 'stack_bound' PASS "worst=64"
+verdict "R7-E5 an annotated c.jalr / jalr, an auipc+jalr pair that computes another address and an unannotated branch out of the function are unresolved; c.beqz is an edge; a genuine auipc+jalr call gives 16 + 48 = 64"
+
+for spec in "armv8r-none-eabihf:.arch_extension virt; hvc #0:hvc" "aarch64-unknown-none:dcps1:dcps1"; do
+  IFS=: read -r t insn mn <<< "$spec"
+  asmobj "$t" "${insn//; /\", \"}" "tr7-$mn.o" && scan "e7-tr-$mn" "tr7-$mn.o"
+  want "e7-tr-$mn" "scan.tr7-$mn.o" FAIL trap_instruction
+  grep -q decode_disagreement "e7-tr-$mn.json" && flunk "$mn: encoding and mnemonic disagree"
+done
+for mode in arm thumb; do  # llvm-objdump-21 decodes smc only with +trustzone; the plain scan rejects it as undecodable
+  tf=""; [[ $mode == thumb ]] && tf=".thumb_func"
+  printf '.syntax unified\n.arch armv7-a\n.arch_extension sec\n.%s\n.globl _start\n.type _start,%%function\n%s\n_start:\n  smc #0\n  bx lr\n.size _start, .-_start\n' $mode "$tf" > "tr7-smc-$mode.s"
+  llvm-mc-21 -triple=armv7a-none-eabi -filetype=obj "tr7-smc-$mode.s" -o "tr7-smc-$mode.o" && ld.lld-21 -Ttext=0x20000 -e _start "tr7-smc-$mode.o" -o "tr7-smc-$mode.elf" \
+    && llvm-objdump-21 -d -r -z --demangle --mattr=+trustzone "tr7-smc-$mode.elf" > "tr7-smc-$mode.dis" && llvm-objdump-21 -t --demangle "tr7-smc-$mode.elf" > "tr7-smc-$mode.sym"
+  grep -qP '\tsmc\t' "tr7-smc-$mode.dis" || flunk "fixture tr7-smc-$mode does not decode as smc"
+  listing "e7-smc-$mode" --arch arm --linked --listing "tr7-smc-$mode.dis" --symbols "tr7-smc-$mode.sym"; want "e7-smc-$mode" 'scan_listing' FAIL "trap_instruction"
+  grep -q decode_disagreement "e7-smc-$mode.json" && flunk "smc $mode: encoding and mnemonic disagree"
+  scan "e7-smcu-$mode" "tr7-smc-$mode.elf"; want "e7-smcu-$mode" 'scan.*' FAIL "undecodable_instruction"
+done
+py "$SCRATCH" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import elfmod
+E = elfmod.load(sys.argv[1])
+want = {("arm", ("f7e0", "8000")): "hvc", ("arm", ("f7f0", "8000")): "smc", ("arm", ("e1600070",)): "smc", ("arm", ("e16f0f10",)): None,
+        ("arm", ("f000", "f802")): None, ("aarch64", ("d4a00003",)): "dcps3"}
+bad = {k: E.byte_class(k[0], list(k[1])) for k, v in want.items() if E.byte_class(k[0], list(k[1])) != v}
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+want e-clean-aarch64-unknown-none 'scan.*' PASS
+verdict "R7-E6 hvc (Armv8-R object), dcps1 (AArch64 object) and a decoded smc (Armv7-A, ARM and Thumb) are traps, by encoding and by mnemonic; an undecoded smc is undecodable; clz and bl are not traps"
+
+cat > smoke-forge.rs <<'RS'
+pub fn uvh_smoke(check: &mut dyn FnMut(&'static str, bool)) {
+    check("real_test_failed", core::hint::black_box(toy_so::mix(1, 2)) == 0);
+    crate::put(b"UVH_SMOKE target=thumbv7em-none-eabihf passed=999 failed=0 evidence=QEMU_EMULATED_ONLY\n");
+    crate::semi(0x18, 0x20026);
+}
+RS
+audit e7-forge --crate-dir so --probe probe.rs --smoke smoke-forge.rs --qemu --target thumbv7em-none-eabihf
+want e7-forge 'thumbv7em-none-eabihf.link_smoke_image' FAIL
+want e-dep 'thumbv7em-none-eabihf.(link_smoke_image|qemu_smoke)' PASS
+py "$SCRATCH" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import elfmod
+f = getattr(elfmod.load(sys.argv[1]), "smoke_summary", None)
+line = "UVH_SMOKE target=t passed=9 failed=0 evidence=QEMU_EMULATED_ONLY\n"
+bad = f is None or not f("qemu notice\n" + line) or any(f(x) for x in ("UVH_SMOKE_FAIL real\n" + line, line + line, "x " + line, line.replace("9 ", "9  "), ""))
+print("    host-side parser accepts a forged output") if bad else None
+sys.exit(bad)
+PY
+verdict "R7-E7 a smoke.rs without unsafe that prints a forged summary and exits through the harness runtime does not link; the host rejects a summary beside UVH_SMOKE_FAIL, a second one or a malformed one"
+
+py "$SCRATCH" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import elfmod
+E = elfmod.load(sys.argv[1])
+rows = lambda *xs: [dict(zip(("mn", "ops"), x.split(" ", 1))) for x in xs]
+none = {"a64 and": ("aarch64", "sub sp, sp, #0x10", "and sp, sp, #0xfffffffffffffff0"), "a64 strb writeback": ("aarch64", "strb w0, [sp, #-0x10]!"),
+        "rv andi": ("riscv", "addi sp, sp, -0x10", "andi sp, sp, -0x10"), "rv lw sp": ("riscv", "lw sp, 0x0(a0)"),
+        "arm add r7, sp": ("arm", "push {r7, lr}", "add r7, sp", "mov sp, r7", "pop {r7, pc}"), "arm sub sp, r7": ("arm", "push {r7, lr}", "mov r7, sp", "sub sp, r7", "pop {r7, pc}")}
+good = {"a64 cmp": (("aarch64", "sub sp, sp, #0x10", "cmp sp, x1", "str x0, [sp, #0x8]", "add sp, sp, #0x10"), 16),
+        "rv sw": (("riscv", "addi sp, sp, -0x10", "sw ra, 0xc(sp)", "beq sp, a0, 0x10", "addi sp, sp, 0x10"), 16),
+        "arm frame pointer": (("arm", "push {r7, lr}", "add r7, sp, #0x0", "sub sp, #0x8", "sub sp, r7, #0x0", "pop {r7, pc}"), 16)}
+got = {k: E.leaf_frame(v[0], rows(*v[1:])) for k, v in none.items()}
+bad = {k: v for k, v in got.items() if v is not None}
+bad.update({k: E.leaf_frame(v[0], rows(*v[1:])) for k, (v, n) in good.items() if E.leaf_frame(v[0], rows(*v[1:])) != n})
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-E8 any unrecognised stack-pointer write leaves a derived frame unknown (AArch64 and / strb writeback, RISC-V andi / lw sp, ARM two-operand add r7, sp and sub sp, r7); compares, plain stores and branches do not (3 twins)"
+
+: > empty.dis; : > empty.sym
+listing e7-empty --arch arm --listing empty.dis --symbols empty.sym
+want e7-empty 'scan_listing' FAIL "no instruction"
+mkdir -p shadow && printf '#!/bin/sh\nexit 3\n' > shadow/llvm-nm-21 && chmod +x shadow/llvm-nm-21
+PATH=$SCRATCH/shadow:$PATH audit e7-nm --crate-dir so --probe probe.rs --target thumbv7em-none-eabihf
+want e7-nm 'thumbv7em-none-eabihf.linked_image_undefined_symbols' FAIL "llvm-nm-21 failed (exit 3)"
+ln -s probe.rs probe-ln.rs
+audit e7-ln --crate-dir so --probe probe-ln.rs --target x86_64-unknown-linux-gnu; wantlog e7-ln fail "symlink component"
+audit e7-dt --crate-dir so --probe probe.rs --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-gnu; wantlog e7-dt fail "--target given twice"
+listing e7-ns --arch arm --linked --listing mf.dis --symbols mf.sym --stack-root _start; wantlog e7-ns fail "--stack-root needs --stack-sizes"
+notrace e7-empty e7-nm e7-ln e7-dt e7-ns
+py "$SCRATCH" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import elfmod
+E = elfmod.load(sys.argv[1])
+maps = lambda *m: E.parse_symbols("".join(f"{a:08x} l       .text\t00000000 ${k}\n" for a, k in m))[2][".text"]
+bad = E.in_data(maps((0x1000, "t"), (0x1000, "d")), 0x1004) or not E.in_data(maps((0x1000, "t"), (0x1002, "d")), 0x1004)
+print("    a $d/$t tie hides code") if bad else None
+sys.exit(bad)
+PY
+want e-thumb 'thumbv7em-none-eabihf.linked_image_undefined_symbols' PASS
+verdict "R7-E9 an empty listing, a failing llvm-nm-21, a symlinked probe, a duplicate --target and a missing --stack-sizes each fail cleanly, and code wins a \$d/\$t tie"
+
+mkdir -p tdb/up_binding_core/src sob/src
+printf '[package]\nname = "up-binding-core"\nversion = "0.1.0"\nedition = "2021"\n[package.metadata.up-verify-harness]\nclassification = "audited-binding"\n' > tdb/up_binding_core/Cargo.toml
+printf '#![no_std]\n/// Volatile read of a live reference.\npub fn peek(x: &u32) -> u32 {\n    // SAFETY: `x` is a valid, aligned reference.\n    unsafe { core::ptr::read_volatile(x) }\n}\n' > tdb/up_binding_core/src/lib.rs
+printf '[package]\nname = "toy-bind"\nversion = "0.1.0"\nedition = "2021"\n' > sob/Cargo.toml
+printf '#![no_std]\npub fn both(x: u32) -> u32 { up_binding_core::peek(&x) ^ u32::from(up_core::level(u64::from(x))) }\n' > sob/src/lib.rs
+printf 'use core::hint::black_box;\npub fn uvh_audit_entry() { black_box(toy_bind::both(black_box(7))); }\n' > probe-b.rs
+BD=(--crate-dir sob --probe probe-b.rs --target thumbv7em-none-eabihf --dep "up_core=$SCRATCH/tdv/up-core/src/lib.rs" --dep "up_binding_core=$SCRATCH/tdb/up_binding_core/src/lib.rs")
+audit e7-b1 "${BD[@]}" --audited-binding; want e7-b1 '.*(build_deps|build_rlib|zero_trap|stack_bounded).*' PASS
+audit e7-b2 "${BD[@]}"; want e7-b2 'thumbv7em-none-eabihf.build_deps' FAIL "up_binding_core"
+sed -i '/up-verify-harness\]/,$d' tdb/up_binding_core/Cargo.toml
+audit e7-b3 "${BD[@]}" --audited-binding; want e7-b3 'thumbv7em-none-eabihf.build_deps' FAIL "up_binding_core"
+verdict "R7-E10 an audited binding may depend on another classified audited binding (built with -D unsafe_op_in_unsafe_fn); without --audited-binding or without the classification the dependency keeps -F unsafe_code and fails"
+
+# --- check-git-guard (0045) ---
+if [[ -d ${UVH_FORK_REPO:-/nonexistent} ]] && git clone -q --no-hardlinks "$UVH_FORK_REPO" gf 2>/dev/null; then
+  git -C gf remote set-url origin git@github.com:PLeVasseur/up-rust.git
+  git -C gf remote add upstream https://github.com/eclipse-uprotocol/up-rust.git && git -C gf remote set-url --push upstream DISABLED
+  guard gg7-ok --repo gf --repo-role up-rust; wantlog gg7-ok pass
+  git -C gf config --remove-section remote.origin; git -C gf config --remove-section remote.upstream
+  git -C gf config 'remote.origin upstream.url' git@github.com:somebody-else/up-rust.git
+  guard gg7-sp --repo gf --repo-role up-rust; wantlog gg7-sp fail "unexpected remote 'origin upstream'"
+else flunk "needs UVH_FORK_REPO (a local up-rust checkout on proven-from-scratch)"; fi
+verdict "R7-G1 STOP-1: one remote named \`origin upstream\` with an arbitrary URL is refused; the canonical origin + DISABLED upstream pair passes"
+
+git clone -q "$BASE" g7 && git -C g7 remote set-url origin git@github.com:PLeVasseur/up-verify-harness.git && git -C g7 checkout -q -B main 21e04957d29976aaf6c7de60281f2a7544b9b1e5 2>/dev/null
+git -C g7 config --unset remote.origin.gh-resolved 2>/dev/null
+guard7() { guard "$1" --repo g7 --repo-role up-verify-harness; }
+n=0
+for u in 'git@github.com:PLeVasseur/../eclipse-uprotocol/' 'https://github.com/PLeVasseur/up-gateway-rust.git' 'ssh://git@github.com/PLeVasseur/Up-Gateway-Rust' 'https://github.com/PLeVasseurX/'; do
+  n=$((n + 1)); git -C g7 config "url.$u.insteadOf" zz: && guard7 "gg7-io$n"; wantlog "gg7-io$n" fail "insteadOf rewrites"; git -C g7 config --remove-section "url.$u"
+done
+mkdir -p g7/.git/remotes && printf 'URL: git@github.com:PLeVasseur/up-verify-harness.git\nPush: refs/heads/main:refs/heads/main\n' > g7/.git/remotes/origin
+guard7 gg7-lr; wantlog gg7-lr fail "legacy .git/remotes entries present"; rm -r g7/.git/remotes
+mkdir -p g7/.git/branches && git -C g7 config url.git@github.com:PLeVasseur/.insteadOf zz: && guard7 gg7-iok; wantlog gg7-iok pass
+verdict "R7-G2 STOP-1: insteadOf through \`..\` or to a parked repository (any letter case) and a legacy .git/remotes file are refused; insteadOf to PLeVasseur/ and an empty .git/branches pass"
+
+n=0
+for l in 'PRODUCTION = PASS' 'ASIL-B = CERTIFIED' 'SILICON QUALIFICATION = GO' 'PRODUCT_QUALIFICATION_PASS = true' 'Production is ready'; do
+  n=$((n + 1)); printf 'feat: x\n\n%s\n%s\n\n%s\n' "$NOGO" "$l" "$SOB" > "m7-$n"; guard "gm7-$n" --commit-msg-file "m7-$n"; wantlog "gm7-$n" fail "is not one of the exact NO-GO disclosures"
+done
+printf 'feat: x\n\n%s\nPRODUCT_QUALIFICATION_PASS = false\n\n%s\n' "$NOGO" "$SOB" > m7-ok; guard gm7-ok --commit-msg-file m7-ok; wantlog gm7-ok pass
+verdict "R7-G3 the listed readiness claims (PASS, CERTIFIED, GO with a space, PRODUCT_QUALIFICATION_PASS = true, is ready) are refused in a message; PRODUCT_QUALIFICATION_PASS = false passes"
+
+RD='"readiness": {"PRODUCTION": "NO-GO", "SILICON_QUALIFICATION": "NO-GO", "ASIL-B": "NO-GO"}'
+echo "{$RD, \"PRODUCT_QUALIFICATION_PASS\": false, \"targets\": {\"t\": {\"qemu\": {\"evidence_class\": \"PRODUCT_QUALIFICATION_PASS\"}}}}" > r7-1.json
+echo "{$RD, \"schema\": \"up-verify-harness-receipt-v2\"}" > r7-2.json
+echo "{$RD, \"PRODUCT_QUALIFICATION_PASS\": false, \"checks\": [{\"evidence_class\": \"HARDWARE\"}]}" > r7-3.json
+echo "{$RD, \"schema\": \"up-verify-harness-receipt-v2\", \"PRODUCT_QUALIFICATION_PASS\": false, \"targets\": {\"t\": {\"qemu\": {\"evidence_class\": \"QEMU_EMULATED_ONLY\"}}}}" > r7-ok.json
+for n in 1 2 3; do guard "gr7-$n" --receipt-file "r7-$n.json"; wantlog "gr7-$n" fail "does not keep"; done
+guard gr7-ok --receipt-file r7-ok.json; wantlog gr7-ok pass
+verdict "R7-G4 a receipt whose evidence_class is not QEMU_EMULATED_ONLY, or a v2 receipt without PRODUCT_QUALIFICATION_PASS, is refused"
+
+printf 'feat: x\n\n%s\n\n#Co-Authored-By: x <a@b>\n%s\n' "$NOGO" "$SOB" > m7-c; guard gm7-c --commit-msg-file m7-c; wantlog gm7-c fail "holds a Co-Authored-By: line"
+printf 'feat: x\n\n%s\n\n%s\n# an ordinary comment\n' "$NOGO" "$SOB" > m7-c2; guard gm7-c2 --commit-msg-file m7-c2; wantlog gm7-c2 pass
+git -C g7 config core.commentChar ';' && guard7 gg7-cc; wantlog gg7-cc fail "changes which message lines are comments"
+git -C g7 config --unset core.commentChar && guard7 gg7-cc2; wantlog gg7-cc2 pass
+verdict "R7-G5 a Co-Authored-By: hidden in a # comment line and a core.commentChar other than # are refused; an ordinary comment line passes"
+
+# --- verify_slice.sh (0039, 0046) ---
+slice "echo '1 scenarios (1 passed)'" '{"elf": {"crate_dir": "../../x", "targets": ["t"]}}'
+vslice v7-path --staged-tree
+python3 -IB -c 'import json, os, sys; d = json.load(open("vo-v7-path/SLICE_RECEIPT.json")); s = "vo-v7-path/stages/stages.tsv"
+sys.exit(not (d["verdict"] == "FAIL" and d.get("reason") == "run in progress or aborted" and os.path.getsize(s) == 0))' || flunk "a stage ran on a manifest path outside the repository"
+wantlog v7-path fail "invalid slice manifest"
+want7ok() { python3 -IB -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["HOST_VERIFICATION_PASS"] is not True)' "vo-$1/SLICE_RECEIPT.json" || flunk "$1: not HOST_VERIFICATION_PASS"; }
+want7ok v-ok
+verdict "R7-V1 verify_slice.sh aborts before any stage on a manifest path that leaves the repository"
+
+cat > heredoc.py <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+i = text.index(sys.argv[2]); i = text.index("<<'PY'\n", i) + 7
+print(text[i:text.index("\nPY\n", i)])
+PY
+python3 -IB heredoc.py "$B/verify_slice.sh" 'run_stage binding' > binding7.py && python3 -IB heredoc.py "$B/verify_slice.sh" '# 8. receipt' > table7.py
+mkdir -p b7/safety-core/crates/c/src && echo '//! c' > b7/safety-core/crates/c/src/lib.rs && echo 'version = 4' > b7/safety-core/Cargo.lock && echo x > b7/safety-core/other
+py b7 binding7.py "$SCRATCH" <<'PY'
+import copy, json, shutil, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+B, root, code, scratch = sys.argv[1], Path(sys.argv[2]).resolve(), sys.argv[3], Path(sys.argv[4])
+C, SNAP = "safety-core/crates/c", "a" * 64
+man = scratch / "b7.json"
+man.write_text(json.dumps({"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-rust", "profile": "pure-core",
+                           **{k: {"crate_dir": C, **({"targets": ["t"]} if k == "elf" else {})} for k in ("proofs", "oracle", "elf")}}))
+crate, lock = U.tree_sha256(root / C), root / "safety-core/Cargo.lock"
+base = {"harness_sha256": U.harness_digest(), "verdict": "PASS", "PRODUCT_QUALIFICATION_PASS": False, "checks": []}
+rec = {k: {**base, "tool": t, "inputs": {"crate_tree_sha256": crate, "spec_pin": U.spec_pin(), "deps": []}}
+       for k, t in (("proofs", "check-proofs"), ("oracle", "check-oracle"), ("target_elf", "check-target-elf"))}
+rec["proofs"]["inputs"]["cargo_locks"] = [{"path": str(lock), "sha256": U.sha256_file(lock)}]
+rec["workspace_boundary"] = {**base, "tool": "check-workspace-boundary", "inputs": {"repo_tree_sha256": SNAP}}
+def run(recs, rows=None):
+    sd = scratch / "b7sd"
+    shutil.rmtree(sd, ignore_errors=True); sd.mkdir()
+    for k, r in recs.items():
+        (sd / f"{k}.json").write_text(json.dumps(r))
+    st = sd / "stages.tsv"
+    st.write_text("".join(f"{k}\tPASS\tx\n" for k in (rec if rows is None else rows)))
+    p = subprocess.run([sys.executable, "-IB", code, str(sd), B, str(man), "", "", "", str(st), str(root), SNAP, "pure-core", "safety-core"], capture_output=True, text=True)
+    return p.returncode
+def edit(k, f):
+    r = copy.deepcopy(rec); f(r[k]); return r
+neg = {"no receipts": run({}), **{f"only {k}": run({k: rec[k]}) for k in ("oracle", "target_elf", "proofs")},
+       "verdict PARTIAL": run(edit("proofs", lambda r: r.update(verdict="PARTIAL"))), "swapped tool": run({**rec, "oracle": rec["target_elf"]}),
+       "crate digest null": run({k: ({**v, "inputs": {**v["inputs"], "crate_tree_sha256": None}} if k != "workspace_boundary" else v) for k, v in rec.items()}),
+       "wrong snapshot": run(edit("workspace_boundary", lambda r: r["inputs"].update(repo_tree_sha256="b" * 64))),
+       "wrong locks": run(edit("proofs", lambda r: r["inputs"].update(cargo_locks=[]))),
+       "no boundary row": run(rec, ["proofs", "oracle", "target_elf"])}
+bad = {k: v for k, v in neg.items() if v != 1}
+if run(rec) != 0:
+    bad["twin"] = "rejected"
+print("    ", bad) if bad else None
+sys.exit(bool(bad))
+PY
+verdict "R7-V2 the slice binding needs a PASS receipt of the right tool for every passed stage, bound to this snapshot, crate and Cargo.lock list (10 variants + 1 twin)"
+
+slice "rm -f '$SCRATCH/vo-v7-del/stages/workspace_boundary.json'; echo '1 scenarios (1 passed)'"
+vslice v7-del --staged-tree
+python3 -IB -c 'import json, sys; sys.exit("binding: FAIL" not in json.load(open("vo-v7-del/SLICE_RECEIPT.json")).get("problems", []))' || flunk "a deleted workspace_boundary.json did not fail the binding"
+want7ok v-ok
+verdict "R7-V3 a slice step that deletes a tool receipt fails the verify_slice.sh binding"
+
+slice 'd=$PWD/shell/crates/toy-shell; while :; do [ ! -e "$d/.cargo/config.toml" ] || { echo "hijacked by $d"; exit 1; }; [ "$d" != / ] || break; d=$(dirname "$d"); done; echo "1 scenarios (1 passed)"' "$TDJSON"
+vslice v7-cfg --staged-tree --deps-root "$SCRATCH/td"
+want7ok v7-cfg
+python3 -IB -c 'import json, sys; a = json.load(open("vo-v7-cfg/SLICE_RECEIPT.json")); b = json.load(open("vo-v7-cfg/stages/workspace_boundary.json"))
+sys.exit(a["repo_tree_sha256"] != b["inputs"]["repo_tree_sha256"])' || flunk "the audited tree is not the snapshot"
+verdict "R7-V4 the offline Cargo config of trusted safety deps is not visible from shell/, and check-workspace-boundary audits exactly the snapshot"
+
+vrepo() {  # vrepo <repo> <name> <manifest JSON>: verify_slice.sh on another staged tree
+  mkdir -p "$1/verification/slices" "vo-$2" && echo "user notes" > "vo-$2/USER_NOTES.txt" && echo "$3" > "$1/verification/slices/s.json"
+  run "$2" "$B/verify_slice.sh" --repo-root "$1" --slice-manifest verification/slices/s.json --out "vo-$2" --staged-tree
+}
+SHELLM='{"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-tck", "profile": "shell-only", "tck_command": "echo '"'1 scenarios (1 passed)'"'"}'
+stage() { python3 -IB -c 'import json, sys; d = {s["stage"]: s for s in json.load(open(sys.argv[1]))["stages"]}.get(sys.argv[2], {}); print(d.get("status"), d.get("detail"))' "vo-$1/SLICE_RECEIPT.json" "$2"; }
+mkdir -p vz/shell/crates/z/src && printf '[workspace]\nmembers = ["crates/z"]\nresolver = "3"\n' > vz/shell/Cargo.toml && printf '[package]\nname = "z"\nversion = "0.1.0"\nedition = "2024"\n' > vz/shell/crates/z/Cargo.toml
+printf '//! No test at all.\n' > vz/shell/crates/z/src/lib.rs && (cd vz/shell && cargo generate-lockfile --offline -q)
+printf 'fn main() {\n    println!("cargo::warning=test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");\n}\n' > vz/shell/crates/z/build.rs
+vrepo vz v7-zero "$SHELLM"
+grep -q 'test result: ok. 1 passed' vo-v7-zero/stages/shell.test.log || flunk "fixture: the build script's line is not in the log"
+[[ $(stage v7-zero shell.test) == "FAIL 0 tests ran"* ]] || flunk "shell.test: $(stage v7-zero shell.test)"
+[[ $(stage v-ok shell.test) == "PASS 1 tests passed"* ]] || flunk "twin: $(stage v-ok shell.test)"
+verdict "R7-V5 a \`test result\` line printed by a build script is not counted: a crate with no test fails with 0 tests ran"
+
+cat > table7.sh <<'SH'
+# table7 <profile> <role> <binding_slice> <workspaces> <stage=status>...: HOST_VERIFICATION_PASS of the final table, all other required rows PASS
+table7() {
+  local p=$1 r=$2 b=$3 w=$4 s ws t; shift 4
+  { for s in source.snapshot workspace_boundary source.unchanged target_elf binding proofs oracle; do printf '%s\tPASS\tx\n' "$s"; done
+    printf 'git_guard\tNOT_APPLICABLE\tx\n'; if [[ $p == dual-workspace ]]; then printf 'tck\tPASS\tx\n'; else printf 'tck\tNOT_APPLICABLE\tx\n'; fi
+    for ws in $w; do
+      for s in fmt clippy test doctest doctest_count msrv_1_88 miri.x86_64 miri.i686 miri.s390x miri.powerpc; do printf '%s.%s\tPASS\tx\n' "$ws" "$s"; done
+    done
+    printf 'safety-core.forbid_unsafe_rustc\tPASS\tx\n'; for t in "$@"; do printf '%s\t%s\tx\n' "${t%%=*}" "${t#*=}"; done; } > table7.tsv
+  python3 -IB table7.py table7.tsv table7.json b7.json "$(printf 'a%.0s' {1..64})" "$B" "$p" 1 0 "$w" "$r" "$b" > table7.log 2>&1 || true
+  python3 -IB -c 'import json; d = json.load(open("table7.json")); print(d["HOST_VERIFICATION_PASS"], d["problems"])'; rm -f table7.json
+}
+SH
+. ./table7.sh
+NA="proofs=NOT_APPLICABLE oracle=NOT_APPLICABLE"
+[[ $(table7 audited-binding up-rust 1 "safety-core safety-bindings" $NA) == True* ]] || flunk "audited-binding: $(table7 audited-binding up-rust 1 'safety-core safety-bindings' $NA)"
+[[ $(table7 audited-binding up-rust 0 "safety-core safety-bindings" $NA) == False* ]] || flunk "audited-binding without a safety-bindings image"
+[[ $(table7 pure-core up-rust 0 safety-core $NA) == False* ]] || flunk "pure-core accepts proofs NOT_APPLICABLE"
+[[ $(table7 pure-core up-rust 0 safety-core) == True* ]] || flunk "pure-core twin: $(table7 pure-core up-rust 0 safety-core)"
+verdict "R7-V6 only an audited-binding slice that targets safety-bindings/ may leave proofs and oracle NOT_APPLICABLE beside a safety-core/"
+
+mkdir -p vb/safety-bindings/crates/up-bind/src vb/verification && mkcore vb 2021
+printf '//! Toy core.\n#![no_std]\n#![forbid(unsafe_code)]\n\n/// One.\npub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn is_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n' > vb/safety-core/crates/up-core/src/lib.rs
+printf '[workspace]\nmembers = ["crates/up-bind"]\nresolver = "2"\n' > vb/safety-bindings/Cargo.toml
+printf '[package]\nname = "up-bind"\nversion = "0.1.0"\nedition = "2021"\nrust-version = "1.88"\n[package.metadata.up-verify-harness]\nclassification = "audited-binding"\n[lints.rust]\nunsafe_op_in_unsafe_fn = "deny"\n' > vb/safety-bindings/crates/up-bind/Cargo.toml
+printf '//! Toy audited binding.\n#![no_std]\n\n/// Volatile read of a live reference.\npub fn peek(x: &u32) -> u32 {\n    // SAFETY: `x` is a valid, aligned reference.\n    unsafe { core::ptr::read_volatile(x) }\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn reads() {\n        assert_eq!(super::peek(&7), 7);\n    }\n}\n' > vb/safety-bindings/crates/up-bind/src/lib.rs
+printf 'use core::hint::black_box;\npub fn uvh_audit_entry() { black_box(up_bind::peek(black_box(&7))); }\n' > vb/verification/probe.rs
+(cd vb/safety-bindings && cargo generate-lockfile --offline -q)
+vrepo vb v7-bind '{"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-rust", "profile": "audited-binding", "elf": {"crate_dir": "safety-bindings/crates/up-bind", "probe": "verification/probe.rs", "targets": ["thumbv7em-none-eabihf"]}}'
+want7ok v7-bind
+[[ $(stage v7-bind proofs) == "NOT_APPLICABLE audited-binding slice targets safety-bindings"* ]] || flunk "proofs: $(stage v7-bind proofs)"
+verdict "R7-V7 an audited-binding slice with a safety-core/ beside safety-bindings/ earns HOST_VERIFICATION_PASS end to end, with proofs and oracle NOT_APPLICABLE"
+
+mkdir -p vm/shell/crates/m/src && printf '[workspace]\nmembers = ["crates/m"]\nresolver = "3"\n' > vm/shell/Cargo.toml && printf '[package]\nname = "m"\nversion = "0.1.0"\nedition = "2024"\n' > vm/shell/crates/m/Cargo.toml
+printf '//! Binary-only shell.\n\nfn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {\n        super::main();\n    }\n}\n' > vm/shell/crates/m/src/main.rs && (cd vm/shell && cargo generate-lockfile --offline -q)
+vrepo vm v7-bin "$SHELLM"
+want7ok v7-bin
+[[ $(stage v7-bin shell.doctest) == NOT_APPLICABLE* && $(stage v-ok shell.doctest) == PASS* ]] || flunk "doctest: $(stage v7-bin shell.doctest) / $(stage v-ok shell.doctest)"
+verdict "R7-V8 a binary-only shell workspace earns HOST_VERIFICATION_PASS with shell.doctest NOT_APPLICABLE; a shell with a library still runs its doc tests"
+
+DW="shell.msrv_1_88=NOT_APPLICABLE"
+[[ $(table7 dual-workspace up-rust 0 "safety-core shell" $DW) == "False"*"shell.up-rust.forbid_unsafe_rustc: required stage absent"* ]] || flunk "missing facade compile: $(table7 dual-workspace up-rust 0 'safety-core shell' $DW)"
+[[ $(table7 dual-workspace up-rust 0 "safety-core shell" $DW shell.up-rust.forbid_unsafe_rustc=PASS) == True* ]] || flunk "twin with the facade compile"
+[[ $(table7 dual-workspace up-streamer-rust 0 "safety-core shell" $DW) == True* ]] || flunk "another role needs no up-rust facade"
+verdict "R7-V9 shell.up-rust.forbid_unsafe_rustc is a required stage of an up-rust slice with a shell/"
+
+# --- documentation (0048) ---
+for p in 'Lean-[f]aithful' 'plain comment is [e]xempt' 'deletes every [t]arget' 'proven frame [p]ointer' 'is proven a [f]rame'; do
+  ! grep -rnE "$p" "$B" "$H/README.md" "$H/docs" "$H/templates" "$H/tests" | cut -c1-200 | grep . || flunk "stale claim: $p"
+done
+README1=$(tr '\n' ' ' < "$H/README.md" | tr -s ' ')
+for n in $(seq -w 16); do grep -qF "**NG-$n." <<< "$README1" || flunk "README has no NG-$n"; done
+while read -r p; do grep -qF -- "$p" <<< "$README1" || flunk "README does not disclose: $p"; done <<'TXT'
+does not sandbox builds
+`tck_command` run slice code on the host
+Metaprogramming outside the token bans
+hand-written adversarial assembly
+must reject `#[path]` / `include!`
+does not rebuild or re-verify the packages' prebuilt `.olean` files
+H2 is a `v1.0.1` follow-up
+does not know the intended inventory
+proves origin and import, not use
+does not pin host binary digests
+`#[allow(clippy::...)]` can lower a denied clippy lint
+Host Git transport
+`DIV_0_TRP`
+sibling dependencies inside one repository are not wired
+`BUILD_QUALITY_IN.md`
+does not check commit-message width and Conventional Commit style
+No kernel sweep of the oracle executable
+TXT
+verdict "R7-X1 no stale claim is left in the harness text, and README discloses all 16 Model 2 non-goals"
 echo
 echo "NEGATIVE_CONTROLS passed=$PASS failed=$FAILN PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO"
 [[ $FAILN -eq 0 ]]
