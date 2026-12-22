@@ -43,11 +43,12 @@ def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False, cargo
     """Digest of every regular file below `root` (sorted relative path + content digest). The `skip`
     names are ignored ONLY as top-level entries of `root` (root/target, root/.lake and root/.git:
     build output and VCS data), so a nested source directory such as src/target/mod.rs is always
-    hashed. nested_skip=True skips them at any depth; only the repository snapshot of verify_slice.sh
-    (whose scratch copy deletes every target/ directory) and the harness digest use it. A symlink in
-    the hashed part fails closed. cargo_targets=True additionally skips, at any depth, exactly the
-    Cargo build directories (a `target` directory beside a Cargo.toml; see is_cargo_build_dir), and
-    nothing else named target: verify_slice.sh hashes its repository snapshot this way."""
+    hashed. nested_skip=True skips them at any depth (the repository snapshot and the harness
+    digest). A symlink fails closed, and a skipped entry that is itself a symlink (`target ->
+    elsewhere`) does too: a later copy would follow it. The contents of a skipped real directory are
+    not walked. cargo_targets=True additionally skips, at any depth, exactly the Cargo build
+    directories (a `target` directory beside a Cargo.toml; see is_cargo_build_dir), and nothing else
+    named target."""
     root = Path(root)
     h = hashlib.sha256()
     files = []
@@ -55,16 +56,16 @@ def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False, cargo
         rel_cur = Path(cur).relative_to(root)
         for n in sorted(dirs):
             rel = rel_cur / n
+            if (root / rel).is_symlink():  # before the skip rule: a skipped name may not be a link either
+                raise SystemExit(f"UVH FAIL: symlink inside audited tree: {root / rel}")
             if (n in skip and (nested_skip or rel_cur == Path("."))) or (cargo_targets and is_cargo_build_dir(root / rel)):
                 dirs.remove(n)
-            elif (root / rel).is_symlink():
-                raise SystemExit(f"UVH FAIL: symlink inside audited tree: {root / rel}")
         for n in names:
             rel = rel_cur / n
-            if n in skip and (nested_skip or rel_cur == Path(".")):
-                continue
             if (root / rel).is_symlink():
                 raise SystemExit(f"UVH FAIL: symlink inside audited tree: {root / rel}")
+            if n in skip and (nested_skip or rel_cur == Path(".")):
+                continue
             if (root / rel).is_file():
                 files.append(rel)
     for rel in sorted(files):  # Path order (by component), exactly as before
@@ -236,6 +237,32 @@ def _entries(value) -> list:
     return value if isinstance(value, list) else [value]
 
 
+def _arr(value):
+    """A Lake `roots` / `globs` value: a TOML array, or a single string as Lake accepts it; anything
+    else is None."""
+    return [value] if isinstance(value, str) else (value if isinstance(value, list) else None)
+
+
+def load_lake_manifest(path) -> tuple[dict, list]:
+    """(manifest, problems) of a lake-manifest.json; never raises. An absent file is ({}, []). An
+    unreadable file, invalid JSON, a non-object, a non-array `packages` or a package that is not a
+    table is a problem, and the returned manifest keeps only its well-formed package tables."""
+    path = Path(path)
+    if not path.is_file():
+        return {}, []
+    try:
+        doc = load_json(path)
+    except (OSError, ValueError, RecursionError) as exc:
+        return {}, [f"lake-manifest.json is unreadable: {exc}"]
+    if not isinstance(doc, dict):
+        return {}, [f"lake-manifest.json is not a JSON object: {type(doc).__name__}"]
+    pkgs = doc.get("packages", [])
+    if not isinstance(pkgs, list):
+        return {**doc, "packages": []}, [f"lake-manifest.json packages is not an array: {pkgs!r}"]
+    return ({**doc, "packages": [p for p in pkgs if isinstance(p, dict)]},
+            [f"lake-manifest.json package is not a table: {p!r}" for p in pkgs if not isinstance(p, dict)])
+
+
 def _spec_named(root: Path) -> list[str]:
     """Every path below `root` (symlinks not followed) whose name is `UPProtocol` or
     `UPProtocol.<ext>`: a source, directory or build artifact that could supply UPProtocol*."""
@@ -332,10 +359,8 @@ def _owns(lib: dict, mod: str) -> bool:
     name prefix of `mod` AND some glob matches that root. `roots` defaults to [name] and `globs`
     to Glob.one of each root; either may be a TOML array or a single string. A non-list value,
     `globs = []` or globs disjoint from the roots own nothing below the roots."""
-    def arr(v):
-        return [v] if isinstance(v, str) else (v if isinstance(v, list) else None)
-    roots = arr(lib.get("roots", [lib.get("name")]))
-    globs = arr(lib["globs"]) if "globs" in lib else roots
+    roots = _arr(lib.get("roots", [lib.get("name")]))
+    globs = _arr(lib["globs"]) if "globs" in lib else roots
     if roots is None or globs is None:
         return False
     parts = mod.split(".")
@@ -403,9 +428,9 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
             if "srcDir" in e and str(e["srcDir"]) not in _DEFAULT_DIR:
                 out.append(f"{kind} {e['name']} redirects its sources: srcDir={e['srcDir']!r}")
             if kind == "lean_lib":
-                roots = e.get("roots", [e["name"]])
-                globs = e.get("globs", roots)
-                pats = [*roots, *globs] if isinstance(roots, list) and isinstance(globs, list) else None
+                roots = _arr(e.get("roots", [e["name"]]))
+                globs = _arr(e["globs"]) if "globs" in e else roots
+                pats = None if roots is None or globs is None else [*roots, *globs]
             else:
                 pats = [e.get("root", e["name"])]
             if pats is None or not all(isinstance(x, str) for x in pats):
@@ -425,20 +450,13 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False) -> list[str]:
                        f"byte-verified {gen}/Funs.lean and {gen}/Types.lean are not bound as the module providers")
     protected = ("UPProtocol",) + ((gen,) if gen else ())
     pkgs = pdir / _PACKAGES
-    man = pdir / "lake-manifest.json"
-    try:
-        mdoc = load_json(man) if man.is_file() else {}
-    except (OSError, ValueError) as exc:
-        mdoc = {}
-        out.append(f"lake-manifest.json is unreadable: {exc}")
-    if not isinstance(mdoc, dict):
-        out.append(f"lake-manifest.json is not a JSON object: {type(mdoc).__name__}")
-        mdoc = {}
+    mdoc, mproblems = load_lake_manifest(pdir / "lake-manifest.json")
+    out += mproblems
     if str(mdoc.get("packagesDir", _PACKAGES)).rstrip("/") != _PACKAGES:
         out.append(f"lake-manifest.json packagesDir={mdoc.get('packagesDir')!r} (only {_PACKAGES} is accepted)")
-    mpkgs = [p for p in _entries(mdoc.get("packages", [])) if isinstance(p, dict) and isinstance(p.get("name"), str)]
+    mpkgs = [p for p in mdoc.get("packages", []) if isinstance(p.get("name"), str)]
     out += [f"lake-manifest.json package is not a named table: {p!r}"
-            for p in _entries(mdoc.get("packages", [])) if not (isinstance(p, dict) and isinstance(p.get("name"), str))]
+            for p in mdoc.get("packages", []) if not isinstance(p.get("name"), str)]
     by_name = {p["name"]: p for p in mpkgs}
 
     def toolchain(rd: Path, name: str):
@@ -652,17 +670,23 @@ def lean_header_imports(text: str):
 # and is never excused; `#guard` likewise (`#guard_msgs`, `#guard_expr`). The word commands are
 # matched with no left boundary and excused in exactly two token shapes in which Lean always lexes a
 # longer identifier, never the command: an ASCII identifier character follows (`uninitialized`,
-# `run_cmds`), or the word is the last component of a dotted name whose ASCII identifier run starts
-# with a letter or `_` (`Gen.State.impl.initialize`, an Aeneas method name). So `builtin_initialize`,
-# `1run_cmd`, `x»run_elab`, ` .initialize` or `0x1.run_cmd` are reported.
+# `run_cmds`), or the word is the last component of a plain dotted name that itself starts at a token
+# boundary (`Gen.State.impl.initialize`, an Aeneas method name; see _dotted_tail). Everything else is
+# reported, among them `builtin_initialize`, `1run_cmd`, `x»run_elab`, ` .initialize`, `0x1.run_cmd` and
+# a keyword glued to a dotted word (`#where.run_cmd`, which Lean lexes as `#where` then `.run_cmd`).
 LEAN_BUILD_EXEC = re.compile(r"#eval|#guard|(?:run_cmd|run_elab|run_meta|run_tac|initialize)(?![A-Za-z0-9_'!?])")
-_ID_RUN = re.compile(r"[A-Za-z0-9_'!?]+\Z")
+_CHAIN = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_'!?]*\.)+")
+_CHAIN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_'!?.")
+_CHAIN_BEFORE = frozenset(" \t\r\n([{,;:=@⟨")
 
 
 def _dotted_tail(text: str, k: int) -> bool:
-    """Whether the word at offset k is the last component of a dotted identifier `<id>.<word>`."""
-    run = _ID_RUN.search(text, 0, k - 1) if k >= 2 and text[k - 1] == "." else None
-    return run is not None and (run.group(0)[0].isalpha() or run.group(0)[0] == "_")
+    """Whether the word at offset k ends a dotted identifier `<id>.<...>.<word>` whose whole chain
+    is plain ASCII identifiers and starts the text or follows whitespace or one of `([{,;:=@⟨`."""
+    i = k
+    while i and text[i - 1] in _CHAIN_CHARS:
+        i -= 1
+    return _CHAIN.fullmatch(text, i, k) is not None and (i == 0 or text[i - 1] in _CHAIN_BEFORE)
 
 
 def lean_build_eval(text: str) -> list:
@@ -684,6 +708,56 @@ def lean_build_eval(text: str) -> list:
     return hits
 
 
+# Statement-level bans for hand-written Lean, shared by check-proofs (hygiene) and check-oracle.
+STATEMENT_BANS = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
+    r"(axiom|opaque|unsafe|elab|elab_rules|macro|macro_rules|syntax|initialize|builtin_initialize|run_cmd|"
+    r"run_elab|run_meta|run_tac|declare_syntax_cat)\b|"
+    r"set_option\s+debug\.skipKernelTC|^\s*import\s+Lean\s*$|(?<![\w.'])(sorry|admit|native_decide)(?![\w.'])")
+# Attributes that swap or export a declaration's compiled code, or run code at initialisation.
+ATTRIBUTE_BANS = re.compile(r"\b(?:extern|implemented_by|csimp|init|builtin_init|export)\b")
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
+
+
+def _attribute_lists(text: str):
+    """(offset, text) of every `@[...]` and `attribute [...]` list: brackets nest to any depth, a list may
+    span lines, and a bracket inside a string literal does not count. An unclosed list runs to the end."""
+    for m in re.finditer(r"@\[|\battribute\s*\[", text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            if s := _STRING.match(text, i):
+                i = s.end()
+                continue
+            depth += (text[i] == "[") - (text[i] == "]")
+            i += 1
+        yield m.start(), text[m.start():i]
+
+
+def _before_line_comment(line: str) -> str:
+    """`line` up to its first `--` that an even number of `"` precedes, so a string literal holding
+    `--` does not hide the rest of the line."""
+    i = line.find("--")
+    while i >= 0 and line.count('"', 0, i) % 2:
+        i = line.find("--", i + 1)
+    return line if i < 0 else line[:i]
+
+
+def lean_statement_hits(text: str) -> list:
+    """Statement-level bans in a hand-written Lean source, as ["<line>: <code>"] ([]: none):
+    STATEMENT_BANS and the build-time commands of lean_build_eval per line, after removing `/- -/`
+    and `--` comments; and ATTRIBUTE_BANS in every attribute list of both that text and the raw text, so neither a
+    comment inside an attribute list nor a string holding a comment opener hides an attribute."""
+    raw = text
+    text = re.sub(r"/-.*?-/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    lines = [_before_line_comment(line) for line in text.split("\n")]
+    hits = {n: line for n, line in enumerate(lines, 1) if STATEMENT_BANS.search(line) or lean_build_eval(line)}
+    for view in ("\n".join(lines), raw):
+        for at, attrs in _attribute_lists(view):
+            if ATTRIBUTE_BANS.search(attrs):
+                hits.setdefault(view.count("\n", 0, at) + 1, " ".join(attrs.split()))
+    return [f"{n}: {hits[n].strip()[:90]}" for n in sorted(hits)]
+
+
 def has_workspace_inheritance(doc) -> bool:
     if isinstance(doc, dict):
         return doc.get("workspace") is True or any(has_workspace_inheritance(v) for v in doc.values())
@@ -692,16 +766,40 @@ def has_workspace_inheritance(doc) -> bool:
     return False
 
 
+# Repository-local config keys that name a program git may run (or a file that selects one).
+_GIT_PROGRAM_KEY = re.compile(r"filter\..*\.(?:clean|smudge|process)|diff\..*\.(?:textconv|command|external)|"
+                              r"diff\.external|core\.(?:sshcommand|askpass|pager|attributesfile)|"
+                              r"credential\.(?:.*\.)?helper", re.I | re.S)
+_GIT_REQUIRED_KEY = re.compile(r"filter\..*\.required", re.I | re.S)
+
+
 def git_bytes(repo, *args) -> bytes:
+    """Output of a read-only git command. The repository's own config is still read, so the programs
+    it may name there are neutralised first: hooks and fsmonitor always, and each configured filter,
+    diff driver, pager, askpass, ssh command and credential helper by an overriding empty value, passed
+    as GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n because a driver name may hold `=`. Listing the
+    config never runs a filter. A file whose blob needs a clean filter then reads as modified."""
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"}
-    # Repository-local config is still read by git: neutralise the hooks and fsmonitor it could name.
-    proc = subprocess.run(["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-                           "-C", str(repo), *args], env=env,
-                          capture_output=True, check=False)
-    if proc.returncode:
-        raise SystemExit(f"UVH FAIL: git {' '.join(args)} in {repo}: {proc.stderr.decode(errors='replace').strip()}")
-    return proc.stdout
+    base = ["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(repo)]
+
+    def call(argv, extra):
+        proc = subprocess.run([*base, *argv], env={**env, **extra}, capture_output=True, check=False)
+        if proc.returncode:
+            raise SystemExit(f"UVH FAIL: git {' '.join(argv)} in {repo}: {proc.stderr.decode(errors='replace').strip()}")
+        return proc.stdout
+
+    over = {}
+    for rec in call(["config", "--null", "--list"], {}).split(b"\0"):
+        key = os.fsdecode(rec.partition(b"\n")[0])
+        if _GIT_PROGRAM_KEY.fullmatch(key):
+            over[key] = ""
+        elif _GIT_REQUIRED_KEY.fullmatch(key):
+            over[key] = "false"
+    extra = {"GIT_CONFIG_COUNT": str(len(over))} if over else {}
+    for n, (key, value) in enumerate(over.items()):
+        extra.update({f"GIT_CONFIG_KEY_{n}": key, f"GIT_CONFIG_VALUE_{n}": value})
+    return call(list(args), extra)
 
 
 def load_registry() -> dict:
@@ -720,10 +818,33 @@ def registry_repo(registry: dict, role: str) -> dict:
 PROFILES = ("pure-core", "dual-workspace", "shell-only", "audited-binding", "bootstrap-only")
 
 
+CRATE_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+_PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+# Every path a slice manifest may hold, by section: {field: kind}.
+_MANIFEST_PATHS = {"proofs": {"crate_dir": "dir", "proofs_dir": "dir", "obligations": "file"},
+                   "oracle": {"manifest": "file", "crate_dir": "dir"},
+                   "elf": {"crate_dir": "dir", "probe": "file", "smoke": "file"}}
+
+
+def contained(root, rel, kind=None) -> bool:
+    """Whether `rel` is a non-empty relative path with no `..` part and no control character and,
+    given `root`, names an existing `kind` ("dir" or "file") inside root reached without a symlink."""
+    if not isinstance(rel, str) or not rel or has_control(rel) or rel.startswith("/") or ".." in rel.split("/"):
+        return False
+    if root is None:
+        return True
+    root = Path(root).resolve()
+    path = root / rel
+    return (raw_path_has_symlink(path) is None and path.resolve().is_relative_to(root)
+            and (path.is_dir() if kind == "dir" else path.is_file()))
+
+
 def load_slice_manifest(path, repo_root=None) -> dict:
-    """Load and minimally validate an `up-verify-harness-slice-v2` manifest."""
+    """Load and validate an `up-verify-harness-slice-v2` manifest. Every path in it must be relative
+    without `..`; given `repo_root` it must also exist there, with its kind and without symlinks."""
     m = load_json(path)
-    if m.get("schema") != "up-verify-harness-slice-v2":
+    if not isinstance(m, dict) or m.get("schema") != "up-verify-harness-slice-v2":
         raise SystemExit(f"UVH FAIL: {path}: schema must be up-verify-harness-slice-v2")
     if m.get("profile") not in PROFILES:
         raise SystemExit(f"UVH FAIL: {path}: profile must be one of {PROFILES}")
@@ -731,19 +852,54 @@ def load_slice_manifest(path, repo_root=None) -> dict:
         raise SystemExit(f"UVH FAIL: {path}: invalid slice_id")
     registry_repo(load_registry(), str(m.get("repo_role", "")))  # required; parked roles fail STOP-1
     m.setdefault("trusted_safety_deps", [])
+    if not isinstance(m["trusted_safety_deps"], list):
+        raise SystemExit(f"UVH FAIL: {path}: trusted_safety_deps must be an array")
+    crates = set()
     for d in m["trusted_safety_deps"]:
+        crate = d["package"].replace("-", "_") if isinstance(d, dict) and isinstance(d.get("package"), str) else ""
         if not (isinstance(d, dict) and all(isinstance(d.get(k), str) and d[k] for k in
                                             ("package", "repo_role", "git_url", "rev", "subdir", "crate_tree_sha256"))
-                and re.fullmatch(r"[0-9a-f]{40}", d["rev"])):
+                and re.fullmatch(r"[0-9a-f]{40}", d["rev"]) and _HEX64.fullmatch(d["crate_tree_sha256"])
+                and _PACKAGE_NAME.fullmatch(d["package"]) and CRATE_NAME.fullmatch(crate) and contained(None, d["subdir"])):
             raise SystemExit(f"UVH FAIL: {path}: malformed trusted_safety_deps entry {d!r}")
+        if crate in crates:
+            raise SystemExit(f"UVH FAIL: {path}: trusted_safety_deps declares crate {crate} twice")
+        crates.add(crate)
+    for section, fields in _MANIFEST_PATHS.items():
+        table = m.get(section)
+        if table is None:
+            continue
+        if not isinstance(table, dict):
+            raise SystemExit(f"UVH FAIL: {path}: {section} must be an object")
+        for field, kind in fields.items():
+            if field in table and not contained(repo_root, table[field], kind):
+                raise SystemExit(f"UVH FAIL: {path}: {section}.{field} {table[field]!r} must be a repository-relative {kind} "
+                                 f"path (no `..`, no symlink) inside the repository")
     elf = m.get("elf")
-    if elf is not None and not (isinstance(elf, dict) and isinstance(elf.get("targets"), list) and elf["targets"]
+    if elf is not None and not (isinstance(elf.get("targets"), list) and elf["targets"]
                                 and all(isinstance(t, str) and t for t in elf["targets"])):
         raise SystemExit(f"UVH FAIL: {path}: elf.targets must be a non-empty list of target triples")
     return m
 
 
-CRATE_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+def crate_name(crate_dir) -> str:
+    """The library crate name of `crate_dir`, from its parsed Cargo.toml (package.name with `-` as
+    `_`). The checks compile `src/lib.rs` under that name, so a [lib] table naming another path or
+    another crate name fails: Cargo would build something the checks do not audit."""
+    import tomllib
+    path = Path(crate_dir) / "Cargo.toml"
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"UVH FAIL: {path}: unreadable or invalid TOML: {exc}")
+    package, lib = doc.get("package"), doc.get("lib", {})
+    raw = package.get("name") if isinstance(package, dict) else None
+    name = raw.replace("-", "_") if isinstance(raw, str) else ""
+    if not CRATE_NAME.fullmatch(name):
+        raise SystemExit(f"UVH FAIL: {path}: package.name {raw!r} is not a plain crate name")
+    if not isinstance(lib, dict) or lib.get("path", "src/lib.rs") != "src/lib.rs" or lib.get("name", name) != name:
+        raise SystemExit(f"UVH FAIL: {path}: [lib] must keep path = \"src/lib.rs\" and name = {name!r}: {lib!r}")
+    return name
 
 
 def parse_deps(values, own_crate=None) -> list:
@@ -794,9 +950,6 @@ def dep_records(deps) -> list:
     in exactly the declared and compiled order."""
     return [{"crate": n, "src": str(p), "path": str(p.parent.parent), "crate_tree_sha256": tree_sha256(p.parent.parent)}
             for n, p in deps]
-
-
-_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def dep_digest_binding(manifest, vendor, receipts: dict, staged=None, staged_sha256=None) -> list:
@@ -862,6 +1015,8 @@ def dep_digest_binding(manifest, vendor, receipts: dict, staged=None, staged_sha
 class Receipt:
     """Collects check results and publishes one atomic JSON receipt."""
 
+    STATUSES = ("PASS", "FAIL", "WARN", "NOT_APPLICABLE")
+
     def __init__(self, tool: str, out=None, **inputs):
         self.tool, self.out, self.started = tool, out, time.time()
         self.data = {"schema": "up-verify-harness-receipt-v2", "tool": tool, "inputs": inputs,
@@ -870,6 +1025,8 @@ class Receipt:
 
     def check(self, cid: str, ok, detail="", **extra) -> bool:
         status = ok if isinstance(ok, str) else ("PASS" if ok else "FAIL")
+        if status not in self.STATUSES:
+            status, detail = "FAIL", f"unknown status {ok!r}: {detail}"
         rec = {"id": cid, "status": status, "detail": detail, **extra}
         self.data["checks"].append(rec)
         line = f"[{status}] {cid}" + (f": {detail}" if detail else "")
@@ -884,10 +1041,11 @@ class Receipt:
         return [c["id"] for c in self.data["checks"] if c["status"] == "FAIL"]
 
     def finish(self, partial: bool = False, **extra) -> int:
-        """PASS needs at least one check and no FAIL. A focused (--only) run is never a PASS: it is
+        """PASS needs at least one PASS check and no FAIL. A focused (--only) run is never a PASS: it is
         PARTIAL and exits 3, so no orchestrator can take it for a complete gate."""
         self.data.update(extra)
-        self.data["verdict"] = "FAIL" if self.failed or not self.data["checks"] else ("PARTIAL" if partial else "PASS")
+        passed = any(c["status"] == "PASS" for c in self.data["checks"])
+        self.data["verdict"] = "FAIL" if self.failed or not passed else ("PARTIAL" if partial else "PASS")
         self.data["failed_checks"] = self.failed
         self.data["seconds"] = round(time.time() - self.started, 3)
         self.data["readiness"] = dict(READINESS)

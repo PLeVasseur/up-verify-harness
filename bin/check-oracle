@@ -216,13 +216,14 @@ def spec_origin(rc, spec, lean_dir: Path, exe: str) -> dict:
     if root is None:
         redirects.append(f"no unique [[lean_exe]] name = {exe!r} with a module root in lakefile.toml")
     cfg = U.lake_toml(lean_dir)  # parsed TOML: every spelling of `require` decodes to the same key
-    requires = cfg is None or "require" in cfg or \
-        bool((lean_dir / "lake-manifest.json").is_file() and U.load_json(lean_dir / "lake-manifest.json").get("packages"))
+    mdoc, mproblems = U.load_lake_manifest(lean_dir / "lake-manifest.json")
+    redirects += [x for x in mproblems if x not in redirects]
+    requires = cfg is None or "require" in cfg or bool(mdoc.get("packages"))
     found, missing, lex = import_closure(lean_dir, root) if root else (set(), set(), [])
     redirects += lex
     for f in sorted(lean_dir.rglob("*.lean")):  # build-time IO in any staged module Lake could elaborate
         rel = f.relative_to(lean_dir)
-        if rel.parts[0] not in ("UPProtocol", "UPProtocol.lean", ".lake"):
+        if f.is_file() and rel.parts[0] not in ("UPProtocol", "UPProtocol.lean", ".lake"):
             redirects += [f"{rel.as_posix()}: {h}" for h in U.lean_build_eval(U.read_lean(f))]
     used = sorted(m for m in found | missing if m == "UPProtocol" or m.startswith("UPProtocol."))
     unverified = [m for m in used if m not in res["verified"]]
@@ -236,13 +237,9 @@ def spec_origin(rc, spec, lean_dir: Path, exe: str) -> dict:
     return res
 
 
-def crate_name(crate_dir: Path) -> str:
-    return re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
-
-
 def build_rust(rustc, crate_dir: Path, runner: Path, out: Path, log, deps=()) -> tuple[int, str]:
     out.mkdir(parents=True, exist_ok=True)
-    name = crate_name(crate_dir)
+    name = U.crate_name(crate_dir)
     ext, libdir = [], ["-L", f"dependency={out}"]
     for dname, dsrc in deps:  # reviewed trusted safety deps, in declared order, each seeing the earlier ones
         rc, o = U.run([rustc, *FLAGS, "-F", "unsafe_code", "--crate-type", "rlib", "--crate-name", dname, *ext, *libdir,
@@ -288,12 +285,15 @@ def main() -> int:
     a = ap.parse_args()
     mpath = U.checked_path(a.manifest)
     base = mpath.parent
-    m = U.load_json(mpath)
+    try:
+        m, bad = U.load_json(mpath), "the oracle manifest is not a JSON object"
+    except (ValueError, RecursionError) as exc:
+        m, bad = None, f"the oracle manifest is not valid JSON: {exc}"
     crate = U.checked_path(a.crate_dir)
-    deps = U.parse_deps(a.dep, own_crate=crate_name(crate))
+    deps = U.parse_deps(a.dep, own_crate=U.crate_name(crate))
     work = U.fresh_work_dir(a.work, "oracle", base, crate, a.spec_checkout)
     log = work / "oracle.log"
-    rc = U.Receipt("check-oracle", a.receipt, manifest_sha256=U.sha256_file(mpath), seed=str(m.get("seed")),
+    rc = U.Receipt("check-oracle", a.receipt, manifest_sha256=U.sha256_file(mpath), seed=str(m.get("seed")) if isinstance(m, dict) else None,
                    crate_dir=str(crate), crate_tree_sha256=U.tree_sha256(crate), spec_pin=U.spec_pin(),
                    rustc=U.run([a.rustc, "-Vv"])[1].strip(),
                    deps=U.dep_records(deps))
@@ -304,7 +304,7 @@ def main() -> int:
         rc.check("g10.all_required_checks_passed", not absent, f"missing or not PASS: {absent}")
         return rc.finish()
 
-    probs = manifest_problems(m)
+    probs = manifest_problems(m) if isinstance(m, dict) else [bad]
     if not rc.check("manifest.schema", not probs, "; ".join(probs) or str(mpath)):
         return done()
     mut = m["mutant"]

@@ -19,9 +19,10 @@ stage_lake_deps.py and check_lake_lockstep.py.)
 3. aeneas      `aeneas -backend lean -impl-namespace -split-files` must reproduce the committed
                generated Types/Funs byte-for-byte (an SPDX first line is tolerated).
 4. hygiene     hand-written modules reachable from the release root AND the witness module: no
-               statement-level axiom,
-               opaque, unsafe, extern/implemented_by, elab/macro/syntax/initialize/run_* or
-               `import Lean`, and no run_*/initialize/#guard/#eval anywhere in a line. Generated
+               statement-level axiom, opaque, unsafe, elab/macro/syntax/initialize/run_* or
+               `import Lean`; no extern, implemented_by, csimp, init, builtin_init or export at any
+               position of an attribute list; and no run_*/initialize/#guard/#eval anywhere in a
+               line (uvh_common.lean_statement_hits, shared with check-oracle). Generated
                files are never text-grepped (`.admit` is a method name). EVERY .lean file of the
                proofs tree except the pinned UPProtocol spec (a glob lib can build a module outside
                the import closure; generated files included) has no `#eval` / `#eval!`, run_*,
@@ -89,16 +90,6 @@ SHADOW = {"ok", "fail", "div", "cont", "done", "lift", "loop", "massert", "panic
           "assertionFailure", "integerOverflow", "divisionByZero", "arrayOutOfBounds", "maximumSizeExceeded"}
 LEAN_TYPES = {"Result", "Option", "Array", "Slice", "Str", "Unit", "Bool"}
 KERNEL = {"mk", "rec", "casesOn", "recOn", "noConfusion", "noConfusionType", "ctorIdx", "below", "brecOn"}
-STATEMENT_BANS = re.compile(
-    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
-    r"(axiom|opaque|unsafe|elab|elab_rules|macro|macro_rules|syntax|initialize|builtin_initialize|run_cmd|"
-    r"run_elab|run_meta|run_tac|declare_syntax_cat)\b|@\[\s*(extern|implemented_by)\b|"
-    r"set_option\s+debug\.skipKernelTC|^\s*import\s+Lean\s*$|(?<![\w.'])(sorry|admit|native_decide)(?![\w.'])|"
-    # build-time execution commands anywhere in a line, not only at its start (`... := trivial run_cmd ...`);
-    # `<id>.initialize` (a generated method name) is one Lean identifier. uvh_common.lean_build_eval
-    # additionally scans every byte of every hand-written file, comments and strings included.
-    r"(?<![A-Za-z0-9_'!?]\.)(?:" + U.LEAN_BUILD_EXEC.pattern + ")")
-
 SWEEP = r"""import Lean
 -- up-verify-harness check-proofs kernel sweep (generated; runs out of process, imports only Lean).
 open Lean
@@ -379,7 +370,8 @@ def ident(url):
 
 
 def a03(rc, locks: list[Path], manifest: Path):
-    cargo, lake, problems = {}, {}, []
+    cargo, lake = {}, {}
+    mdoc, problems = U.load_lake_manifest(manifest)
     if not locks or not manifest.is_file():
         problems.append(f"missing producer evidence: {len(locks)} Cargo.lock file(s), lake-manifest.json "
                         f"{'present' if manifest.is_file() else 'ABSENT'}")
@@ -389,7 +381,7 @@ def a03(rc, locks: list[Path], manifest: Path):
             if repo is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
                 problems.append(f"{lock.name}: unresolvable Cargo git source or no full commit: {src}")
             cargo.setdefault(repo, set()).add(rev)
-    for pkg in U.load_json(manifest).get("packages", []) if manifest.is_file() else []:
+    for pkg in mdoc.get("packages", []):
         if pkg.get("type") == "git":
             repo, rev = ident(pkg.get("url")), str(pkg.get("rev", ""))
             if repo is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
@@ -447,7 +439,7 @@ def main() -> int:
     rustup_home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
     nightly = rustup_home / "toolchains" / "nightly-2026-11-25-x86_64-unknown-linux-gnu" / "bin"
     log = work / "check-proofs.log"
-    crate = crate_dir.name.replace("-", "_")
+    crate = U.crate_name(crate_dir)
 
     if want("a03"):
         a03(rc, [Path(x) for x in a.cargo_lock], proofs / "lake-manifest.json")
@@ -499,11 +491,7 @@ def main() -> int:
         for f in import_closure(proofs, sweep_mods):
             if f.resolve().parent == gen_dir and f.name in ("Types.lean", "Funs.lean"):
                 continue
-            text = re.sub(r"/-.*?-/", lambda m: "\n" * m.group(0).count("\n"), f.read_text(encoding="utf-8"), flags=re.S)
-            for n, line in enumerate(text.splitlines(), 1):
-                code = line.split("--")[0]
-                if STATEMENT_BANS.search(code):
-                    hits.append(f"{f.relative_to(proofs)}:{n}: {code.strip()[:90]}")
+            hits += [f"{f.relative_to(proofs)}:{h}" for h in U.lean_statement_hits(f.read_text(encoding="utf-8"))]
         for f in eval_scope(proofs):  # build-time IO: every file Lake could elaborate, not only the closure
             hits += [f"{f.relative_to(proofs)}: {h}" for h in U.lean_build_eval(U.read_lean(f))]
         rc.check("lean.hand_written_hygiene", not hits, "; ".join(hits[:10]))

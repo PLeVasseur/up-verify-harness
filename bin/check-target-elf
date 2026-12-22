@@ -789,7 +789,7 @@ def cmd_audit(a) -> int:
                     targets=a.target, stack_budget=a.stack_budget, audited_binding=a.audited_binding)
     crate_dir = U.checked_path(a.crate_dir)
     rustc = a.rustc
-    cname = re.search(r'^name\s*=\s*"([^"]+)"', (crate_dir / "Cargo.toml").read_text(), re.M).group(1).replace("-", "_")
+    cname = U.crate_name(crate_dir)
     deps = U.parse_deps(a.dep, own_crate=cname)
     work = U.fresh_work_dir(a.work, "elf", crate_dir)
     rc_.data["inputs"]["deps"] = U.dep_records(deps)  # ordered JSON array: Receipt.finish sorts object keys

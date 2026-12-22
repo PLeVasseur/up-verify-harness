@@ -122,6 +122,7 @@ def cmd_stage(args) -> int:
     for dep in deps:
         repo = dep_repo(deps_root, registry, dep)
         dest = vendor / dep["package"]
+        require(dest.resolve().parent == vendor.resolve(), f"{dep['package']!r} does not name a direct child of {vendor}")
         dest.mkdir()
         extract_archive(repo, dep["rev"], dep["subdir"], dest)
         tree = LIB["canonical_tree_sha256"](dest)

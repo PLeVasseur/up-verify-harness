@@ -124,8 +124,8 @@ v=d
 for k in sys.argv[2].split("."):
     v = v.get(k) if isinstance(v, dict) else None
 print("" if v is None else (json.dumps(v) if isinstance(v, (dict, list)) else v))' "$M" "$1"; }
-python3 -IB -c "import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U; U.load_slice_manifest(sys.argv[2])" \
-  "$BIN" "$M" || die "invalid slice manifest (schema, profile, slice_id, registered non-parked repo_role, elf.targets)"
+python3 -IB -c "import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U; U.load_slice_manifest(sys.argv[2], sys.argv[3])" \
+  "$BIN" "$M" "$R" || die "invalid slice manifest (schema, profile, slice_id, registered non-parked repo_role, contained paths, trusted_safety_deps, elf.targets)"
 PROFILE=$(mf profile) ROLE=$(mf repo_role)
 [[ $SRC_BEFORE == "$SNAP" ]] && record source.snapshot PASS "tested snapshot $SNAP == source" \
   || record source.snapshot FAIL "scratch copy $SNAP != source $SRC_BEFORE"

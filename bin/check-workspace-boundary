@@ -224,7 +224,14 @@ def main() -> int:
                     rc.check(f"shell.{name}.core_dep.{dep['name']}.no_default_features",
                              dep.get("uses_default_features") is False,
                              "shell -> safety-core path dependency must set default-features = false")
-            lib = next((Path(t["src_path"]) for t in pkg["targets"] if {"lib", "rlib"} & set(t["kind"])), None)
+            libs = [t for t in pkg["targets"] if {"lib", "rlib"} & set(t["kind"])]
+            lib = Path(libs[0]["src_path"]) if libs else None
+            if w != "shell" or mpath == (root / "shell/crates/up-rust/Cargo.toml").resolve():
+                rc.check(f"{w}.{name}.lib_target",
+                         len(libs) == 1 and Path(libs[0]["src_path"]).resolve() == mpath.parent / "src" / "lib.rs"
+                         and libs[0]["name"].replace("-", "_") == name.replace("-", "_"),
+                         f"exactly one library target {name.replace('-', '_')} at src/lib.rs, the crate root every check "
+                         f"compiles; found {[(t['name'], t['src_path']) for t in libs]}")
             attrs = inner_attrs(lib) if lib and lib.is_file() else set()
             forbid_unsafe = "forbid(unsafe_code)" in attrs or lint_level(mt, wt[w], "rust", "unsafe_code") == "forbid"
             if w == "safety-core":
