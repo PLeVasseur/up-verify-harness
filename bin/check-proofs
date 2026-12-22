@@ -6,9 +6,11 @@
 (Evolved from R2b audit_llbc.py, check_lean_hygiene.py, check_obligations.py, gen_env_sweep.py,
 stage_lake_deps.py and check_lake_lockstep.py.)
 
-1. charon      `charon cargo --preset=aeneas` on a scratch copy of the crate's workspace.
+1. charon      `charon cargo --preset=aeneas` on a scratch copy of the crate's workspace; the
+               pretty-printer must exit 0 and render every local function (fail closed otherwise).
 2. llbc        has_errors=false; every local declaration transparent; Charon "Rec" groups are
-               accepted and every member is audited; no Drop impl or drop statement in local
+               accepted and every member is audited (an opaque member fails the Rec check);
+               no Drop impl or drop statement in local
                code; Tier-3 guard only: the 12 Aeneas-opened lowercase names (ok fail div cont
                done lift loop massert panic undef some none), 5 Aeneas Error constructors and
                7 Lean type names as local item/field names, the 9 Lean kernel names as struct
@@ -16,22 +18,31 @@ stage_lake_deps.py and check_lake_lockstep.py.)
                There is NO keyword ban: `matches`, `open`, `admit`, `initialize`... are fine.
 3. aeneas      `aeneas -backend lean -impl-namespace -split-files` must reproduce the committed
                generated Types/Funs byte-for-byte (an SPDX first line is tolerated).
-4. hygiene     hand-written modules reachable from the release root: no statement-level axiom,
+4. hygiene     hand-written modules reachable from the release root AND the witness module: no
+               statement-level axiom,
                opaque, unsafe, extern/implemented_by, elab/macro/syntax/initialize/run_* or
                `import Lean`. Generated files are never text-grepped (`.admit` is a method name).
 5. A02         read-only up-spec-lean4: the checkout HEAD is the registry/SPEC_PIN.json commit,
-               every staged UPProtocol/** file has the pinned Git blob id, and every loaded
-               UPProtocol.* module comes from a verified file.
-6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh`.
+               the root UPProtocol.lean (if staged) and every staged UPProtocol/** file has the
+               pinned Git blob id, the Lake config cannot redirect UPProtocol (lakefile.toml only,
+               no srcDir/roots/globs on it, no dependency package ships UPProtocol), and every
+               loaded UPProtocol.* module is in that blob-verified set (shared with check-oracle).
+6. lake        `lake --no-cache --wfail build` (never -j / -D), then `leanchecker --fresh` on the
+               release root and the witness module; the build must not rewrite lake-manifest.json.
 7. kernel      out-of-process sweep (`lake env lean --run`, importModules loadExts:=false):
-               0 sorryAx / custom axioms in every transitive closure, 0 axiom/opaque/unsafe/
-               partial declarations in local and spec modules.
-8. A01         every obligation theorem's STATEMENT mentions the extracted function and a
-               constant declared in a pinned UPProtocol.Spec module, its conclusion is not
-               `a = a`, `a <-> a` or `True`, and a closed witness theorem whose proof term is
-               the obligation applied to concrete arguments proves its premises inhabited.
-9. A03         every producer repository present in both Cargo.lock and lake-manifest.json is
-               pinned to the same full commit; Rust and proof directory digests are recorded.
+               0 sorryAx / custom axioms in every transitive closure (local prefixes include the
+               witness module, and every obligation/witness closure is walked explicitly),
+               0 axiom/opaque/unsafe/partial declarations in local and spec modules.
+8. A01         per obligation {theorem, function, spec, witness}: `function` is a definition in a
+               generated module and `spec` a declaration in a blob-verified UPProtocol.Spec
+               module (function != spec); the STATEMENT mentions both; its conclusion is not
+               `a = a`, `a <-> a` or `True`; the witness is a closed theorem whose proof term is
+               the obligation applied to at least as many arguments as the obligation has binders
+               after unfolding definitions/abbreviations (Not/Ne kept), so `w : AbbrevForall :=
+               thm` is rejected.
+9. A03         Cargo.lock files and the lake-manifest.json actually used: one revision per
+               producer repository on each side (never overwritten), canonical GitHub
+               identities (unresolvable git URLs fail), and equal commits for shared producers.
 
 Usage: check-proofs --crate-dir <dir> --proofs-dir <dir> --namespace <NS> --generated-dir <D>
          --release-root <Mod> --obligations <json> --spec-checkout <dir> --aeneas-dir <dir>
@@ -40,7 +51,7 @@ Usage: check-proofs --crate-dir <dir> --proofs-dir <dir> --namespace <NS> --gene
 from __future__ import annotations
 
 import argparse
-import json
+import os
 import re
 import shutil
 import sys
@@ -67,8 +78,10 @@ open Lean
 def roots : Array Name := #[{roots}]
 def localPrefixes : List Name := [{locals}]
 def specPrefix : Name := `UPProtocol.Spec
+def genPrefix : Name := `{gen}
+def verifiedSpec : List Name := [{verified}]
 def allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
-def obligations : List (Name × Name × Name) := [{obligations}]
+def obligations : List (Name × Name × Name × Name) := [{obligations}]
 
 def fail (msg : String) : IO α := throw (IO.userError msg)
 def isLocalMod (m : Name) : Bool := localPrefixes.any (·.isPrefixOf m)
@@ -86,6 +99,23 @@ partial def peel : Expr → Expr
   | .mdata _ e => peel e
   | e => e
 
+/-- Delta-unfold the head of `e` through definitions/abbreviations (not `Not`/`Ne`). -/
+partial def unfoldHead (env : Environment) (e : Expr) (fuel : Nat := 64) : Expr :=
+  let e := e.consumeMData.headBeta
+  match fuel, e.getAppFn with
+  | fuel + 1, .const c us =>
+    if c == ``Not || c == ``Ne then e else
+    match env.find? c with
+    | some (.defnInfo v) => unfoldHead env ((v.value.instantiateLevelParams v.levelParams us).beta e.getAppArgs) fuel
+    | _ => e
+  | _, _ => e
+
+/-- Leading binders after unfolding at every step (loose bound variables are left in place). -/
+partial def binders (env : Environment) (e : Expr) : Nat :=
+  match unfoldHead env e with
+  | .forallE _ _ b _ => binders env b + 1
+  | _ => 0
+
 def vacuous (e : Expr) : Bool :=
   e.isConstOf ``True ||
   (e.isAppOfArity ``Eq 3 && e.appFn!.appArg! == e.appArg!) ||
@@ -97,28 +127,37 @@ def badKind (n : Name) (ci : ConstantInfo) : Option String :=
   | .axiomInfo _ => some "axiom declaration"
   | .opaqueInfo _ => some "opaque declaration"
   | .defnInfo v =>
-    -- Lean's own `_`-prefixed compiler auxiliaries (`_unsafe_rec`, `ctorIdx._impl`) are code-generation
-    -- only: the kernel forbids safe declarations from referencing unsafe constants.
-    if v.safety == .safe || (match n with | .str _ s => s.startsWith "_" | _ => false) then none
+    -- Only Lean's own compiler auxiliaries `<decl>._impl` / `<decl>._unsafe_rec` are exempt (code
+    -- generation only; the kernel forbids safe declarations from referencing unsafe constants).
+    if v.safety == .safe || (match n with | .str _ s => s == "_impl" || s == "_unsafe_rec" | _ => false) then none
     else some "unsafe/partial definition"
   | _ => none
 
-def checkObligation (env : Environment) (modOf : Name → Name) (thm fn wit : Name) : String :=
+def checkObligation (env : Environment) (modOf : Name → Name) (thm fn spec wit : Name) : String :=
   match env.find? thm with
   | some (.thmInfo t) =>
     let refs := t.type.getUsedConstants
     let anchors := refs.filter fun c => specPrefix.isPrefixOf (modOf c)
+    let fnOk := match env.find? fn with
+      | some (.defnInfo _) => genPrefix.isPrefixOf (modOf fn)
+      | _ => false
+    let n := binders env t.type
     let why : List String :=
+      (if fnOk then [] else [s!"function {{fn}} is not a definition in a generated {{genPrefix}} module"]) ++
       (if refs.contains fn then [] else [s!"statement does not mention {{fn}}"]) ++
-      (if anchors.isEmpty then ["statement has no pinned UPProtocol.Spec anchor"] else []) ++
+      (if spec == .anonymous then [s!"no declared spec anchor (candidates {{anchors.toList}})"]
+       else if spec == fn then ["function and spec anchor are the same constant"]
+       else if !(specPrefix.isPrefixOf (modOf spec) && verifiedSpec.contains (modOf spec)) then
+         [s!"spec {{spec}} is not declared in a blob-verified UPProtocol.Spec module ({{modOf spec}})"]
+       else if !refs.contains spec then [s!"statement does not mention spec {{spec}}"] else []) ++
       (if vacuous (peel t.type) then ["vacuous conclusion (a = a / a <-> a / True)"] else []) ++
       (match env.find? wit with
        | some (.thmInfo w) =>
-         (if peel w.type == w.type.consumeMData then [] else ["witness is not closed"]) ++
-         (if w.value.consumeMData.getAppFn.isConstOf thm then []
-          else ["witness proof is not the obligation applied to concrete arguments"])
+         (if binders env w.type == 0 then [] else ["witness is not closed (its unfolded type has binders)"]) ++
+         (if w.value.consumeMData.getAppFn.isConstOf thm && w.value.consumeMData.getAppNumArgs ≥ n then []
+          else [s!"witness proof is not the obligation applied to {{n}} concrete argument(s)"])
        | _ => [s!"no concrete witness {{wit}}"])
-    if why.isEmpty then s!"A01\tPASS\t{{thm}}\tanchors={{anchors.toList}}"
+    if why.isEmpty then s!"A01\tPASS\t{{thm}}\tspec={{spec}} binders={{n}}"
     else s!"A01\tFAIL\t{{thm}}\t{{", ".intercalate why}}"
   | _ => s!"A01\tFAIL\t{{thm}}\tobligation theorem missing"
 
@@ -135,30 +174,37 @@ def main : IO UInt32 := do
   let mut visited : Std.HashSet Name := {{}}
   let mut checked := 0
   let mut bad := 0
+  let mut seeds : Array (Name × Name) := #[]
   for mod in env.header.moduleNames, data in env.header.moduleData do
     if (`UPProtocol).isPrefixOf mod then
       IO.println s!"MODULE\t{{mod}}"
     if isLocalMod mod || specPrefix.isPrefixOf mod then
       for n in data.constNames do
-        let some ci := env.find? n | fail s!"unresolved {{n}}"
-        checked := checked + 1
-        if let some k := badKind n ci then
-          IO.println s!"BAD\t{{k}}\t{{mod}}\t{{n}}"
+        seeds := seeds.push (mod, n)
+  -- Every obligation theorem and witness is an explicit closure root, wherever it is declared.
+  for (thm, _, _, wit) in obligations do
+    for c in [thm, wit] do
+      if (env.find? c).isSome then seeds := seeds.push (modOf c, c)
+  for (mod, n) in seeds do
+    let some ci := env.find? n | fail s!"unresolved {{n}}"
+    checked := checked + 1
+    if let some k := badKind n ci then
+      IO.println s!"BAD\t{{k}}\t{{mod}}\t{{n}}"
+      bad := bad + 1
+    let mut stack : Array Name := #[n]
+    while _h : stack.size > 0 do
+      let c := stack.back!
+      stack := stack.pop
+      if visited.contains c then continue
+      visited := visited.insert c
+      let some cci := env.find? c | fail s!"unresolved dependency {{c}}"
+      if let .axiomInfo _ := cci then
+        unless allowed.contains c do
+          IO.println s!"BAD\tdisallowed axiom {{c}}\t{{mod}}\t{{n}}"
           bad := bad + 1
-        let mut stack : Array Name := #[n]
-        while _h : stack.size > 0 do
-          let c := stack.back!
-          stack := stack.pop
-          if visited.contains c then continue
-          visited := visited.insert c
-          let some cci := env.find? c | fail s!"unresolved dependency {{c}}"
-          if let .axiomInfo _ := cci then
-            unless allowed.contains c do
-              IO.println s!"BAD\tdisallowed axiom {{c}}\t{{mod}}\t{{n}}"
-              bad := bad + 1
-          stack := stack ++ constDeps cci
-  for (thm, fn, wit) in obligations do
-    IO.println (checkObligation env modOf thm fn wit)
+      stack := stack ++ constDeps cci
+  for (thm, fn, spec, wit) in obligations do
+    IO.println (checkObligation env modOf thm fn spec wit)
   IO.println s!"SWEEP\tconstants={{checked}}\tclosure={{visited.size}}\tbad={{bad}}"
   return 0
 """
@@ -171,7 +217,10 @@ def pretty_items(text: str, crate: str):
             yield name.strip(), body
 
 
-def llbc_audit(rc, llbc: Path, pretty: str, crate: str):
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_'!?]*(\.[A-Za-z_][A-Za-z0-9_'!?]*)*")
+
+
+def llbc_audit(rc, llbc: Path, pretty_rc: int, pretty: str, crate: str):
     raw = U.load_json(llbc)
     tr = raw["translated"]
     rc.check("llbc.no_errors", raw.get("has_errors") is False, f"charon {raw.get('charon_version')}")
@@ -202,10 +251,21 @@ def llbc_audit(rc, llbc: Path, pretty: str, crate: str):
             else:
                 groups["NonRec"] += 1
     rc.check("llbc.local_transparent", not opaque, f"opaque local declarations: {opaque}")
-    rc.check("llbc.rec_groups_audited", True, f"{groups['Rec']} Rec group(s) accepted, every member audited; "
-             f"{groups['NonRec']} NonRec", rec_members=rec_members)
+    bad_rec = [o for o in opaque if o.startswith("Rec member")]
+    rc.check("llbc.rec_groups_audited", not bad_rec, f"{groups['Rec']} Rec group(s), every member audited; "
+             f"{groups['NonRec']} NonRec; failing members: {bad_rec}", rec_members=rec_members)
+    # The Drop and Tier-3 audits read the pretty-printed LLBC. A failed or partial rendering must not
+    # turn into green checks: require exit 0 and one rendered item per local function at least.
+    items = list(pretty_items(pretty, crate))
+    n_local = sum(1 for row in tr["fun_decls"] if isinstance(row, dict) and row.get("Ok")
+                  and row["Ok"]["item_meta"].get("is_local"))
+    if not rc.check("charon.pretty_print", pretty_rc == 0 and bool(pretty.strip()) and len(items) >= max(n_local, 1),
+                    f"exit={pretty_rc} local_fun_decls={n_local} rendered_local_items={len(items)}"):
+        rc.check("llbc.drop_free", False, "not audited: Charon pretty-print failed or was incomplete")
+        rc.check("llbc.tier3_guard", False, "not audited: Charon pretty-print failed or was incomplete")
+        return
     tier3, drops = [], []
-    for name, body in pretty_items(pretty, crate):
+    for name, body in items:
         head = body.lstrip().split("\n", 1)[0]
         last = re.sub(r"\{[^{}]*\}::", "", name).split("::")[-1]
         if "{impl Drop for" in name or re.search(r"\b(drop|drop_glue|conditional_drop)\b", body.split("// Full name")[0]):
@@ -232,8 +292,13 @@ def llbc_audit(rc, llbc: Path, pretty: str, crate: str):
     rc.check("llbc.tier3_guard", not tier3, "; ".join(tier3[:12]))
 
 
-def import_closure(proofs: Path, root: str) -> list[Path]:
-    seen, todo, files = set(), [root], []
+IMPORT = re.compile(r"^\s*(?:public\s+|private\s+)?(?:meta\s+)?import\s+(?:all\s+)?(.+)$", re.M)
+
+
+def import_closure(proofs: Path, roots) -> list[Path]:
+    """Hand-written source files reachable from `roots` (handles `public/meta import`, `import all`
+    and several modules per line)."""
+    seen, todo, files = set(), list(roots), []
     while todo:
         mod = todo.pop()
         if mod in seen:
@@ -242,39 +307,66 @@ def import_closure(proofs: Path, root: str) -> list[Path]:
         f = proofs / (mod.replace(".", "/") + ".lean")
         if f.is_file():
             files.append(f)
-            todo += re.findall(r"^import\s+([\w.]+)", f.read_text(encoding="utf-8"), re.M)
+            for line in IMPORT.findall(f.read_text(encoding="utf-8")):
+                todo += [t for t in re.findall(r"[A-Za-z_][\w.']*", line.split("--")[0]) if t != "all"]
     return files
 
 
-def a03(rc, locks: list[Path], manifest: Path):
-    def ident(url):
-        m = re.search(r"github\.com[:/]([^/]+)/([^/#?]+?)(?:\.git)?(?:[#?].*)?$", url or "")
-        return f"{m.group(1)}/{m.group(2)}".lower() if m else None
+def ident(url):
+    """Canonical `owner/repo` of a GitHub URL (scheme, `git@`, `.git`, trailing `/`, `?query`,
+    `#fragment` and case normalised), else None."""
+    m = re.fullmatch(r"(?:git\+)?(?:https?://|ssh://git@|git@)github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/*"
+                     r"(?:[?#].*)?", (url or "").strip())
+    return f"{m.group(1)}/{m.group(2)}".lower() if m else None
 
-    cargo, problems = {}, []
+
+def a03(rc, locks: list[Path], manifest: Path):
+    cargo, lake, problems = {}, {}, []
+    if not locks or not manifest.is_file():
+        problems.append(f"missing producer evidence: {len(locks)} Cargo.lock file(s), lake-manifest.json "
+                        f"{'present' if manifest.is_file() else 'ABSENT'}")
     for lock in locks:
-        text = lock.read_text(encoding="utf-8")
-        for src in re.findall(r'^source = "git\+([^"]+)"', text, re.M):
+        for src in re.findall(r'^source = "git\+([^"]+)"', lock.read_text(encoding="utf-8"), re.M):
             repo, rev = ident(src.split("#")[0]), src.rpartition("#")[2]
-            if not re.fullmatch(r"[0-9a-f]{40}", rev):
-                problems.append(f"Cargo git source without a full commit: {src}")
-            if repo in cargo and cargo[repo] != rev:
-                problems.append(f"{repo}: two Cargo commits {cargo[repo]} / {rev}")
-            cargo[repo] = rev
-    lake = {}
+            if repo is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
+                problems.append(f"{lock.name}: unresolvable Cargo git source or no full commit: {src}")
+            cargo.setdefault(repo, set()).add(rev)
     for pkg in U.load_json(manifest).get("packages", []) if manifest.is_file() else []:
         if pkg.get("type") == "git":
-            repo, rev = ident(pkg.get("url")), pkg.get("rev", "")
-            if not re.fullmatch(r"[0-9a-f]{40}", rev):
-                problems.append(f"Lake package {pkg.get('name')} without a full commit")
-            lake[repo] = rev
-    shared = sorted(set(cargo) & set(lake))
-    for repo in shared:
-        if cargo[repo] != lake[repo]:
-            problems.append(f"A03 SHA drift for {repo}: Cargo {cargo[repo]} != Lake {lake[repo]}")
+            repo, rev = ident(pkg.get("url")), str(pkg.get("rev", ""))
+            if repo is None or not re.fullmatch(r"[0-9a-f]{40}", rev):
+                problems.append(f"Lake package {pkg.get('name')}: unresolvable git URL or no full commit")
+            lake.setdefault(repo, set()).add(rev)
+    for side, table in (("Cargo", cargo), ("Lake", lake)):
+        problems += [f"{repo}: {len(revs)} {side} commits {sorted(revs)}" for repo, revs in table.items() if len(revs) > 1]
+    shared = sorted(r for r in set(cargo) & set(lake) if r)
+    problems += [f"A03 SHA drift for {r}: Cargo {sorted(cargo[r])} != Lake {sorted(lake[r])}"
+                 for r in shared if cargo[r] != lake[r]]
     rc.check("a03.cargo_lake_producer_lockstep", not problems,
-             f"shared producers={shared}; " + "; ".join(problems),
-             cargo_git_producers=cargo, lake_git_producers=lake)
+             f"locks={[str(x) for x in locks]}; shared producers={shared}"
+             f"{' (verified empty intersection)' if not shared else ''}; " + "; ".join(problems),
+             cargo_git_producers={str(k): sorted(v) for k, v in cargo.items()},
+             lake_git_producers={str(k): sorted(v) for k, v in lake.items()})
+
+
+def lake_redirects(pdir: Path) -> list[str]:
+    """Ways a Lake build could load UPProtocol from somewhere other than the verified files."""
+    import tomllib
+    out = []
+    if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
+        return ["only a lakefile.toml (no lakefile.lean) is accepted, so the UPProtocol origin is reviewable"]
+    cfg = tomllib.loads((pdir / "lakefile.toml").read_text(encoding="utf-8"))
+    if cfg.get("srcDir", ".") not in (".", "./", ""):
+        out.append(f"package srcDir={cfg['srcDir']!r}")
+    for lib in cfg.get("lean_lib", []):
+        if lib.get("name") == "UPProtocol" and ({"srcDir", "roots", "globs"} & set(lib)):
+            out.append(f"lean_lib UPProtocol redirects its sources: {lib}")
+    man = pdir / "lake-manifest.json"
+    for pkg in U.load_json(man).get("packages", []) if man.is_file() else []:
+        d = (pdir / pkg["dir"]) if pkg.get("type") == "path" else pdir / ".lake" / "packages" / pkg.get("name", "")
+        if (d / "UPProtocol").exists() or (d / "UPProtocol.lean").exists():
+            out.append(f"dependency package {pkg.get('name')} ships UPProtocol sources")
+    return out
 
 
 def main() -> int:
@@ -291,37 +383,38 @@ def main() -> int:
     only = set(filter(None, a.only.split(",")))
     want = lambda s: not only or s in only  # noqa: E731
     crate_dir, proofs = U.checked_path(a.crate_dir), U.checked_path(a.proofs_dir)
-    work = Path(a.work).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
-    pin = U.load_json(U.HARNESS / "registry" / "SPEC_PIN.json")["authoritative"]["commit"]
+    work = U.fresh_work_dir(a.work, "proofs", crate_dir.parent.parent, proofs, a.spec_checkout)
+    pin = U.spec_pin()
     oblig = U.load_json(a.obligations)
-    rc = U.Receipt("check-proofs", a.receipt, crate_tree_sha256=U.tree_sha256(crate_dir),
+    rows = oblig.get("obligations", []) if isinstance(oblig, dict) else []
+    wmod = oblig.get("witness_module") if isinstance(oblig, dict) else None
+    sweep_mods = [a.release_root] + ([wmod] if wmod else [])
+    if not (isinstance(rows, list) and all(isinstance(o, dict) and all(o.get(k) for k in ("theorem", "function", "witness"))
+                                           for o in rows)):
+        raise SystemExit("UVH FAIL: obligations must be a list of {theorem, function, spec, witness}")
+    names = [*sweep_mods, a.namespace, a.generated_dir] + [str(o[k]) for o in rows for k in ("theorem", "function", "spec", "witness") if o.get(k)]
+    if not all(NAME.fullmatch(n) for n in names):  # pasted into the Lean driver: plain names only
+        raise SystemExit(f"UVH FAIL: not a plain Lean name: {[n for n in names if not NAME.fullmatch(n)][:3]}")
+    rc = U.Receipt("check-proofs", a.receipt, crate_dir=str(crate_dir), crate_tree_sha256=U.tree_sha256(crate_dir),
                    proofs_tree_sha256=U.tree_sha256(proofs), spec_pin=pin, namespace=a.namespace,
-                   release_root=a.release_root, obligations_sha256=U.sha256_file(a.obligations))
+                   release_root=a.release_root, witness_module=wmod, obligations_sha256=U.sha256_file(a.obligations),
+                   only=sorted(only) or None)
     tc = Path(a.aeneas_dir).resolve() if a.aeneas_dir else None
     charon, aeneas = (tc / "charon", tc / "aeneas") if tc else (None, None)
-    nightly = Path.home() / ".rustup/toolchains" / "nightly-2026-11-25-x86_64-unknown-linux-gnu" / "bin"
+    rustup_home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
+    nightly = rustup_home / "toolchains" / "nightly-2026-11-25-x86_64-unknown-linux-gnu" / "bin"
     log = work / "check-proofs.log"
     crate = crate_dir.name.replace("-", "_")
 
     if want("a03"):
         a03(rc, [Path(x) for x in a.cargo_lock], proofs / "lake-manifest.json")
+    spec = U.verify_spec_files(Path(a.spec_checkout).resolve(), proofs) if want("a02") or want("lean") else None
     if want("a02"):
-        spec = Path(a.spec_checkout).resolve()
-        head = U.git_bytes(spec, "rev-parse", "HEAD").decode().strip()
-        dirty = U.git_bytes(spec, "status", "--porcelain").decode().strip()
-        rc.check("a02.spec_checkout_pinned_clean", head == pin and not dirty, f"HEAD={head} pin={pin} dirty={bool(dirty)}")
-        bad, ok = [], 0
-        for f in sorted((proofs / "UPProtocol").rglob("*.lean")):
-            rel = f.relative_to(proofs).as_posix()
-            want_blob = U.run(["git", "-C", str(spec), "rev-parse", f"{pin}:{rel}"])[1].strip()
-            have_blob = U.run(["git", "hash-object", str(f)])[1].strip()
-            if want_blob != have_blob:
-                bad.append(f"{rel}: blob {have_blob[:12]} != pinned {want_blob[:40]}")
-            else:
-                ok += 1
-        rc.check("a02.staged_spec_blob_identity", ok > 0 and not bad, f"{ok} verified; " + "; ".join(bad[:6]))
+        rc.check("a02.spec_checkout_pinned_clean", spec["head"] == pin and spec["dirty"] is False,
+                 f"HEAD={spec['head']} pin={pin} dirty={spec['dirty']}")
+        rc.check("a02.staged_spec_blob_identity", bool(spec["verified"]) and not spec["bad"],
+                 f"{len(spec['verified'])} verified (incl. root UPProtocol.lean if staged); " + "; ".join(spec["bad"][:6]),
+                 spec_modules=spec["verified"])
 
     if want("llbc") or want("aeneas"):
         ws = crate_dir.parent.parent
@@ -331,10 +424,10 @@ def main() -> int:
         r, out = U.run([charon, "cargo", "--preset=aeneas"], cwd=cwd, env=env, log=log)
         llbc = cwd / f"{crate}.llbc"
         if rc.check("charon.extract", r == 0 and llbc.is_file(), out.strip()[-300:] if r else str(llbc)):
-            pretty = U.run([charon, "pretty-print", llbc], env=env)[1]
+            prc, pretty = U.run([charon, "pretty-print", llbc], env=env)
             (work / "pretty.llbc.txt").write_text(pretty, encoding="utf-8")
             if want("llbc"):
-                llbc_audit(rc, llbc, pretty, crate)
+                llbc_audit(rc, llbc, prc, pretty, crate)
             for label, extra in [] if not want("aeneas") else (("impl_namespace", ["-impl-namespace"]), ("legacy_no_impl_namespace", [])):
                 dest = work / f"aeneas-{label}"
                 r, out = U.run([aeneas, "-backend", "lean", *extra, "-split-files", "-dest", dest, "-no-progress-bar",
@@ -342,12 +435,12 @@ def main() -> int:
                 diffs = []
                 for f in ("Types", "Funs"):
                     gen, com = dest / f"{f}.lean", proofs / a.generated_dir / f"{f}.lean"
-                    g = gen.read_text(encoding="utf-8") if gen.is_file() else None
-                    c = com.read_text(encoding="utf-8") if com.is_file() else ""
-                    if c.startswith("-- SPDX-License-Identifier"):
-                        c = c.split("\n", 1)[1]
+                    g = gen.read_bytes() if gen.is_file() else None  # bytes: no newline normalisation
+                    c = com.read_bytes() if com.is_file() else b""
+                    if c.startswith(b"-- SPDX-License-Identifier"):
+                        c = c.split(b"\n", 1)[1]
                     if g != c:
-                        diffs.append(f"{f}.lean differs ({len((g or '').splitlines())} vs {len(c.splitlines())} lines)")
+                        diffs.append(f"{f}.lean differs ({len((g or b'').splitlines())} vs {len(c.splitlines())} lines)")
                 warn = re.findall(r"\b(?:Warning|Error)\b.*", out)
                 if label == "impl_namespace":
                     rc.check("aeneas.impl_namespace_translation", r == 0 and not warn, "; ".join(warn[:3]))
@@ -360,7 +453,7 @@ def main() -> int:
     if want("hygiene"):
         hits = []
         gen_dir = (proofs / a.generated_dir).resolve()
-        for f in import_closure(proofs, a.release_root):
+        for f in import_closure(proofs, sweep_mods):
             if f.resolve().is_relative_to(gen_dir) and f.name in ("Types.lean", "Funs.lean"):
                 continue
             text = re.sub(r"/-.*?-/", lambda m: "\n" * m.group(0).count("\n"), f.read_text(encoding="utf-8"), flags=re.S)
@@ -381,18 +474,25 @@ def main() -> int:
             r, out = U.run(["cp", "-a", Path(a.lean_packages).resolve(), lw / "proofs" / ".lake" / "packages"], log=log)
             rc.check("lean.stage_packages", r == 0, out.strip()[-200:])
         pdir = lw / "proofs"
-        sweep_mods = [a.release_root] + ([oblig["witness_module"]] if oblig.get("witness_module") else [])
+        redirects = lake_redirects(pdir)
+        rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects))
+        man_before = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
         r, out = U.run(["lake", "--no-cache", "--wfail", "build", *sweep_mods], cwd=pdir, env=U.base_env(), log=log,
                        timeout=7200)
         rc.check("lake.build_wfail", r == 0, out.strip()[-500:] if r else f"built {sweep_mods}")
-        r, out = U.run(["lake", "env", "leanchecker", "--fresh", a.release_root], cwd=pdir, env=U.base_env(),
-                       log=log, timeout=7200)
-        rc.check("lean.leanchecker_fresh", r == 0, out.strip()[-300:])
-        prefixes = sorted({m.split(".")[0] for m in [a.release_root, a.namespace, a.generated_dir]})
-        rows = oblig.get("obligations", [])
+        man_after = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
+        rc.check("a03.lake_manifest_used_unchanged", man_before is not None and man_before == man_after,
+                 f"lake-manifest.json before={man_before} after={man_after}")
+        fresh = [(m, *U.run(["lake", "env", "leanchecker", "--fresh", m], cwd=pdir, env=U.base_env(), log=log,
+                            timeout=7200)) for m in sweep_mods]
+        rc.check("lean.leanchecker_fresh", all(x[1] == 0 for x in fresh),
+                 "; ".join(f"{m}: exit {r_}" + (f" {o.strip()[-200:]}" if r_ else "") for m, r_, o in fresh))
+        prefixes = sorted({m.split(".")[0] for m in [*sweep_mods, a.namespace, a.generated_dir]})
         driver = SWEEP.format(
             roots=", ".join("`" + m for m in sweep_mods), locals=", ".join("`" + p for p in prefixes),
-            obligations=", ".join(f"(`{o['theorem']}, `{o['function']}, `{o['witness']}" + ")" for o in rows))
+            gen=a.generated_dir, verified=", ".join("`" + m for m in sorted(spec["verified"])),
+            obligations=", ".join(f"(`{o['theorem']}, `{o['function']}, " + (f"`{o['spec']}" if o.get("spec") else "Name.anonymous")
+                                  + f", `{o['witness']})" for o in rows))
         (pdir / "UvhSweep.lean").write_text(driver, encoding="utf-8")
         r, out = U.run(["lake", "env", "lean", "--run", "UvhSweep.lean"], cwd=pdir, env=U.base_env(), log=log,
                        timeout=3600)
@@ -402,15 +502,15 @@ def main() -> int:
         rc.check("kernel.axiom_opaque_unsafe_sweep", r == 0 and summ is not None and not bad,
                  (summ or out.strip()[-300:]) + "; " + "; ".join(bad[:8]))
         mods = [x.split("\t")[1] for x in out.splitlines() if x.startswith("MODULE\t")]
-        unverified = [m for m in mods if not (proofs / (m.replace(".", "/") + ".lean")).is_file()]
-        rc.check("a02.loaded_spec_modules_verified", bool(mods) and not unverified,
-                 f"{len(mods)} UPProtocol modules loaded; not from a verified staged file: {unverified}")
+        unverified = [m for m in mods if m not in spec["verified"]]
+        rc.check("a02.loaded_spec_modules_verified", bool(mods) and not unverified and not spec["bad"],
+                 f"{len(mods)} UPProtocol modules loaded; not in the blob-verified A02 set: {unverified}")
         a01 = [x.split("\t") for x in out.splitlines() if x.startswith("A01\t")]
         fails = [f"{x[2]}: {x[3]}" for x in a01 if x[1] != "PASS"]
         rc.check("a01.spec_anchor_and_witness", bool(rows) and len(a01) == len(rows) and not fails,
                  f"{len(a01) - len(fails)}/{len(rows)} obligations anchored + witnessed; " + "; ".join(fails[:6]),
                  failing=fails)
-    return rc.finish()
+    return rc.finish(partial=bool(only))
 
 
 if __name__ == "__main__":
