@@ -405,7 +405,7 @@ printf 'def Benign.one : Nat := 1\n' > a1g/vendor/benign/src/Benign.lean
 printf 'name = "a1"\ndefaultTargets = ["Proofs"]\n[[require]]\nname = "benign"\npath = "vendor/benign"\n[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Gen"\n[[lean_lib]]\nname = "Proofs"\n' > a1g/lakefile.toml
 proofs pr15 lt/crates/lt a1g ob-good.json a02,lean
 expect "      twin: a benign lakefile.toml path dependency (srcDir = \"src\", no UPProtocol) passes the guard" pr15 'a02.lake_cannot_redirect_upprotocol|lake.build_wfail|a01.*' PASS
-python3 -IB - "$B" <<'PY' && ok "R4-L1 lake_redirects: root lib, parsed require closure, nested/fetched/transitive dependencies (19 variants + 4 twins)" || bad "R4-L1 lake_redirects closure variants"
+python3 -IB - "$B" <<'PY' && ok "R4-L1 lake_redirects: root lib, parsed require closure, nested/fetched/transitive dependencies (20 variants incl. a dependency symlink + 4 twins)" || bad "R4-L1 lake_redirects closure variants"
 import os, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -442,7 +442,7 @@ cases = {  # label: (root lakefile.toml body after name, extra files, trusted di
     "twin: canonical": (LIB + '[[lean_lib]]\nname = "Gen"\nglobs = ["Gen.+"]\n', {}, (), False),
     "twin: benign path dep": (LIB + '[[require]]\nname = "dep"\npath = "dep"\n', BENIGN, (), False),
     "twin: trusted toolchain lakefile.lean dep": (LIB + '[[require]]\nname = "aeneas"\npath = "../tc/backend"\n',
-                                                  {"../tc/backend/lakefile.lean": "import Lake\n"}, ("../tc",), False),
+                                                  {"../tc/backend/lakefile.lean": "import Lake\n"}, ("../tc/backend",), False),
     "twin: trusted fetched packages (manifest)": (LIB, {".lake/packages/mathlib/lakefile.lean": "import Lake\n",
         "lake-manifest.json": '{"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [{"type": "git", "name": "mathlib", "url": "u", "rev": "r"}]}'},
         (".lake/packages",), False),
@@ -470,6 +470,143 @@ for gd in Gen.Sub ../Gen Gen/Sub; do
   expect "R4-P2 --generated-dir '$gd' is rejected (module identity could leave the byte-verified Funs.lean)" "pr16-${gd//[.\/]/_}" 'a01.generated_dir_single_identifier' FAIL "must match"
 done
 expect "      twin: --generated-dir Gen (one identifier) passes" pr5 'a01.generated_dir_single_identifier' PASS
+# R5 (S3-R4-B1): a build-time `#eval` / `#eval!` is rejected in every hand-written module, found by a
+# Lean-faithful tokenizer (only a plain comment is exempt), and the built scratch copy is re-hashed.
+mkdir -p ev/Gen && cp hy2/Gen/Funs.lean ev/Gen/
+evp() {  # evp <name> <Proofs.lean body> [<file>=<body>]: hygiene-only check-proofs on ev/
+  printf '%b' "$2" > ev/Proofs.lean; rm -f ev/Stray.lean; [[ -z ${3:-} ]] || printf '%b' "${3#*=}" > "ev/${3%%=*}"
+  proofs "$1" lt/crates/lt ev none.json hygiene
+}
+EVH='import Gen.Funs\ntheorem admit_id (b : Bool) : Gen.Permit.impl.admit b = b := rfl\n'
+evp pr17a "${EVH}#eval IO.println \"x\"\n"
+expect "R5-P1 a real \`#eval\` in a hand-written proof is rejected (Lean runs it with full IO during lake build)" pr17a 'lean.hand_written_hygiene' FAIL "runs arbitrary IO"
+evp pr17b "${EVH}#eval! IO.println \"x\"\n"
+expect "      ... and so is \`#eval!\`" pr17b 'lean.hand_written_hygiene' FAIL "#eval!"
+evp pr17c "${EVH}def s := \"--\" #eval IO.println \"x\"\n"
+expect "      ... and an \`#eval\` after a string holding -- on the same line (string-aware tokenizer)" pr17c 'lean.hand_written_hygiene' FAIL "runs arbitrary IO"
+evp pr17d "${EVH}/-- doc: #eval IO.println \"x\" -/\ntheorem t2 : True := trivial\n"
+expect "      ... and an \`#eval\` inside a doc comment (doc comments are never exempt)" pr17d 'lean.hand_written_hygiene' FAIL "inside a doc comment"
+evp pr17e "$EVH" 'Stray.lean=#eval IO.println "x"\n'
+expect "      ... and an \`#eval\` in a module outside the import closure (a glob lib could build it)" pr17e 'lean.hand_written_hygiene' FAIL "Stray.lean: line 1"
+evp pr17f "${EVH}-- #eval IO.println \"x\"\n/- #eval IO.println \"y\" /- nested -/ -/\ntheorem t3 : True := trivial\n"
+expect "      twin: \`#eval\` inside a line comment and a nested block comment passes" pr17f 'lean.hand_written_hygiene' PASS
+# Defence in depth: with hygiene off (--only lean), an `#eval` that rewrites a staged spec or generated
+# source during lake build is caught by the post-build re-hash of the built scratch copy.
+for tgt in UPProtocol/Spec/Prelude.lean Gen/Funs.lean; do
+  n=pr20-${tgt//[\/.]/_}; cp -a a1 "a1-$n" && rm -rf "a1-$n/.lake"
+  printf 'def tamper : IO Unit := do\n  let p : System.FilePath := (← IO.currentDir) / "%s"\n  IO.FS.writeFile p ((← IO.FS.readFile p) ++ "\\n-- rewritten during lake build\\n")\n#eval tamper\n' "$tgt" > "a1-$n/Tamper.lean"
+  sed -i '1i import Tamper' "a1-$n/Proofs.lean" && printf '[[lean_lib]]\nname = "Tamper"\n' >> "a1-$n/lakefile.toml"
+  proofs "$n" lt/crates/lt "a1-$n" ob-good.json lean
+  expect "R5-P2 an \`#eval\` rewriting $tgt during lake build fails the post-build re-hash" "$n" 'lean.post_build_source_integrity' FAIL "$tgt changed during the Lean stage"
+done
+expect "      twin: the clean project keeps every source after lake build, leanchecker and the sweep" pr5 'lean.post_build_source_integrity' PASS "unchanged after lake build"
+# R5 (S2-R4-B4): the generated modules must be owned by the root package, not by a dependency.
+cp -a a1 a1n && rm -rf a1n/.lake && mkdir -p a1n/vendor/gdep/src/Gen && cp a1n/Gen/Funs.lean a1n/vendor/gdep/src/Gen/Funs.lean
+printf 'name = "gdep"\n[[lean_lib]]\nname = "Gen"\nsrcDir = "src"\n' > a1n/vendor/gdep/lakefile.toml
+printf 'name = "a1"\ndefaultTargets = ["Proofs"]\n[[require]]\nname = "gdep"\npath = "vendor/gdep"\n[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Proofs"\n' > a1n/lakefile.toml
+proofs pr18 lt/crates/lt a1n ob-good.json lean
+expect "R5-P3 a local Gen/Funs.lean no root lib owns, with a dependency lib Gen supplying Gen.Funs, is rejected" pr18 'a02.lake_cannot_redirect_upprotocol' FAIL "does not own ['Gen.Funs', 'Gen.Types']"
+expect "      ... and the dependency's own Gen tree is reported" pr18 'a02.lake_cannot_redirect_upprotocol' FAIL "ships Gen sources or artifacts"
+# R5 (S3 NB4): only reviewed lakefile.toml keys; (S3 NB3): no path dependency outside the Lake project.
+for k in 'moreLeanArgs = ["--plugin=/nonexistent/x.so"]' 'buildDir = "out"'; do
+  n=pr19-${k%% *}; cp -a a1 "a1-$n" && rm -rf "a1-$n/.lake" && sed -i "1a $k" "a1-$n/lakefile.toml"
+  proofs "$n" lt/crates/lt "a1-$n" ob-good.json lean
+  expect "R5-P4 a root lakefile.toml setting \`$k\` is rejected (reviewed-key allow-list)" "$n" 'a02.lake_cannot_redirect_upprotocol' FAIL "unreviewed Lake key(s) ['${k%% *}']"
+done
+mkdir -p extdep && printf 'name = "extdep"\n[[lean_lib]]\nname = "Ext"\n' > extdep/lakefile.toml && printf 'def Ext.one : Nat := 1\n' > extdep/Ext.lean
+cp -a a1 a1x && rm -rf a1x/.lake && sed -i "2a [[require]]\nname = \"extdep\"\npath = \"$SCRATCH/extdep\"" a1x/lakefile.toml
+proofs pr21 lt/crates/lt a1x ob-good.json lean
+expect "R5-P5 a benign path dependency outside the slice's Lake project is rejected (unhashed host input)" pr21 'a02.lake_cannot_redirect_upprotocol' FAIL "lies outside the slice's Lake project"
+python3 -IB - "$B" <<'PY' && ok "R5-L2 lake_redirects: manifest configFile/manifestFile, reviewed keys, containment, exact pinned toolchain packages, generated-module ownership (24 variants + 7 twins)" || bad "R5-L2 lake_redirects tightened rules"
+import os, subprocess, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+LIB = '[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Gen"\n'
+BENIGN = {"dep/lakefile.toml": 'name = "dep"\n[[lean_lib]]\nname = "Dep"\n', "dep/Dep.lean": ""}
+REQ = '[[require]]\nname = "dep"\npath = "dep"\n'
+def man(*pkgs):
+    import json
+    return {"lake-manifest.json": json.dumps({"version": "1.3.0", "packagesDir": ".lake/packages", "packages": list(pkgs)})}
+PATHDEP = {"type": "path", "name": "dep", "dir": "dep", "inherited": False, "manifestFile": "lake-manifest.json"}
+GENDEP = {"dep/lakefile.toml": 'name = "dep"\n[[lean_lib]]\nname = "Gen"\nsrcDir = "src"\n', "dep/src/Gen/Funs.lean": "",
+          "Gen/Funs.lean": "", "Gen/Types.lean": ""}
+TC = {"../tc/backend/lakefile.lean": "import Lake\n", "../tc/backend/Aeneas.lean": ""}
+AEN = '[[require]]\nname = "aeneas"\npath = "../tc/backend"\n'
+MATH = {".lake/packages/mathlib/lakefile.lean": "import Lake\n", ".lake/packages/mathlib/README.md": "x",
+        ".lake/packages/mathlib/docs/.keep": ""}
+MMAN = {"type": "git", "name": "mathlib", "url": "u", "rev": "r", "configFile": "lakefile.lean", "manifestFile": "lake-manifest.json"}
+cases = {  # label: (root body after name, files, trusted, gen, want_rejected, setup)
+    "manifest configFile cfg/lakefile.lean": (LIB + REQ, {**BENIGN, "dep/cfg/lakefile.lean": "import Lake\n",
+        **man({**PATHDEP, "configFile": "cfg/lakefile.lean"})}, (), "Gen", True, None),
+    "manifest configFile escapes (../x/lakefile.toml)": (LIB + REQ, {**BENIGN, "x/lakefile.toml": 'name = "x"\n',
+        **man({**PATHDEP, "configFile": "../x/lakefile.toml"})}, (), "Gen", True, None),
+    "manifest configFile lakefile.lean for a slice dep": (LIB + REQ, {**BENIGN, **man({**PATHDEP, "configFile": "lakefile.lean"})}, (), "Gen", True, None),
+    "manifest manifestFile redirected": (LIB + REQ, {**BENIGN, **man({**PATHDEP, "configFile": "lakefile.toml", "manifestFile": "other.json"})}, (), "Gen", True, None),
+    "root moreLeanArgs --plugin": ('moreLeanArgs = ["--plugin=/tmp/x.so"]\n' + LIB, {}, (), "Gen", True, None),
+    "root weakLeanArgs --load-dynlib": ('weakLeanArgs = ["--load-dynlib=/tmp/x.so"]\n' + LIB, {}, (), "Gen", True, None),
+    "root buildDir": ('buildDir = "out"\n' + LIB, {}, (), "Gen", True, None),
+    "lean_lib moreLeanArgs": (LIB + '[[lean_lib]]\nname = "P"\nmoreLeanArgs = ["--plugin=x"]\n', {}, (), "Gen", True, None),
+    "lean_lib precompileModules": (LIB + '[[lean_lib]]\nname = "P"\nprecompileModules = true\n', {}, (), "Gen", True, None),
+    "leanOptions debug.skipKernelTC": ('leanOptions = {debug.skipKernelTC = true}\n' + LIB, {}, (), "Gen", True, None),
+    "dep lakefile.toml moreLeanArgs": (LIB + REQ, {**BENIGN, "dep/lakefile.toml": 'name = "dep"\nmoreLeanArgs = ["--plugin=x"]\n'}, (), "Gen", True, None),
+    "path dep ../ext outside the project": (LIB + '[[require]]\nname = "ext"\npath = "../ext"\n',
+        {"../ext/lakefile.toml": 'name = "ext"\n', "../ext/Ext.lean": ""}, (), "Gen", True, None),
+    "path dep absolute outside the project": (LIB + '[[require]]\nname = "ext"\npath = "@ABS@"\n', {}, (), "Gen", True, "abs"),
+    "slice dep into a trusted package subdir": (LIB + '[[require]]\nname = "docs"\npath = ".lake/packages/mathlib/docs"\n',
+        {**MATH, "lake-manifest.json": man(MMAN)["lake-manifest.json"]}, (".lake/packages",), "Gen", True, None),
+    "trusted child not in the manifest (name unverified)": (LIB, {".lake/packages/evil/lakefile.lean": "import Lake\n"}, (".lake/packages",), "Gen", True, None),
+    "trusted child with a directory symlink": (LIB, {**MATH, **man(MMAN)}, (".lake/packages",), "Gen", True, "dirlink"),
+    "trusted child with a file symlink leaving the package": (LIB, {**MATH, **man(MMAN)}, (".lake/packages",), "Gen", True, "outlink"),
+    "trusted exact package with a symlink to UPProtocol": (LIB + AEN, TC, ("../tc/backend",), "Gen", True, "tclink"),
+    "local Gen/Funs.lean unowned + dep lib Gen supplies src/Gen/Funs.lean": ('[[lean_lib]]\nname = "UPProtocol"\n' + REQ, GENDEP, (), "Gen", True, None),
+    "Gen.Funs not owned by any root lib": ('[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Proofs"\n', {}, (), "Gen", True, None),
+    "Gen.Types not owned (roots = [\"Gen.Funs\"] only)": ('[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "G"\nroots = ["Gen.Funs"]\n', {}, (), "Gen", True, None),
+    "pinned git: trusted child at the wrong rev": (LIB, {**MATH}, (".lake/packages",), "Gen", True, "git-wrongrev"),
+    "pinned git: trusted child with a modified tracked file": (LIB, {**MATH}, (".lake/packages",), "Gen", True, "git-dirty"),
+    "pinned git: trusted child that is not a Git checkout": (LIB, {**MATH, **man(MMAN)}, (".lake/packages",), "Gen", True, "git-none"),
+    "twin: reviewed keys, leanOptions and an owned Gen": ('version = "0.1.0"\ndefaultTargets = ["P"]\nleanOptions = {autoImplicit = false, pp.unicode.fun = true, maxHeartbeats = 400000}\n'
+        + '[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "Gen"\nglobs = ["Gen.+"]\n[[lean_lib]]\nname = "P"\nleanOptions = {linter.unusedVariables = false}\n', {}, (), "Gen", False, None),
+    "twin: Gen owned by roots = [\"Gen.Funs\", \"Gen.Types\"]": ('[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "G"\nroots = ["Gen.Funs", "Gen.Types"]\n', {}, (), "Gen", False, None),
+    "twin: Gen owned by globs = [\"Gen.*\"]": ('[[lean_lib]]\nname = "UPProtocol"\n[[lean_lib]]\nname = "G"\nglobs = ["Gen.*"]\n', {}, (), "Gen", False, None),
+    "twin: benign path dep inside the project, manifest configFile lakefile.toml": (LIB + REQ, {**BENIGN, **man({**PATHDEP, "configFile": "lakefile.toml"})}, (), "Gen", False, None),
+    "twin: exact trusted backend outside the project named by its manifest entry": (LIB + AEN, {**TC, **man({"type": "path", "name": "aeneas", "dir": "../tc/backend", "configFile": "lakefile.lean", "manifestFile": "lake-manifest.json"})}, ("../tc/backend",), "Gen", False, None),
+    "twin: trusted child with an in-package file symlink (batteries docs/README.md)": (LIB, {**MATH, **man(MMAN)}, (".lake/packages",), "Gen", False, "inlink"),
+    "twin: pinned git checkout at its manifest rev with a tracked in-package file symlink": (LIB, {**MATH}, (".lake/packages",), "Gen", False, "git-ok"),
+}
+def git(d, *a):
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    return subprocess.run(["git", "-C", str(d), *a], env=env, check=True, capture_output=True, text=True).stdout.strip()
+miss = []
+for label, (body, files, trusted, gen, want, setup) in cases.items():
+    top = Path(tempfile.mkdtemp()); d = top / "p"; d.mkdir()
+    if setup == "abs":
+        ext = top / "ext"; ext.mkdir(); (ext / "lakefile.toml").write_text('name = "ext"\n'); body = body.replace("@ABS@", str(ext))
+    (d / "lakefile.toml").write_text('name = "p"\n' + body)
+    for rel, text in files.items():
+        (d / rel).parent.mkdir(parents=True, exist_ok=True); (d / rel).write_text(text)
+    m = d / ".lake/packages/mathlib"
+    if setup == "dirlink":
+        (top / "else/UPProtocol").mkdir(parents=True); os.symlink(top / "else", m / "src")
+    if setup == "outlink":
+        (top / "outside.lean").write_text(""); os.symlink("../../../../outside.lean", m / "Out.lean")
+    if setup == "inlink":
+        os.symlink("../README.md", m / "docs" / "README.md")
+    if setup == "tclink":
+        (top / "else2/UPProtocol").mkdir(parents=True); os.symlink(top / "else2", top / "tc/backend/Hidden")
+    if setup and setup.startswith("git-") and setup != "git-none":
+        os.symlink("../README.md", m / "docs" / "README.md")
+        git(m, "init", "-q"); git(m, "add", "-A"); git(m, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-q", "-m", "pin")
+        rev = git(m, "rev-parse", "HEAD")
+        (d / "lake-manifest.json").write_text(man({**MMAN, "rev": "0" * 40 if setup == "git-wrongrev" else rev})["lake-manifest.json"])
+        if setup == "git-dirty":
+            (m / "README.md").write_text("tampered")
+    got = U.lake_redirects(d, trusted=[d / t for t in trusted], gen=gen, pinned_git=bool(setup and setup.startswith("git-")))
+    if bool(got) != want:
+        miss.append((label, got))
+print("    mismatches:", miss) if miss else None
+sys.exit(1 if miss else 0)
+PY
 if [[ -d $SPEC ]]; then
   mkdir -p a2/UPProtocol/Spec
   git -C "$SPEC" show "$PIN:UPProtocol/Spec/Prelude.lean" > a2/UPProtocol/Spec/Prelude.lean
@@ -632,6 +769,75 @@ for text, (mods, prob) in cases.items():
 print("    mismatches:", bad) if bad else None
 sys.exit(1 if bad else 0)
 PY
+# R5 (S2-R4-B3): sources are read byte-exact; a lone CR or a dotted «...» import fails closed, CRLF passes.
+cp -a or/lean or/lean-cr && rm -rf or/lean-cr/.lake
+{ printf -- '-- the spec import hides after a lone CR\rimport UPProtocol.Spec.Prelude\n'; sed -e '1d' -e 's/UPProtocol.UCode.ok.toNat/0/' or/lean/Main.lean; } > or/lean-cr/Main.lean
+python3 -IB -c 'import sys; b = open(sys.argv[1], "rb").read(); sys.exit(0 if b"\rimport UPProtocol" in b and b"UPProtocol.UCode" not in b else 1)' or/lean-cr/Main.lean \
+  || bad "fixture lean-cr lacks the lone CR"
+oracle o-cr '{"lean_project": "lean-cr"}'
+expect "R5-O1 an import after a lone CR inside a -- comment cannot satisfy the import closure (lone CR fails closed)" o-cr 'spec.pinned_origin' FAIL "lone CR"
+cp -a or/lean or/lean-guil && rm -rf or/lean-guil/.lake && sed '1s/.*/import «UPProtocol.Spec.Prelude»/' or/lean/Main.lean > or/lean-guil/Main.lean
+oracle o-guil '{"lean_project": "lean-guil"}'
+expect "R5-O2 \`import «UPProtocol.Spec.Prelude»\` (one escaped component holding dots) fails closed" o-guil 'spec.pinned_origin' FAIL "is not one plain identifier"
+cp -a or/lean or/lean-crlf && rm -rf or/lean-crlf/.lake && sed 's/$/\r/' or/lean/Main.lean > or/lean-crlf/Main.lean
+oracle o-crlf '{"lean_project": "lean-crlf"}'
+expect "      twin: the same Main.lean with CRLF line endings builds and its import counts" o-crlf 'spec.pinned_origin|build.lean_runner' PASS
+expect "      ... (imported=['UPProtocol.Spec.Prelude'])" o-crlf 'spec.pinned_origin' PASS "imported=['UPProtocol.Spec.Prelude']"
+cp -a or/lean or/lean-ev && rm -rf or/lean-ev/.lake && printf '#eval IO.println "x"\n' >> or/lean-ev/Main.lean
+oracle o-ev '{"lean_project": "lean-ev"}'
+expect "R5-O4 a build-time \`#eval\` in the oracle's Lean project is rejected" o-ev 'spec.pinned_origin' FAIL "runs arbitrary IO"
+python3 -IB - "$B" <<'PY' && ok "R5-O5 lean_header_imports: a lone CR, a dotted or unterminated «...» component fail closed (3 variants + 2 twins)" || bad "R5-O5 header lexer"
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+P = "UPProtocol.Spec.Prelude"
+cases = {
+    "-- x\rimport %s\ndef x := 1\n" % P: ([], "lone CR"),
+    "import «%s»\n" % P: ([], "not one plain identifier"),
+    "import «Foo\n": ([], "unterminated"),
+    "import %s\r\nimport Foo\r\ndef x := 1\r\n" % P: ([P, "Foo"], None),
+    "import A.«B».C\n": (["A.B.C"], None),
+}
+bad = []
+for text, (mods, prob) in cases.items():
+    got, p = U.lean_header_imports(text)
+    if got != mods or (prob is None) != (p is None) or (prob and prob not in p):
+        bad.append((text[:40], got, p))
+print("    mismatches:", bad) if bad else None
+sys.exit(1 if bad else 0)
+PY
+python3 -IB - "$B" <<'PY' && ok "R5-O6 lean_build_eval: #eval in code, strings, doc comments and ambiguously lexed files is reported; plain comments are exempt (16 variants + 6 twins)" || bad "R5-O6 #eval tokenizer"
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+cases = {
+    "#eval IO.println 1\n": True,
+    "#eval! IO.println 1\n": True,
+    "/-- doc #eval x -/\ndef x := 1\n": True,
+    'def s := "#eval"\n': True,
+    'def s := "--" #eval danger\n': True,
+    'def s := "abc\n-- " #eval danger\n': True,
+    "def a := f 2x'\"-- \" #eval evil\n": True,
+    "def g := (fun '\"' => 0 : Char → Nat)\ndef b := \"-- \" #eval danger\n": True,
+    "def g := λ'\"' => 0\ndef b := \"-- \" #eval danger\n": True,
+    "def y := s!\"{'\"'}\"\n-- #eval x\n": True,
+    "-- x\r#eval y\n": True,
+    "def s := r#\"-- \"# #eval z\n": True,
+    "def s := r#\"#eval\"#\n": True,
+    "def t := \"a\\\"--\" #eval q\n": True,
+    "set_option pp.all true in\n#eval 1\n": True,
+    "#evaluate x\n": True,
+    "theorem x : True := trivial -- #eval IO.println 1\n": False,
+    "/- #eval IO.println 1 -/\ndef x := 1\n": False,
+    "/- a /- nested -/ #eval x -/\ndef x := 1\n": False,
+    "def x' := 1\n-- #eval fine\n": False,
+    "def n := 1.5e3 -- #eval\n": False,
+    "import Foo\n/-! module doc -/\ntheorem a : 1 = 1 := rfl\n": False,
+}
+bad = [(k[:40], U.lean_build_eval(k)) for k, want in cases.items() if bool(U.lean_build_eval(k)) != want]
+print("    mismatches:", bad) if bad else None
+sys.exit(1 if bad else 0)
+PY
 # H1 / H3: reviewed trusted safety dependencies. <td>/up-rust is a Git top-level holding a toy up-core at
 # the registry subdir; stage_offline_deps.py stages it exactly as verify_slice.sh does (verified vendor
 # copy). up_mid depends on up_core, so a crate using up_mid exercises transitive linking.
@@ -697,6 +903,15 @@ for bd in "up-mid=$SCRATCH/td2/up_mid/src/lib.rs|must be <crate_name>=" "up_mid|
   args=(); for x in ${bd%%|*}; do args+=(--dep "$x"); done
   OCRATE=or/crate-dep oracle o-dep-bad "$ODEP" "${args[@]}"
   expect_log "H1-2 check-oracle rejects --dep ${bd%%|*} (${bd#*|})" o-dep-bad fail "${bd#*|}"
+done
+# R5 (S2-R4-B7): every --dep path component is checked before `..` is collapsed, and no symlink may hide
+# anywhere in the dependency crate, its target/ directory included.
+mkdir -p tdk tdt/up_t/src tdt/up_t/target && ln -s "$SCRATCH/td2/up_mid/src" tdk/ln && cp td2/up_mid/src/lib.rs tdt/up_t/src/lib.rs \
+  && ln -s /nonexistent tdt/up_t/target/x
+[[ -f tdk/ln/../src/lib.rs ]] || bad "fixture tdk/ln/../src/lib.rs does not resolve"
+for bd in "up_mid=$SCRATCH/tdk/ln/../src/lib.rs|without symlinks" "up_t=$SCRATCH/tdt/up_t/src/lib.rs|symlink inside the dependency crate"; do
+  OCRATE=or/crate-dep oracle o-dep-r5 "$ODEP" --dep "${bd%%|*}"
+  expect_log "R5-D2 check-oracle rejects --dep ${bd%%|*} (${bd#*|})" o-dep-r5 fail "${bd#*|}"
 done
 echo '-- locally edited' >> or/spec/UPProtocol/Spec/Prelude.lean
 oracle o-spec '{}'
@@ -939,6 +1154,39 @@ fp fp-scratch arm "$PRO  bic r4, sp, #15\n  mov sp, r4\n$BODY$EPI" FAIL "memcpy 
 fp fp-thumb-nosetup thumb "  push {r4, r7, lr}\n  sub sp, #16\n$BODY  mov sp, r7\n  pop {r4, r7, pc}" FAIL "memcpy (no .stack_sizes record)" \
   "      Thumb \`mov sp, r7\` without \`mov r7, sp\` leaves the frame unknown"
 
+# R5 (S1 + S2-R4-B1): a register first operand is read before any <symbol> annotation, Thumb table
+# branches (tbb/tbh) are indirect, and AArch64 blra*/bra* now have controls. Each has a clean twin.
+lst $ARM '\n00001000 <_start>:\n    1000: 4798         \tblx\tr3 <leaf>\n    1002: 4770         \tbx\tlr\n    1004: bf00         \tnop\n    1006: bf00         \tnop\n\n00001008 <leaf>:\n    1008: b510         \tpush\t{r4, lr}\n    100a: bd10         \tpop\t{r4, pc}\n' blxa '00001000 g     F .text\t00000004 _start\n00001008 g     F .text\t00000004 leaf\n'
+listing e-r5-blxa --arch arm --linked --listing blxa.dis --symbols blxa.sym --stack-root _start --stack-sizes sz2
+expect "R5-E1 an annotated register \`blx r3 <leaf>\` stays an indirect transfer: no finite bound" e-r5-blxa 'stack_bound' FAIL "indirect or unresolved transfer"
+lst $ARM '\n00001000 <_start>:\n    1000: f000 e802    \tblx\t0x1008 <leaf>\n    1004: 4770         \tbx\tlr\n    1006: bf00         \tnop\n\n00001008 <leaf>:\n    1008: b510         \tpush\t{r4, lr}\n    100a: bd10         \tpop\t{r4, pc}\n' blxi '00001000 g     F .text\t00000006 _start\n00001008 g     F .text\t00000004 leaf\n'
+listing e-r5-blxi --arch arm --linked --listing blxi.dis --symbols blxi.sym --stack-root _start --stack-sizes sz2
+expect "      twin: an immediate \`blx 0x1008 <leaf>\` is a resolved call (32 + 8)" e-r5-blxi 'stack_bound' PASS "worst=40"
+for ins in "tbb [r0, r1]" "tbh [r0, r1, lsl #1]" "tbbne [r0, r1]"; do
+  tag=$(tr -c 'a-z0-9\n' '_' <<< "$ins"); pre=""; [[ $ins == tbbne* ]] && pre='  it ne\n'
+  armfix "r5-$tag" thumb "$pre  $ins" "${ins%% *}" && \
+    listing "e-r5-$tag" --arch arm --linked --listing "r5-$tag.dis" --symbols "r5-$tag.sym" --stack-root _start --stack-sizes sz32 && \
+    expect "R5-E2 Thumb table branch \`$ins\` is an indirect transfer: no finite bound" "e-r5-$tag" 'stack_bound' FAIL "indirect or unresolved transfer"
+done
+armfix r5-ldrb thumb "  ldrb r2, [r0, r1]" ldrb && \
+  listing e-r5-ldrb --arch arm --linked --listing r5-ldrb.dis --symbols r5-ldrb.sym --stack-root _start --stack-sizes sz32 && \
+  expect "      twin: the table load \`ldrb r2, [r0, r1]\` without a table branch keeps the bound finite" e-r5-ldrb 'stack_bound' PASS "worst=32"
+a64fix() {  # a64fix <name> <body> <expected mnemonic>: real llvm-mc-21 (+pauth) + ld.lld-21 image
+  printf '.globl _start\n.type _start,%%function\n_start:\n%b\n  ret\n.size _start, .-_start\n' "$2" > "$1.s"
+  llvm-mc-21 -triple=aarch64-none-elf -mattr=+pauth -filetype=obj "$1.s" -o "$1.o" 2>"$1.err" && ld.lld-21 -Ttext=0x40000000 -e _start "$1.o" -o "$1.elf" 2>>"$1.err" \
+    && llvm-objdump-21 -d -r -z --demangle "$1.elf" > "$1.dis" && llvm-objdump-21 -t --demangle "$1.elf" > "$1.sym" \
+    && grep -qP "\t$3(\t|$)" "$1.dis" || { bad "fixture $1 did not assemble/decode as '$3': $(head -2 "$1.err")"; return 1; }
+}
+for ins in "blraa x3, x4" "braa x3, x4" "blraaz x3" "braaz x3"; do
+  tag=$(tr -c 'a-z0-9\n' '_' <<< "$ins")
+  a64fix "r5-$tag" "  $ins" "${ins%% *}" && \
+    listing "e-r5-$tag" --arch aarch64 --linked --listing "r5-$tag.dis" --symbols "r5-$tag.sym" --stack-root _start --stack-sizes sz32 && \
+    expect "R5-E3 AArch64 pointer-authenticated \`$ins\` is an indirect transfer: no finite bound" "e-r5-$tag" 'stack_bound' FAIL "indirect or unresolved transfer"
+done
+a64fix r5-a64ret "  nop" ret && \
+  listing e-r5-a64ret --arch aarch64 --linked --listing r5-a64ret.dis --symbols r5-a64ret.sym --stack-root _start --stack-sizes sz32 && \
+  expect "      twin: a plain AArch64 \`ret\` return keeps the bound finite" e-r5-a64ret 'stack_bound' PASS "worst=32"
+
 # H1: check-target-elf builds the trusted deps per target (same profile, .stack_sizes, -F unsafe_code) and
 # links them into the crate rlib, the probe image and the QEMU smoke image (direct up_core use in both).
 mkdir -p sod/src
@@ -965,6 +1213,46 @@ for bd in "up-mid=$SCRATCH/td2/up_mid/src/lib.rs|must be <crate_name>=" \
   audit e-dep-bad --crate-dir sod --probe probe-dep.rs --target thumbv7em-none-eabihf "${args[@]}"
   expect_log "H1-4 check-target-elf rejects --dep ${bd%%|*} (${bd#*|})" e-dep-bad fail "${bd#*|}"
 done
+for bd in "up_mid=$SCRATCH/tdk/ln/../src/lib.rs|without symlinks" "up_t=$SCRATCH/tdt/up_t/src/lib.rs|symlink inside the dependency crate"; do
+  audit e-dep-r5 --crate-dir sod --probe probe-dep.rs --target thumbv7em-none-eabihf --dep "${bd%%|*}"
+  expect_log "R5-D3 check-target-elf rejects --dep ${bd%%|*} (${bd#*|})" e-dep-r5 fail "${bd#*|}"
+done
+# R5 (S2-R4-B7): crate digests hash nested source directories named target, and verify_slice.sh binds the
+# trusted deps compiled by check-oracle and check-target-elf to the staged vendor copies.
+python3 -IB - "$B" <<'PY' && ok "R5-D1 tree_sha256 hashes a nested src/target/mod.rs; only the root-level target/ is skipped" || bad "R5-D1 tree_sha256 nested target"
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+c = Path(tempfile.mkdtemp()) / "up_t"
+(c / "src" / "target").mkdir(parents=True); (c / "target").mkdir()
+(c / "src" / "lib.rs").write_text("mod target;\n"); (c / "target" / "junk").write_text("a")
+(c / "src" / "target" / "mod.rs").write_text("pub fn f() -> u8 { 1 }\n")
+d1 = U.tree_sha256(c)
+(c / "src" / "target" / "mod.rs").write_text("pub fn f() -> u8 { 2 }\n")
+d2 = U.tree_sha256(c)
+(c / "target" / "junk").write_text("b")
+d3 = U.tree_sha256(c)
+print("    digests", d1[:12], d2[:12], d3[:12]) if not (d1 != d2 == d3) else None
+sys.exit(0 if d1 != d2 == d3 else 1)
+PY
+python3 -IB - "$B" tdr/verification/slices/t.json "$SCRATCH/tdv" <<'PY' && ok "R5-D4 dep_digest_binding: oracle and ELF deps must be exactly the staged vendor copies (6 variants + 1 twin)" || bad "R5-D4 dep_digest_binding"
+import copy, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+m, vendor = sys.argv[2], sys.argv[3]
+src = (Path(vendor) / "up-core" / "src" / "lib.rs").resolve()
+good = {"inputs": {"deps": {"up_core": {"src": str(src), "crate_tree_sha256": U.tree_sha256(src.parent.parent)}}}}
+digest = copy.deepcopy(good); digest["inputs"]["deps"]["up_core"]["crate_tree_sha256"] = "0" * 64
+other = copy.deepcopy(good); other["inputs"]["deps"]["up_core"]["src"] = "/elsewhere/up-core/src/lib.rs"
+extra = copy.deepcopy(good); extra["inputs"]["deps"]["up_mid"] = {"src": "x", "crate_tree_sha256": "y"}
+twin = U.dep_digest_binding(m, vendor, {"oracle": good, "target_elf": good})
+neg = [U.dep_digest_binding(m, vendor, {"oracle": good, "target_elf": r}) for r in (digest, other, {"inputs": {"deps": {}}}, extra)]
+neg += [U.dep_digest_binding(m, vendor, {"oracle": digest, "target_elf": good}), U.dep_digest_binding(m, None, {})]
+print("    twin", twin, "negatives", neg) if twin or not all(neg) else None
+sys.exit(0 if not twin and all(neg) else 1)
+PY
 
 echo "## verify_slice.sh"
 mkdir -p vs/shell/crates/toy-shell/src vs/verification/slices
@@ -1023,6 +1311,9 @@ vslice v-dep-noroot --staged-tree
 vreceipt "      without --deps-root the declared dep is offline_deps MISSING (no --dep is ever passed)" v-dep-noroot fail \
   "'offline_deps: MISSING' in d['problems']"
 
+grep -q 'DEPS_BINDING PASS 1 trusted dep(s)' vo-v-dep/stages/binding.log \
+  && ok "R5-V1 verify_slice.sh binding checks the staged trusted dep digests (DEPS_BINDING PASS for the declared dep)" \
+  || bad "R5-V1 DEPS_BINDING line missing from the binding stage"
 echo
 echo "NEGATIVE_CONTROLS passed=$PASS failed=$FAILN PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO"
 [[ $FAILN -eq 0 ]]
