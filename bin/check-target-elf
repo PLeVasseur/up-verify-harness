@@ -372,11 +372,39 @@ def indirect_transfer(arch, r) -> bool:
     if arch == "x86_64":
         return mn in ("call", "callq", "jmp", "jmpq") and ops.startswith("*")
     if arch == "arm":
-        return (mn in ("blx", "bx") and re.fullmatch(r"r\d+|ip|sl|fp|sb", ops) is not None) \
-            or (mn.startswith(("mov", "ldr", "add")) and first == "pc")
+        if mn == "bx":  # only `bx lr` (any condition) returns; bx sp, bx pc and bx rN are transfers
+            return ops != "lr"
+        if mn == "blx":  # a register blx (lr, sp and pc included) has no resolved target
+            return "<" not in ops
+        if mn.startswith("bxj"):
+            return True
+        if mn.startswith("ldm") and re.search(r"[{,]pc[},]", ops) and first not in ("sp", "sp!"):
+            return True  # ldm rN, {..., pc} loads pc from a non-stack address
+        return first == "pc" and not mn.startswith(("cmp", "cmn", "tst", "teq", "str", "stm", "push", "pld", "vst"))
     if arch == "aarch64":
-        return mn in ("blr", "br", "blraa", "blrab", "braa", "brab") or (mn == "ret" and ops not in ("", "x30"))
+        return mn in ("blr", "br") or mn.startswith(("blra", "bra")) or (mn == "ret" and ops not in ("", "x30"))
+    # RISC-V `jr`/`c.jr` other than `jr ra`: indirect unless call_graph resolves it as a verified
+    # auipc+jr tail call to a unique function (riscv_tail_target)
     return (mn in ("jalr", "c.jalr") and "<" not in r["ops"]) or (mn in ("jr", "c.jr") and first != "ra")
+
+
+def riscv_tail_target(r, prev, by_name):
+    """Start of the function a RISC-V `jr <off>(<rs>) <symbol>` tail call reaches, or None. Accepted
+    only when the annotated symbol is exactly one FUNC start (no +offset, not ambiguous) AND the
+    immediately preceding instruction is `auipc <rs>, <hi>` whose computed target
+    pc_auipc + (hi << 12) + off is that same address; anything else stays unknown (fail closed)."""
+    m = re.fullmatch(r"(-?(?:0x[0-9a-f]+|\d+))\((\w+)\)\s+(<.+>)", r["ops"].strip())
+    if not m or prev is None or prev["mn"] != "auipc":
+        return None
+    a = ANNOT.fullmatch(m.group(3))
+    starts = by_name.get(a.group(1), []) if a and a.group(2) is None else []
+    pm = re.fullmatch(r"(\w+),\s*(0x[0-9a-f]+|\d+)", prev["ops"].strip())
+    if len(starts) != 1 or not pm or pm.group(1) != m.group(2) or prev["end"] != r["addr"]:
+        return None
+    hi = int(pm.group(2), 0) & 0xFFFFF
+    hi -= (1 << 20) if hi & 0x80000 else 0
+    computed = (prev["addr"] + (hi << 12) + int(m.group(1), 0)) & 0xFFFFFFFF
+    return starts[0] if computed == starts[0] else None
 
 
 def call_graph(arch, sections, funcs):
@@ -390,12 +418,21 @@ def call_graph(arch, sections, funcs):
     edges, indirect, body = {}, {}, {}
     for sname, sec in sections.items():
         ext = sorted(funcs.get(sname, []))
+        prev = None
         for r in sec["rows"]:
             f = next((f for f in ext if f[0] <= r["addr"] < f[0] + f[1]), None)
+            last, prev = prev, r
             if f is None:
                 continue
             fn = f[2]
             body.setdefault(fn, []).append(r)
+            if arch == "riscv" and r["mn"] in ("jr", "c.jr") and r["ops"].replace(" ", "") != "ra":
+                tgt = riscv_tail_target(r, last if len(body[fn]) > 1 and body[fn][-2] is last else None, by_name)
+                if tgt is None or tgt not in starts:
+                    indirect.setdefault(fn, []).append(r["text"])  # jr rN, or an unresolved/ambiguous symbol
+                else:
+                    edges.setdefault(fn, set()).add(starts[tgt])  # resolved tail call; a self tail call is a cycle
+                continue
             if indirect_transfer(arch, r):
                 indirect.setdefault(fn, []).append(r["text"])
                 continue
@@ -419,10 +456,14 @@ SP_WRITE = {"arm": re.compile(r"^(sub|add|mov|movs|ldr|ldm|pop|vpop|str|stm|push
 
 def leaf_frame(arch, rows):
     """Own-frame bound from stack-pointer decrements, or None when any stack-pointer write is not one of
-    the recognised forms (that frame is then unknown)."""
+    the recognised forms (that frame is then unknown). ARM also accepts a frame-pointer epilogue
+    `sub sp, rF, #k` / `mov sp, rF` (rF = r7 or r11) only when arm_frame_pointers() proves rF = sp + k
+    was set once from sp and never rewritten, and adds the full slack of a stack realignment
+    (`bic sp, sp, #m` adds m, `bfc sp, #lsb, #w` adds ((1 << w) - 1) << lsb) so the bound never shrinks."""
     total = 0
+    fps = arm_frame_pointers(rows) if arch == "arm" else {}
     for r in rows:
-        mn, ops = r["mn"], r["ops"].replace(" ", "")
+        mn, ops = r["mn"], arm_alias(r["ops"].replace(" ", "")) if arch == "arm" else r["ops"].replace(" ", "")
         if arch == "arm" and (mn in ("push", "push.w", "vpush") or (mn.startswith("stmdb") and ops.startswith("sp!"))):
             for reg in re.search(r"\{(.*)\}", ops).group(1).split(","):
                 lo, _, hi = reg.partition("-")
@@ -432,6 +473,13 @@ def leaf_frame(arch, rows):
             total += int(m.group(1), 0)
         elif arch in ("arm", "aarch64") and mn.startswith("sub") and (m := re.match(r"sp,(?:sp,)?#(\w+)$", ops)):
             total += int(m.group(1), 0)
+        elif arch == "arm" and mn.startswith("bic") and (m := re.fullmatch(r"sp,(?:sp,)?#(\w+)", ops)):
+            total += int(m.group(1), 0)  # realignment: sp - (sp & ~m) <= m
+        elif arch == "arm" and mn.startswith("bfc") and (m := re.fullmatch(r"sp,#(\w+),#(\w+)", ops)):
+            total += ((1 << int(m.group(2), 0)) - 1) << int(m.group(1), 0)
+        elif arch == "arm" and (m := ARM_FP_RESTORE.fullmatch(mn + " " + ops)):
+            if fps.get(m.group(2)) != int(m.group(3) or "0", 0) or (m.group(1) == "mov" and m.group(3)):
+                return None  # no proven frame pointer, or not the offset it was set with: unknown
         elif arch == "aarch64" and mn in ("stp", "str") and (m := re.search(r"\[sp,#-(\w+)\]!$", ops)):
             total += int(m.group(1), 0)
         elif arch == "riscv" and mn in ("addi", "c.addi16sp", "c.addi") and (m := re.match(r"sp,(?:sp,)?-(\w+)$", ops)):
@@ -440,9 +488,76 @@ def leaf_frame(arch, rows):
             total += 8
         elif arch == "x86_64" and mn in ("sub", "subq") and (m := re.match(r"\$(\w+),%rsp$", ops)):
             total += int(m.group(1), 0)
-        elif SP_WRITE[arch].match(mn) and writes_sp(arch, mn, ops) and not releases_sp(arch, mn, ops):
+        elif arch == "arm" and arm_writes(mn, ops, "sp") and not releases_sp(arch, mn, ops):
+            return None
+        elif arch != "arm" and SP_WRITE[arch].match(mn) and writes_sp(arch, mn, ops) and not releases_sp(arch, mn, ops):
             return None
     return total
+
+
+ARM_ALIAS = {"fp": "r11", "ip": "r12", "sl": "r10", "sb": "r9"}
+ARM_FP_RESTORE = re.compile(r"(sub|mov)(?:s|al)?(?:\.w)? sp,(r7|r11)(?:,#(\w+))?")
+ARM_TWO_DEST = ("ldrd", "ldrexd", "ldaexd", "umull", "smull", "umlal", "smlal", "umaal", "vmov", "mrrc")
+
+
+def arm_alias(ops: str) -> str:
+    return re.sub(r"\b(fp|ip|sl|sb)\b", lambda m: ARM_ALIAS[m.group(1)], ops)
+
+
+def arm_reglist(ops: str) -> set:
+    """Core registers named in an ARM `{...}` register list (ranges expanded)."""
+    m = re.search(r"\{(.*)\}", ops)
+    regs = set()
+    for tok in (m.group(1).split(",") if m else []):
+        lo, _, hi = tok.partition("-")
+        if hi and re.fullmatch(r"r\d+", lo) and re.fullmatch(r"r\d+", hi):
+            regs |= {f"r{i}" for i in range(int(lo[1:]), int(hi[1:]) + 1)}
+        elif tok:
+            regs.add(tok)
+    return regs
+
+
+def arm_writes(mn: str, ops: str, reg: str) -> bool:
+    """Whether an ARM/Thumb instruction (aliases normalised, spaces removed) may write `reg`: its
+    destination, the second destination of a two-register load/multiply/move, a pop/ldm/vpop list,
+    a push/pop/vpush/vpop of sp, or base-register writeback (`[reg, #x]!`, `[reg], #x`, `reg!`)."""
+    o = re.split(r",(?![^{\[]*[}\]])", ops)
+    if mn.startswith(("cmp", "cmn", "tst", "teq", "pld", "pli")):
+        return False
+    if o[0] == reg + "!" or re.search(rf"\[{reg}(,[^\]]*)?\]!|\[{reg}\],", ops):
+        return True
+    if reg == "sp" and mn.startswith(("push", "pop", "vpush", "vpop")):
+        return True
+    if mn.startswith(("pop", "ldm", "vpop", "vldm")):
+        return reg in arm_reglist(ops)
+    if mn.startswith(("str", "stm", "push", "vst", "vpush")):
+        return False
+    return o[0] == reg or (mn.startswith(ARM_TWO_DEST) and len(o) > 1 and o[1] == reg)
+
+
+def arm_frame_pointers(rows) -> dict:
+    """{rF: k} for each rF in (r7, r11) that some row restores sp from (`sub sp, rF, #k`, `mov sp,
+    rF`) AND that is proven a frame pointer: exactly one write sets it from sp (`add rF, sp, #k` or
+    `mov rF, sp`, k = 0), every restore comes after that setup, and every other write to rF is a
+    returning pop/ldm (its list also loads pc). Registers failing any condition are omitted."""
+    norm = [(r["mn"], arm_alias(r["ops"].replace(" ", ""))) for r in rows]
+    out = {}
+    for reg in ("r7", "r11"):
+        restores = [i for i, (mn, ops) in enumerate(norm) if (m := ARM_FP_RESTORE.fullmatch(mn + " " + ops))
+                    and m.group(2) == reg]
+        if not restores:
+            continue
+        setups, other = [], []
+        for i, (mn, ops) in enumerate(norm):
+            if not arm_writes(mn, ops, reg):
+                continue
+            if m := re.fullmatch(rf"(?:add|mov)(?:s)?(?:\.w)? {reg},sp(?:,#(\w+))?", mn + " " + ops):
+                setups.append((i, int(m.group(1) or "0", 0)))
+            elif not (mn.startswith(("pop", "ldm")) and "pc" in arm_reglist(ops)):
+                other.append(i)
+        if len(setups) == 1 and not other and all(i > setups[0][0] for i in restores):
+            out[reg] = setups[0][1]
+    return out
 
 
 def writes_sp(arch, mn, ops) -> bool:
@@ -458,7 +573,7 @@ def releases_sp(arch, mn, ops) -> bool:
     if arch == "x86_64":
         return mn.startswith("pop") or bool(re.match(r"add[q]?\$\w+,%rsp$", mn + ops))
     if arch == "arm" and mn.startswith(("pop", "vpop", "ldm")):
-        return True
+        return "sp" not in arm_reglist(ops)  # loading sp itself from memory is not a known release
     if mn.startswith(("ldr", "ldp")) and re.search(r"\[sp\],#\w+$", ops):
         return True
     if arch == "riscv":
