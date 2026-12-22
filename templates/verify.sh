@@ -8,7 +8,7 @@
 # --repo-root and the pinned slice manifest.
 #   Harness location: $UP_VERIFY_HARNESS_DIR, else <repo>/../up-verify-harness.
 #   Usage: scripts/verify.sh --out <dir> [--spec-checkout <dir>] [--toolchain-cache <dir>]
-#            [--cores X,Y] [--commit-msg-file <file>]
+#            [--cores X,Y] [--commit-msg-file <file>] [--deps-root <dir>] [--staged-tree]
 set -euo pipefail
 die() { echo "verify.sh: $*" >&2; exit 1; }
 for arg in "$@"; do
@@ -30,7 +30,8 @@ HARNESS_DIR=${UP_VERIFY_HARNESS_DIR:-$REPO_ROOT/../up-verify-harness}
 [[ -d $HARNESS_DIR && ! -L $HARNESS_DIR ]] || die "harness checkout not found: $HARNESS_DIR"
 hgit() {
   /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-    GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 git --no-optional-locks -C "$HARNESS_DIR" "$@"
+    GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 git --no-optional-locks -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+    -C "$HARNESS_DIR" "$@"
 }
 [[ $(hgit rev-parse HEAD) == "$COMMIT" ]] || die "harness HEAD != pinned $COMMIT"
 [[ -z $(hgit status --porcelain --untracked-files=all --ignored=matching) ]] || die "harness checkout is dirty"
