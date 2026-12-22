@@ -1,0 +1,240 @@
+#!/bin/bash -p
+# Copyright (c) 2026 Contributors to the Eclipse uProtocol Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# check-git-guard: fork-only push routing, provenance and commit-message guard.
+# (Evolved from R2b bin/check_fork_guard.sh.)
+#
+# Repository mode (--repo + --repo-role), driven by registry/ECOSYSTEM_REPO_REGISTRY.json:
+#   fork         remotes {origin, upstream}; origin = PLeVasseur/<repo>; upstream fetch =
+#                eclipse-uprotocol/<repo>, upstream push URL = DISABLED; commit1 parent = base.
+#   independent  remote {origin} = PLeVasseur/<repo>; branch proven-from-scratch.
+#   net-new      remote {origin} = PLeVasseur/<repo>; branch main; commit1 is the only root.
+#   All: Git top-level; full history; no url.*.pushInsteadOf; insteadOf only to PLeVasseur;
+#   no push refspecs/mirrors; push routing only to origin; no grafts or refs/replace.
+#   remote.origin.gh-resolved is OPTIONAL (a fresh clone is valid); gh-resolved on any other
+#   remote is rejected because it would route `gh` pull requests away from the fork.
+# Message rules (every commit in range, and --commit-msg-file before committing):
+#   exact `Signed-off-by: Pete LeVasseur <plevasseur@gmail.com>`; no other Signed-off-by;
+#   raw author and committer = Pete LeVasseur <plevasseur@gmail.com> (range mode);
+#   ZERO `Co-Authored-By:` lines (any case, anywhere in the message);
+#   the literal disclosures `PRODUCTION = NO-GO`, `SILICON_QUALIFICATION = NO-GO` and
+#   `ASIL-B = NO-GO` (the pinned registry commit1 is exempt); no `= GO` claim for any of them.
+# --receipt-file <json> checks a harness receipt keeps all three NO-GO values and
+#   PRODUCT_QUALIFICATION_PASS != true.
+#
+# Usage: check-git-guard [--repo <path> --repo-role <role>] [--commit-msg-file <file>]...
+#                        [--receipt-file <json>]... [--receipt <out.json>]
+exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+  HOME="$(/usr/bin/getent passwd "$UID" | /usr/bin/cut -d: -f6)" \
+  /bin/bash -p /dev/fd/3 "$0" "$@" 3<<'GIT_GUARD'
+set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_GRAFT_FILE \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL \
+  GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE GIT_NAMESPACE
+export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
+SCRIPT=$1
+shift
+HARNESS_DIR=$(cd "$(dirname "$SCRIPT")/.." && pwd -P)
+readonly REGISTRY="$HARNESS_DIR/registry/ECOSYSTEM_REPO_REGISTRY.json"
+readonly REGISTRY_SHA256='60933b7780462f8e78b0f0e4680395cae75d1042b5de9fb4990a15194f8f8e99'
+readonly SIGNER='Pete LeVasseur <plevasseur@gmail.com>'
+REPO="" ROLE="" OUT=""
+MSG_FILES=() RECEIPTS=() FAILS=() NOTES=()
+die() { echo "GIT GUARD FAIL: $*" >&2; exit 1; }
+fail() { FAILS+=("$*"); echo "GIT GUARD FAIL: $*" >&2; }
+while (($#)); do
+  case "$1" in
+    --repo|--repo-role|--commit-msg-file|--receipt-file|--receipt)
+      [[ $# -ge 2 && -n $2 && $2 != -* ]] || die "$1 requires a value"
+      case "$1" in
+        --repo) REPO=$2 ;; --repo-role) ROLE=$2 ;; --receipt) OUT=$2 ;;
+        --commit-msg-file) MSG_FILES+=("$2") ;; --receipt-file) RECEIPTS+=("$2") ;;
+      esac
+      shift 2 ;;
+    -h|--help) sed -n '4,30p' "$SCRIPT"; exit 0 ;;
+    *) die "unknown argument: $1 (base/signer/registry come only from the pinned registry)" ;;
+  esac
+done
+[[ -n $REPO || -n $ROLE || ${#MSG_FILES[@]} -gt 0 || ${#RECEIPTS[@]} -gt 0 ]] || die "nothing to check"
+[[ ( -n $REPO && -n $ROLE ) || ( -z $REPO && -z $ROLE ) ]] || die "--repo and --repo-role go together"
+
+# check_message <label> <exempt-disclosure 0|1>: message text on stdin.
+check_message() {
+  local label=$1 exempt=$2 msg trailers line n_dco=0
+  msg=$(cat)
+  if grep -qiE '^[[:space:]]*co-authored-by[[:space:]]*:' <<< "$msg"; then
+    fail "$label carries a Co-Authored-By: trailer (forbidden)"
+  fi
+  trailers=$(printf '%s\n' "$msg" | git interpret-trailers --parse --no-divider) || { fail "$label: trailer parse failed"; return; }
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    if [[ ${line,,} == signed-off-by:* ]]; then
+      if [[ $line == "Signed-off-by: $SIGNER" ]]; then n_dco=$((n_dco + 1)); else fail "$label: foreign sign-off '$line'"; fi
+    fi
+  done <<< "$trailers"
+  [[ $n_dco -ge 1 ]] || fail "$label is missing exact DCO 'Signed-off-by: $SIGNER'"
+  if grep -qE '(PRODUCTION|SILICON_QUALIFICATION|ASIL-B)[[:space:]]*=[[:space:]]*GO\b' <<< "$msg"; then
+    fail "$label claims a GO readiness value (PRODUCTION, SILICON_QUALIFICATION and ASIL-B stay NO-GO)"
+  fi
+  if [[ $exempt == 0 ]]; then
+    for k in PRODUCTION SILICON_QUALIFICATION ASIL-B; do
+      grep -qF "$k = NO-GO" <<< "$msg" || fail "$label lacks the literal disclosure '$k = NO-GO'"
+    done
+  fi
+}
+
+for f in "${MSG_FILES[@]}"; do
+  [[ -f $f && ! -L $f ]] || die "commit message file missing or a symlink: $f"
+  # Drop comment lines exactly as `git commit` does before checking.
+  check_message "commit-msg-file $f" 0 < <(grep -v '^#' "$f" || true)
+done
+
+for r in "${RECEIPTS[@]}"; do
+  [[ -f $r && ! -L $r ]] || die "receipt missing or a symlink: $r"
+  python3 -IB -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+r = d.get("readiness", {})
+bad = [k for k in ("PRODUCTION", "SILICON_QUALIFICATION", "ASIL-B") if r.get(k) != "NO-GO"]
+pq = d.get("PRODUCT_QUALIFICATION_PASS")
+if bad or pq is True:
+    sys.exit(f"readiness {r} / PRODUCT_QUALIFICATION_PASS={pq}")
+' "$r" || fail "receipt $r does not keep PRODUCTION/SILICON_QUALIFICATION/ASIL-B = NO-GO"
+done
+
+SUMMARY="messages=${#MSG_FILES[@]} receipts=${#RECEIPTS[@]}"
+if [[ -n $REPO ]]; then
+  [[ $ROLE =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid --repo-role"
+  [[ -f $REGISTRY && ! -L $REGISTRY ]] || die "missing pinned registry"
+  echo "$REGISTRY_SHA256  $REGISTRY" | sha256sum --check --status || die "registry SHA-256 does not match the code pin"
+  declare -A R=()
+  while IFS=$'\t' read -r k v; do R[$k]=$v; done < <(python3 -IB -OO - "$REGISTRY" "$ROLE" <<'PY' || echo "__error__	1"
+import json, re, sys
+reg = json.load(open(sys.argv[1], encoding="utf-8"))
+if reg.get("schema") != "up-verify-harness-repo-registry-v3":
+    sys.exit("registry schema mismatch")
+hits = [r for r in reg["repositories"] if r["repo_role"] == sys.argv[2]]
+if len(hits) != 1:
+    sys.exit(f"unknown repo role {sys.argv[2]!r}")
+r = hits[0]
+for k in ("name", "guard_class", "active_branch", "commit1_sha", "commit1_tree"):
+    if not isinstance(r.get(k), str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", r[k]):
+        sys.exit(f"bad registry field {k}")
+for k, v in r.items():
+    print(f"{k}\t{'' if v is None else v}")
+PY
+)
+  [[ -z ${R[__error__]:-} && -n ${R[name]:-} ]] || die "registry lookup failed for role $ROLE"
+  CLASS=${R[guard_class]} NAME=${R[name]}
+  case $CLASS in
+    fork) [[ ${R[upstream]} == "eclipse-uprotocol/$NAME" && ${R[upstream_pushurl]} == DISABLED && ${R[base_parent_sha]} =~ ^[0-9a-f]{40}$ ]] || die "inconsistent fork entry" ;;
+    independent) [[ -z ${R[upstream]} && ${R[active_branch]} == proven-from-scratch && ${R[base_parent_sha]} =~ ^[0-9a-f]{40}$ ]] || die "inconsistent independent entry" ;;
+    net-new) [[ -z ${R[upstream]} && ${R[active_branch]} == main && -z ${R[base_parent_sha]} ]] || die "inconsistent net-new entry" ;;
+    *) die "bad guard_class $CLASS" ;;
+  esac
+  [[ -d $REPO && ! -L $REPO ]] || die "repository path must be a real directory: $REPO"
+  REPO=$(cd "$REPO" && pwd -P)
+  g() { git --no-optional-locks --no-replace-objects -C "$REPO" "$@"; }
+  TOP=$(g rev-parse --show-toplevel 2>/dev/null) || die "$REPO is not a Git worktree"
+  [[ $(cd "$TOP" && pwd -P) == "$REPO" ]] || die "--repo must be the Git top-level ($TOP)"
+  COMMON=$(g rev-parse --path-format=absolute --git-common-dir)
+  [[ ! -e $COMMON/info/grafts && ! -L $COMMON/info/grafts ]] || fail "legacy grafts file present"
+  [[ -z $(g for-each-ref --format='%(refname)' refs/replace/) ]] || fail "replace refs present (history substitution)"
+  [[ $(g rev-parse --is-shallow-repository) == false ]] || fail "full history required"
+  BRANCH=$(g symbolic-ref --quiet --short HEAD 2>/dev/null) || die "HEAD is detached or unborn"
+  [[ $BRANCH == "${R[active_branch]}" ]] || fail "branch '$BRANCH' != registry '${R[active_branch]}'"
+  FORK_RE="^(git@github\.com:|https://github\.com/|ssh://git@github\.com/)PLeVasseur/${NAME//./\\.}(\.git)?\$"
+  UP_RE="^(git@github\.com:|https://github\.com/)eclipse-uprotocol/${NAME//./\\.}(\.git)?\$"
+  mapfile -t REMOTES < <(g remote)
+  want=origin; [[ $CLASS == fork ]] && want="origin upstream"
+  have=$(printf '%s\n' "${REMOTES[@]}" | sort | tr '\n' ' ' | sed 's/ $//')
+  [[ $have == "$want" ]] || fail "remotes '$have' != required '$want' for class $CLASS"
+  ORIGIN_PUSH=""
+  for remote in "${REMOTES[@]}"; do
+    mapfile -t pushes < <(g remote get-url --push --all -- "$remote")
+    mapfile -t fetches < <(g remote get-url --all -- "$remote")
+    [[ ${#pushes[@]} -eq 1 && ${#fetches[@]} -eq 1 ]] || { fail "remote '$remote' needs exactly one fetch and one push URL"; continue; }
+    if [[ $remote == origin ]]; then
+      [[ ${pushes[0]} =~ $FORK_RE && ${fetches[0]} =~ $FORK_RE ]] || fail "origin must be PLeVasseur/$NAME (fetch=${fetches[0]} push=${pushes[0]})"
+      ORIGIN_PUSH=${pushes[0]}
+    elif [[ $remote == upstream ]]; then
+      [[ ${fetches[0]} =~ $UP_RE ]] || fail "upstream fetch URL must be eclipse-uprotocol/$NAME"
+      [[ ${pushes[0]} == DISABLED ]] || fail "upstream push URL must be DISABLED (got ${pushes[0]})"
+    fi
+  done
+  if ! cfg_err=$(g config --null --list | python3 -IB -OO -c '
+import sys
+cls, branch = sys.argv[1], sys.argv[2]
+recs = sys.stdin.buffer.read().split(b"\0")
+if recs.pop():
+    sys.exit("truncated Git configuration")
+ok_bases = ("https://github.com/PLeVasseur/", "git@github.com:PLeVasseur/", "ssh://git@github.com/PLeVasseur/")
+for rec in recs:
+    key, _, val = rec.decode("utf-8").partition("\n")
+    low = key.lower()
+    if low.startswith("url.") and low.endswith(".pushinsteadof"):
+        sys.exit(f"url.*.pushInsteadOf is forbidden: {key}={val!r}")
+    if low.startswith("url.") and low.endswith(".insteadof") and not key[4:-10].startswith(ok_bases):
+        sys.exit(f"insteadOf rewrites to a non-PLeVasseur base: {key}")
+    if (low == "remote.pushdefault" or low == f"branch.{branch}.remote".lower()
+            or (low.startswith("branch.") and low.endswith(".pushremote"))) and val != "origin":
+        sys.exit(f"forbidden push routing {key}={val!r}")
+    if low.startswith("remote."):
+        if low.endswith((".push", ".mirror")):
+            sys.exit(f"push refspec or mirror forbidden: {key}")
+        if low.endswith(".gh-resolved") and low != "remote.origin.gh-resolved":
+            sys.exit(f"gh-resolved on a non-origin remote routes gh away from the fork: {key}={val!r}")
+        if low.endswith((".url", ".pushurl")) and "eclipse-uprotocol" in val.lower() \
+                and not (cls == "fork" and low == "remote.upstream.url"):
+            sys.exit(f"eclipse-uprotocol URL not permitted here: {key}={val!r}")
+' "$CLASS" "$BRANCH" 2>&1); then fail "Git config: $cfg_err"; fi
+  C1=${R[commit1_sha]}
+  if [[ $(g cat-file -t "$C1" 2>/dev/null) != commit ]]; then
+    fail "pinned commit1 $C1 missing"; RANGE=""
+  else
+    [[ $(g rev-parse "$C1^{tree}") == "${R[commit1_tree]}" ]] || fail "commit1 tree differs from registry pin"
+    g merge-base --is-ancestor "$C1" HEAD || fail "HEAD does not contain pinned commit1 $C1"
+    if [[ $CLASS == net-new ]]; then
+      [[ $(g rev-list --max-parents=0 HEAD) == "$C1" ]] || fail "net-new history must have exactly one root == commit1"
+      RANGE=HEAD
+    else
+      BASE=${R[base_parent_sha]}
+      [[ $(g rev-parse "$C1^" 2>/dev/null) == "$BASE" ]] || fail "commit1 parent is not the pinned base $BASE"
+      RANGE="$BASE..HEAD"
+    fi
+  fi
+  count=0
+  if [[ -n $RANGE ]]; then
+    while read -r sha; do
+      [[ -n $sha ]] || continue
+      exempt=0; [[ $sha == "$C1" ]] && exempt=1
+      check_message "commit $sha" "$exempt" < <(g log -1 --no-show-signature --format=%B "$sha")
+      for who in an:ae cn:ce; do
+        id=$(g log -1 --no-show-signature --format="%${who%%:*} <%${who##*:}>" "$sha")
+        [[ $id == "$SIGNER" ]] || fail "commit $sha identity '$id' != '$SIGNER'"
+      done
+      count=$((count + 1))
+    done < <(g rev-list "$RANGE")
+    [[ $count -gt 0 ]] || fail "no commits in $RANGE"
+  fi
+  SUMMARY+=" role=$ROLE class=$CLASS branch=$BRANCH origin_push=$ORIGIN_PUSH range=$RANGE commits=$count head=$(g rev-parse HEAD)"
+fi
+
+STATUS=PASS; [[ ${#FAILS[@]} -eq 0 ]] || STATUS=FAIL
+if [[ -n $OUT ]]; then
+  printf '%s\n' "${FAILS[@]}" | python3 -IB -c '
+import json, os, sys
+fails = [l for l in sys.stdin.read().splitlines() if l]
+out, status, summary = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"schema": "up-verify-harness-receipt-v2", "tool": "check-git-guard", "verdict": status,
+     "summary": summary, "failed_checks": fails,
+     "readiness": {"PRODUCTION": "NO-GO", "SILICON_QUALIFICATION": "NO-GO", "ASIL-B": "NO-GO"}}
+tmp = out + ".tmp"
+open(tmp, "w").write(json.dumps(d, indent=2) + "\n")
+os.replace(tmp, out)
+' "$OUT" "$STATUS" "$SUMMARY"
+fi
+echo "CHECK-GIT-GUARD $STATUS: $SUMMARY failures=${#FAILS[@]} PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO"
+[[ $STATUS == PASS ]]
+GIT_GUARD
