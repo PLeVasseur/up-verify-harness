@@ -17,11 +17,13 @@
 #
 # Usage: verify_slice.sh --repo-root <dir> --slice-manifest <repo-relative json> --out <dir>
 #          [--spec-checkout <dir>] [--toolchain-cache <dir>] [--cores X,Y] [--commit-msg-file <f>]
-#          [--deps-root <dir>] [--staged-tree] [--copy-packages] [--var-tmp-cap-gib <1..25>]
+#          [--deps-root <dir>] [--staged-tree] [--copy-packages] [--serial-checkers]
+#          [--var-tmp-cap-gib <1..25>]
 #   --toolchain-cache  a read-only store made once by bin/prepare-ro-cache. The Lean packages and the Miri
 #                  sysroot are read in place, so a run keeps them out of its scratch; a writable cache fails.
 #   --copy-packages  accept a writable toolchain cache: copy its Lean packages (about 8 GiB) into the scratch
 #                  tree and build a private Miri sysroot there.
+#   --serial-checkers  force serial leanchecker --fresh replays and serial Miri targets.
 #   --var-tmp-cap-gib  lower the 25 GiB ceiling for everything under /var/tmp (it cannot be raised).
 #   --staged-tree  the input is a staged tree, not a Git checkout: git_guard is NOT_APPLICABLE and the
 #                  receipt says input_mode=staged-tree. Without it a non-Git root is git_guard MISSING.
@@ -37,12 +39,13 @@ set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 BIN=$HARNESS/bin
-REPO="" MANIFEST="" OUT="" SPEC="" TC="" CORES=8,9 MSG="" DEPS="" STAGED=0 COPY=0 CAP=25
+REPO="" MANIFEST="" OUT="" SPEC="" TC="" CORES=8,9 MSG="" DEPS="" STAGED=0 COPY=0 SERIAL=0 CAP=25
 ARGS=("$@")
 die() { echo "VERIFY_SLICE FAIL: $*" >&2; exit 2; }
 while (($#)); do
   if [[ $1 == --staged-tree ]]; then STAGED=1; shift; continue; fi
   if [[ $1 == --copy-packages ]]; then COPY=1; shift; continue; fi
+  if [[ $1 == --serial-checkers ]]; then SERIAL=1; shift; continue; fi
   [[ $# -ge 2 && -n $2 ]] || die "$1 requires a value"
   case "$1" in
     --repo-root) REPO=$2 ;; --slice-manifest) MANIFEST=$2 ;; --out) OUT=$2 ;; --spec-checkout) SPEC=$2 ;;
@@ -158,6 +161,10 @@ NEED_KIB=$(( 3 << 19 ))  # 1.5 GiB, or 9 GiB when a proofs stage copies the Lean
 if [[ ( -z $TC || $COPY == 1 ) && ( -f $REPO/safety-core/Cargo.toml || -f $REPO/safety-bindings/Cargo.toml ) ]]; then
   NEED_KIB=$(( NEED_KIB + (1 << 20) ))  # private Miri sysroot
 fi
+EXTRA_PAIR_KIB=0
+if [[ $SERIAL == 0 && -n $TC && $COPY == 0 && ( -f $REPO/safety-core/Cargo.toml || -f $REPO/safety-bindings/Cargo.toml ) ]]; then
+  EXTRA_PAIR_KIB=262144  # 256 MiB provisional extra reservation for a second active worker
+fi
 USED_KIB=0
 [[ $SCRATCH_ROOT/ != /var/tmp/* ]] || USED_KIB=$({ du -sk /var/tmp 2>/dev/null || true; } | cut -f1)
 FREE_KIB=$(df -k --output=avail "$SCRATCH_ROOT" | tail -1 | tr -d ' ')
@@ -169,8 +176,34 @@ if (( USED_KIB + NEED_KIB > CAP << 20 || FREE_KIB - NEED_KIB < 20 << 20 )); then
   echo "VERIFY_SLICE REFUSED: $WHY" >&2
   exit 75
 fi
+PAIRED_ROOM=1
+if (( EXTRA_PAIR_KIB > 0 && ( USED_KIB + NEED_KIB + EXTRA_PAIR_KIB > CAP << 20 || FREE_KIB - NEED_KIB - EXTRA_PAIR_KIB < 20 << 20 ) )); then
+  PAIRED_ROOM=0
+fi
 SCRATCH=$(mktemp -d "$SCRATCH_ROOT/uvh-vs.XXXXXXXX")
-trap 'chmod -R u+w "$SCRATCH" 2>/dev/null || true; rm -rf -- "$SCRATCH"' EXIT
+ACTIVE_CHILD_PID=""
+cleanup() {
+  if [[ -n $ACTIVE_CHILD_PID ]]; then
+    kill -TERM "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    ACTIVE_CHILD_PID=""
+  fi
+  chmod -R u+w "$SCRATCH" 2>/dev/null || true
+  rm -rf -- "$SCRATCH"
+}
+on_signal() {
+  local sig=$1
+  if [[ -n $ACTIVE_CHILD_PID ]]; then
+    kill -TERM "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    ACTIVE_CHILD_PID=""
+  fi
+  exit $((128 + sig))
+}
+trap cleanup EXIT
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+trap 'on_signal 1' HUP
 export TMPDIR=$SCRATCH/tmp CARGO_HOME=$HOME/.cargo CARGO_INCREMENTAL=0
 mkdir -p "$TMPDIR"
 # Repository snapshot digest (uvh_common.snapshot_sha256): .lake/ and .git/ are skipped at any depth,
@@ -189,6 +222,19 @@ M=$R/$MANIFEST
 [[ -f $M ]] || die "slice manifest $MANIFEST not found"
 STAGES=$SD/stages.tsv
 : > "$STAGES"
+TELEMETRY=$SD/telemetry.tsv
+printf 'stage\tstart_ns\tend_ns\tduration_ms\tmem_current_bytes\tmem_peak_bytes\n' > "$TELEMETRY"
+record_telemetry() {
+  local stage=$1 t0=$2 t1=$3 cg="" cur="na" peak="na"
+  if [[ -r /proc/self/cgroup ]]; then
+    IFS=: read -r _ _ cg < /proc/self/cgroup || cg=""
+    if [[ -n $cg ]]; then
+      [[ -r /sys/fs/cgroup$cg/memory.current ]] && cur=$(<"/sys/fs/cgroup$cg/memory.current") || true
+      [[ -r /sys/fs/cgroup$cg/memory.peak ]] && peak=$(<"/sys/fs/cgroup$cg/memory.peak") || true
+    fi
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$stage" "$t0" "$t1" "$(( (t1 - t0) / 1000000 ))" "${cur:-na}" "${peak:-na}" >> "$TELEMETRY"
+}
 # record <stage> <status> <detail>
 record() { printf '%s\t%s\t%s\n' "$1" "$2" "${3//$'\n'/ }" >> "$STAGES"; echo "== $1: $2 ${3:0:300}"; }
 count_tests() { python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
@@ -196,8 +242,18 @@ print(U.count_passed(open(sys.argv[2], encoding="utf-8", errors="replace").read(
 # run_stage <stage> <cmd...>: PASS/FAIL from the exit code, output in stages/<stage>.log.
 # With COUNT=1 a PASS also needs >= 1 passed test in the log ("0 tests" is a FAIL, never a skip).
 run_stage() {
-  local name=$1 rc=0 n; shift
-  "$@" > "$SD/$name.log" 2>&1 || rc=$?
+  local name=$1 rc=0 n t0 t1; shift
+  t0=$(date +%s%N)
+  if [[ ${SUPERVISE:-0} == 1 ]]; then
+    "$@" > "$SD/$name.log" 2>&1 &
+    ACTIVE_CHILD_PID=$!
+    wait "$ACTIVE_CHILD_PID" || rc=$?
+    ACTIVE_CHILD_PID=""
+  else
+    "$@" > "$SD/$name.log" 2>&1 || rc=$?
+  fi
+  t1=$(date +%s%N)
+  record_telemetry "$name" "$t0" "$t1"
   if [[ $rc != 0 ]]; then record "$name" FAIL "exit=$rc $(grep -m3 -E 'FAIL|error' "$SD/$name.log" | tr '\n' ' ')"
   elif [[ ${COUNT:-0} == 1 ]]; then
     n=$(count_tests "$SD/$name.log")
@@ -428,6 +484,7 @@ BINDING_SLICE=0
 BINDING_NA="audited-binding slice targets safety-bindings; safety-core is proved in its own slices"
 LOCKS=(); for ws in "${WSS[@]}"; do LOCKS+=(--cargo-lock "$R/$ws/Cargo.lock"); done
 PKGMODE=(); [[ $COPY == 0 ]] || PKGMODE=(--copy-packages)
+SERIALARGS=(); [[ $SERIAL == 0 && $PAIRED_ROOM == 1 ]] || SERIALARGS=(--serial-checkers)
 if [[ -n $(mf proofs) && -n $SPEC && -n $TC ]]; then
   if [[ -n $VENDOR ]]; then
     python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
@@ -435,12 +492,21 @@ problems = U.dep_digest_binding(*sys.argv[2:4], {}, *sys.argv[4:], required_cons
 if problems: sys.exit(str(problems))' "$BIN" "$M" "$VENDOR" "$STAGED_RECORD" "$STAGED_SHA" \
       || preflight_error "unverified proof vendor"
   fi
-  run_stage proofs python3 -IB "$BIN/check-proofs" --crate-dir "$R/$(mf proofs.crate_dir)" \
+  SUPERVISE=1 run_stage proofs python3 -IB "$BIN/check-proofs" --crate-dir "$R/$(mf proofs.crate_dir)" \
     "${DEPARGS[@]}" ${VENDOR:+--safety-cargo-home "$SCRATCH/safety-cargo"} \
     --proofs-dir "$R/$(mf proofs.proofs_dir)" --namespace "$(mf proofs.namespace)" \
     --generated-dir "$(mf proofs.generated_dir)" --release-root "$(mf proofs.release_root)" \
     --obligations "$R/$(mf proofs.obligations)" --spec-checkout "$SPEC" --aeneas-dir "$TC/tc/aeneas" \
-    --lean-packages "$TC/lean-template/.lake/packages" "${PKGMODE[@]}" --work "$SCRATCH/proofs" "${LOCKS[@]}" --receipt "$SD/proofs.json"
+    --lean-packages "$TC/lean-template/.lake/packages" "${PKGMODE[@]}" "${SERIALARGS[@]}" --work "$SCRATCH/proofs" "${LOCKS[@]}" --receipt "$SD/proofs.json"
+  shopt -s nullglob
+  _pdirs=("$SCRATCH"/proofs/uvh-proofs-*)
+  if (( ${#_pdirs[@]} == 1 )); then
+    [[ ! -f "${_pdirs[0]}/proofs.intraslot.tsv" ]] || cp -p -- "${_pdirs[0]}/proofs.intraslot.tsv" "$SD/proofs.intraslot.tsv"
+    for _fl in "${_pdirs[0]}"/fresh-logs/*.log; do
+      cp -p -- "$_fl" "$SD/proofs.fresh.${_fl##*/}"
+    done
+  fi
+  shopt -u nullglob
   reap "$SCRATCH/proofs"
 elif [[ -n $(mf proofs) ]]; then record proofs MISSING "check-proofs needs --spec-checkout and --toolchain-cache"
 elif has safety-core && [[ $BINDING_SLICE == 1 ]]; then record proofs NOT_APPLICABLE "$BINDING_NA"

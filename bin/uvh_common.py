@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1624,6 +1625,379 @@ def run(cmd, cwd=None, env=None, log=None, timeout=None, stdin=None):
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(f"$ {' '.join(map(str, cmd))}\n{out}\n# exit_code={rc}\n")
     return rc, out
+
+
+ALLOWED_PAIRS = ((4, 5), (6, 7), (8, 9), (10, 11), (12, 13), (14, 15))
+INTRASLOT_COLUMNS = ("wave", "index", "role_or_arch", "phase", "cpu", "pid", "start_ns", "end_ns", "rc", "reason_code")
+_TASKSET = "/usr/bin/taskset"
+_BWRAP = "/usr/bin/bwrap"
+
+
+def paired_cpus(serial: bool = False) -> tuple[tuple[int, int] | None, str]:
+    """Return the assigned allowed 2-core pair from actual process affinity, or (None, reason)."""
+    if serial:
+        return None, "serial_flag"
+    try:
+        aff = tuple(sorted(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return None, "affinity_unavailable"
+    if aff in ALLOWED_PAIRS:
+        return aff, "ok"
+    return None, "affinity_" + "_".join(map(str, aff)) + "_not_allowed_pair"
+
+
+def isolated_argv(cpu: int, scratch: Path, cwd: Path, cmd: list, ro_files: tuple = ()) -> list[str]:
+    """Build fixed argv prefix pinning one worker to `cpu` inside an unprivileged read-only bwrap view."""
+    scratch_p, cwd_p = Path(scratch), Path(cwd)
+    for p in (scratch_p, cwd_p, *(Path(r) for r in ro_files)):
+        if raw_path_has_symlink(p) is not None or not p.exists():
+            raise ValueError(f"isolated path missing or crosses symlink: {p}")
+    argv = [
+        _TASKSET, "-c", str(cpu),
+        _BWRAP, "--die-with-parent", "--unshare-pid",
+        "--ro-bind", "/", "/",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--bind", str(scratch_p.resolve()), str(scratch_p.resolve()),
+    ]
+    for ro in ro_files:
+        rp = str(Path(ro).resolve())
+        argv += ["--ro-bind", rp, rp]
+    argv += ["--chdir", str(cwd_p.resolve()), "--", *[str(x) for x in cmd]]
+    return argv
+
+
+def probe_paired_isolation(cpus: tuple[int, int], probe_root: Path, protected_paths: list,
+                           *, ro_overlay: bool = False) -> tuple[bool, str]:
+    """Probe taskset + bwrap read-only view, matching device/inode, and private writes before dispatch."""
+    for exe in (_TASKSET, _BWRAP):
+        if not (Path(exe).is_file() and os.access(exe, os.X_OK)):
+            return False, f"missing_{Path(exe).name}"
+    probe_root = Path(probe_root)
+    if raw_path_has_symlink(probe_root) is not None:
+        return False, "probe_root_symlink"
+    prot = []
+    for raw in protected_paths:
+        if raw is None:
+            continue
+        p = Path(raw)
+        if raw_path_has_symlink(p) is not None or not p.exists():
+            return False, f"protected_invalid_{p.name}"
+        rp = p.resolve()
+        if overlaps(probe_root.resolve() if probe_root.exists() else probe_root, rp):
+            return False, "probe_overlaps_protected"
+        st = rp.stat()
+        prot.append((str(rp), st.st_dev, st.st_ino, rp.is_dir()))
+    probe_root.mkdir(parents=True, exist_ok=True)
+    d = Path(tempfile.mkdtemp(prefix="bwrap-probe-", dir=probe_root))
+    try:
+        (d / "tmp").mkdir()
+        ro_files = ()
+        if ro_overlay:
+            (d / "cfg").mkdir()
+            cfg = d / "cfg/config.toml"
+            cfg.write_text("# probe\n", encoding="utf-8")
+            ro_files = (cfg,)
+        script = (
+            "import json, os, sys; from pathlib import Path\n"
+            "cpu, d, prot, ro = int(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4]\n"
+            "if sorted(os.sched_getaffinity(0)) != [cpu]: sys.exit('affinity_mismatch')\n"
+            "for path, dev, ino, is_dir in prot:\n"
+            "    st = os.stat(path)\n"
+            "    if st.st_dev != dev or st.st_ino != ino: sys.exit('inode_mismatch')\n"
+            "    try:\n"
+            "        if is_dir:\n"
+            "            fd = os.open(os.path.join(path, '.uvh-ro-probe'), os.O_CREAT | os.O_WRONLY, 0o600)\n"
+            "        else:\n"
+            "            fd = os.open(path, os.O_WRONLY | os.O_APPEND)\n"
+            "        os.close(fd); sys.exit('protected_writable')\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "if ro:\n"
+            "    try:\n"
+            "        fd = os.open(ro, os.O_WRONLY | os.O_APPEND); os.close(fd); sys.exit('overlay_writable')\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "p = d / 'tmp' / f'ok-{cpu}'; p.write_text('ok', encoding='utf-8')\n"
+            "if p.read_text(encoding='utf-8') != 'ok': sys.exit('scratch_readback')\n"
+        )
+        for cpu in cpus:
+            argv = isolated_argv(
+                cpu, d, d,
+                [sys.executable, "-IB", "-c", script, str(cpu), str(d), json.dumps(prot),
+                 str(ro_files[0]) if ro_files else ""],
+                ro_files=ro_files,
+            )
+            rc, out = run(argv, cwd=d, env=base_env(TMPDIR=d / "tmp"), timeout=15)
+            if rc != 0:
+                reason = re.sub(r"[^A-Za-z0-9_.-]+", "_", out.strip().splitlines()[-1] if out.strip() else f"rc_{rc}")[:60]
+                return False, f"probe_cpu{cpu}_{reason}"
+        return True, "ok"
+    except (OSError, ValueError) as exc:
+        return False, f"probe_error_{type(exc).__name__}"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _tsv_token(value) -> str:
+    s = re.sub(r"[\t\r\n ]+", "_", str(value)).strip("_")
+    return s or "none"
+
+
+def write_intraslot_tsv(path, rows: list[dict], *, append: bool = False) -> None:
+    """Write fixed-column monotonic intraslot telemetry outside JSON receipts."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    need_header = not append or not path.exists() or path.stat().st_size == 0
+    mode = "a" if append else "w"
+    with open(path, mode, encoding="utf-8") as fh:
+        if need_header:
+            fh.write("\t".join(INTRASLOT_COLUMNS) + "\n")
+        for row in rows:
+            fh.write("\t".join(_tsv_token(row.get(col, "none")) for col in INTRASLOT_COLUMNS) + "\n")
+
+
+def _terminate_pgid(pgid: int, proc: subprocess.Popen, grace_s: float) -> None:
+    """Terminate and reap one owned child process group without affecting parent or sibling groups."""
+    if pgid > 0 and pgid != os.getpgrp():
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + max(grace_s, 0.1)
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if proc.poll() is None and pgid > 0 and pgid != os.getpgrp():
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_wave(jobs: list[dict], *, grace_s: float = 5.0) -> tuple[list[dict], list[dict], int | None]:
+    """Private supervisor for two (or N) indexed jobs with independent process groups and deadlines.
+
+    Starts step 0 of every job before waiting, polls each independently, advances each successful
+    step to its next step without waiting on the sibling, isolates ordinary failures and timeouts
+    to the failing process group, and forwards INT/TERM/HUP to all owned groups before reaping.
+    Returns (ordered_results, ordered_tsv_rows, interrupted_signal_or_None).
+    """
+    ordered = sorted(jobs, key=lambda j: j["index"])
+    interrupted = [None]
+    state = []
+    old_handlers = {}
+
+    def on_sig(signum, _frame):
+        if interrupted[0] is None:
+            interrupted[0] = signum
+
+    def open_exclusive(path: Path) -> int:
+        if path.is_symlink():
+            raise OSError(f"log path is a symlink: {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+
+    def close_fds(st: dict) -> None:
+        for k in ("out_fd", "err_fd"):
+            fd = st.get(k)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                st[k] = None
+
+    def record_step(st: dict, phase: str, pid: int, start_ns: int, end_ns: int, rc: int, reason: str,
+                    ok: bool, start_off: int, end_off: int) -> None:
+        st["step_results"].append({
+            "phase": phase, "pid": pid, "start_ns": start_ns, "end_ns": end_ns,
+            "rc": rc, "reason_code": reason, "ok": ok,
+            "start_offset": start_off, "end_offset": end_off,
+        })
+        st["tsv_rows"].append({
+            "wave": st["job"]["wave"], "index": st["job"]["index"], "role_or_arch": st["job"]["role"],
+            "phase": phase, "cpu": st["job"]["cpu"], "pid": pid,
+            "start_ns": start_ns, "end_ns": end_ns, "rc": rc, "reason_code": reason,
+        })
+
+    def block_remaining(st: dict, from_idx: int, why: str) -> None:
+        for rem in st["job"]["steps"][from_idx:]:
+            record_step(st, rem["phase"], 0, 0, 0, -1, why, False, 0, 0)
+
+    def spawn_step(st: dict, step_idx: int) -> None:
+        job = st["job"]
+        step = job["steps"][step_idx]
+        st["step_idx"] = step_idx
+        start_off = os.fstat(st["out_fd"]).st_size if st["out_fd"] is not None else 0
+        st["start_off"] = start_off
+        st["start_ns"] = time.monotonic_ns()
+        st["start_mono"] = time.monotonic()
+        argv = [str(x) for x in step["argv"]]
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=job["cwd"], env=job["env"],
+                stdin=subprocess.DEVNULL,
+                stdout=st["out_fd"],
+                stderr=st["err_fd"] if st["err_fd"] is not None else st["out_fd"],
+                shell=False, close_fds=True, start_new_session=True,
+            )
+            st["proc"] = proc
+            st["pgid"] = proc.pid
+        except OSError as exc:
+            end_ns = time.monotonic_ns()
+            msg = f"spawn_error_{type(exc).__name__}"
+            if st["err_fd"] is not None or st["out_fd"] is not None:
+                try:
+                    os.write(st["err_fd"] if st["err_fd"] is not None else st["out_fd"],
+                             f"{type(exc).__name__}: {exc}\n".encode("utf-8", errors="replace"))
+                except OSError:
+                    pass
+            end_off = os.fstat(st["out_fd"]).st_size if st["out_fd"] is not None else 0
+            record_step(st, step["phase"], 0, st["start_ns"], end_ns, 127, msg, False, start_off, end_off)
+            block_remaining(st, step_idx + 1, f"blocked_by_{step['phase']}")
+            st["proc"] = None
+            st["done"] = True
+            close_fds(st)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            old_handlers[sig] = signal.signal(sig, on_sig)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        for job in ordered:
+            st = {"job": job, "out_fd": None, "err_fd": None, "proc": None, "pgid": 0,
+                  "step_idx": 0, "done": False, "step_results": [], "tsv_rows": [],
+                  "start_ns": 0, "start_mono": 0.0, "start_off": 0}
+            state.append(st)
+            if job.get("pre_failed"):
+                reason = str(job["pre_failed"])
+                block_remaining(st, 0, reason)
+                st["done"] = True
+                continue
+            try:
+                if job.get("separate_streams"):
+                    st["out_fd"] = open_exclusive(Path(job["stdout_path"]))
+                    st["err_fd"] = open_exclusive(Path(job["stderr_path"]))
+                else:
+                    st["out_fd"] = open_exclusive(Path(job["log_path"]))
+            except OSError as exc:
+                record_step(st, job["steps"][0]["phase"], 0, time.monotonic_ns(), time.monotonic_ns(),
+                            126, f"log_open_error_{type(exc).__name__}", False, 0, 0)
+                block_remaining(st, 1, "blocked_by_log_open")
+                st["done"] = True
+                close_fds(st)
+
+        # Start step 0 of EVERY eligible job before waiting.
+        for st in state:
+            if not st["done"]:
+                if not st["job"]["steps"]:
+                    st["done"] = True
+                    close_fds(st)
+                else:
+                    spawn_step(st, 0)
+
+        # Poll independently until every job completes or interruption terminates all groups.
+        while any(not st["done"] for st in state):
+            if interrupted[0] is not None:
+                sig = interrupted[0]
+                for st in state:
+                    if st["proc"] is not None:
+                        _terminate_pgid(st["pgid"], st["proc"], grace_s)
+                        end_ns = time.monotonic_ns()
+                        end_off = os.fstat(st["out_fd"]).st_size if st["out_fd"] is not None else 0
+                        step = st["job"]["steps"][st["step_idx"]]
+                        record_step(st, step["phase"], st["proc"].pid, st["start_ns"], end_ns,
+                                    128 + sig, f"interrupted_sig_{sig}", False, st["start_off"], end_off)
+                        block_remaining(st, st["step_idx"] + 1, f"interrupted_sig_{sig}")
+                        st["proc"] = None
+                        st["done"] = True
+                        close_fds(st)
+                break
+
+            progressed = False
+            now_mono = time.monotonic()
+            for st in state:
+                if st["done"] or st["proc"] is None:
+                    continue
+                step = st["job"]["steps"][st["step_idx"]]
+                raw_rc = st["proc"].poll()
+                timeout = step.get("timeout")
+                if raw_rc is None:
+                    if timeout is not None and (now_mono - st["start_mono"]) > timeout:
+                        pid = st["proc"].pid
+                        _terminate_pgid(st["pgid"], st["proc"], grace_s)
+                        end_ns = time.monotonic_ns()
+                        end_off = os.fstat(st["out_fd"]).st_size if st["out_fd"] is not None else 0
+                        record_step(st, step["phase"], pid, st["start_ns"], end_ns,
+                                    124, "timeout", False, st["start_off"], end_off)
+                        block_remaining(st, st["step_idx"] + 1, f"blocked_by_{step['phase']}")
+                        st["proc"] = None
+                        st["done"] = True
+                        close_fds(st)
+                        progressed = True
+                    continue
+
+                # Step finished
+                progressed = True
+                pid = st["proc"].pid
+                end_ns = time.monotonic_ns()
+                st["proc"] = None
+                end_off = os.fstat(st["out_fd"]).st_size if st["out_fd"] is not None else 0
+                rc = (128 + (-raw_rc)) if raw_rc < 0 else raw_rc
+                reason = "ok" if raw_rc == 0 else (f"signal_{-raw_rc}" if raw_rc < 0 else f"exit_{raw_rc}")
+                step_ok = raw_rc == 0
+                if step_ok and step.get("validate") is not None:
+                    try:
+                        v_ok, v_why = step["validate"](st["job"], st["step_idx"], {
+                            "rc": rc, "start_offset": st["start_off"], "end_offset": end_off,
+                        })
+                    except Exception as exc:
+                        v_ok, v_why = False, f"validate_error_{type(exc).__name__}"
+                    if not v_ok:
+                        step_ok, reason = False, v_why or "validation_failed"
+                record_step(st, step["phase"], pid, st["start_ns"], end_ns, rc, reason,
+                            step_ok, st["start_off"], end_off)
+                next_idx = st["step_idx"] + 1
+                if step_ok and next_idx < len(st["job"]["steps"]) and interrupted[0] is None:
+                    spawn_step(st, next_idx)
+                else:
+                    if next_idx < len(st["job"]["steps"]):
+                        block_remaining(st, next_idx, f"blocked_by_{step['phase']}")
+                    st["done"] = True
+                    close_fds(st)
+            if not progressed:
+                time.sleep(0.02)
+    finally:
+        for st in state:
+            if st["proc"] is not None:
+                _terminate_pgid(st["pgid"], st["proc"], grace_s)
+                st["proc"] = None
+            close_fds(st)
+        for sig, h in old_handlers.items():
+            try:
+                signal.signal(sig, h)
+            except (ValueError, OSError):
+                pass
+
+    results = []
+    tsv_rows = []
+    for st in state:
+        results.append({
+            "index": st["job"]["index"],
+            "wave": st["job"]["wave"],
+            "role": st["job"]["role"],
+            "cpu": st["job"]["cpu"],
+            "steps": st["step_results"],
+            "all_ok": bool(st["step_results"]) and all(s["ok"] for s in st["step_results"]),
+        })
+        tsv_rows.extend(st["tsv_rows"])
+    return results, tsv_rows, interrupted[0]
 
 
 _TEST_HEADER = re.compile(r"\s+(?:Running (?:unittests |tests|benches|\S+\.rs)|Doc-tests )")

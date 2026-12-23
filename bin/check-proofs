@@ -85,7 +85,8 @@ stage_lake_deps.py and check_lake_lockstep.py.)
 
 Usage: check-proofs --crate-dir <dir> --proofs-dir <dir> --namespace <NS> --generated-dir <D>
          --release-root <Mod> --obligations <json> --spec-checkout <dir> --aeneas-dir <dir>
-         --lean-packages <dir> [--copy-packages] --work <dir> [--cargo-lock <file>]... [--receipt <json>]
+         --lean-packages <dir> [--copy-packages] [--serial-checkers] --work <dir>
+         [--cargo-lock <file>]... [--receipt <json>]
 """
 from __future__ import annotations
 
@@ -94,7 +95,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -373,6 +376,46 @@ def legacy_positions(generated, committed, sources, deps):
     return positions
 
 
+def resolve_pinned_lean_tools(pdir: Path) -> tuple[Path | None, Path | None, str]:
+    """Resolve absolute pinned lake and leanchecker binaries serially in `pdir` honoring ELAN_HOME."""
+    pin = U.toolchain_pins()["lean"]
+    tc_dir = pin["toolchain"].replace("/", "--").replace(":", "---")
+    elan_home = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
+    expected_bin = (elan_home / "toolchains" / tc_dir / "bin").resolve()
+    env = U.base_env()
+    resolved = {}
+    for tool in ("lake", "leanchecker"):
+        rc_w, out_w = U.run(["elan", "which", tool], cwd=pdir, env=env, timeout=15)
+        cand = Path(out_w.strip()) if rc_w == 0 and out_w.strip() else expected_bin / tool
+        if not cand.is_file() or not os.access(cand, os.X_OK):
+            return None, None, f"missing_{tool}"
+        rp = cand.resolve()
+        if rp.parent != expected_bin:
+            return None, None, f"unpinned_{tool}_dir"
+        resolved[tool] = rp
+    rc_v, out_v = U.run([resolved["lake"], "--version"], cwd=pdir, env=env, timeout=15)
+    if rc_v != 0 or f"Lean version {pin['version']}" not in out_v:
+        return None, None, "lake_version_mismatch"
+    return resolved["lake"], resolved["leanchecker"], ""
+
+
+def freeze_pdir(pdir: Path, over: Path | None) -> tuple[str, str | None, str | None]:
+    """Freeze all regular files of `pdir` (including `.lake/`), `over`, and `lake-manifest.json`, rejecting links/specials."""
+    for cur, dirs, names in os.walk(pdir, followlinks=False):
+        for n in (*dirs, *names):
+            p = Path(cur) / n
+            st = p.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"symlink inside frozen Lean project: {p}")
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                raise ValueError(f"special entry inside frozen Lean project: {p}")
+    pdir_sha = U.tree_sha256(pdir, skip=())
+    over_sha = U.sha256_file(over) if over is not None else None
+    man = pdir / "lake-manifest.json"
+    man_sha = U.sha256_file(man) if man.is_file() else None
+    return pdir_sha, over_sha, man_sha
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(allow_abbrev=False)
     for opt in ("--crate-dir", "--proofs-dir", "--namespace", "--generated-dir", "--release-root", "--obligations",
@@ -382,6 +425,8 @@ def main() -> int:
     ap.add_argument("--lean-packages", help="prebuilt .lake/packages (mathlib, ...)")
     ap.add_argument("--copy-packages", action="store_true",
                     help="copy the Lean packages into --work (about 8 GiB) instead of reading them from a read-only store")
+    ap.add_argument("--serial-checkers", action="store_true",
+                    help="run leanchecker --fresh serially even when two cores and a verified store are available")
     ap.add_argument("--safety-cargo-home")
     ap.add_argument("--dep", action="append", default=[])
     ap.add_argument("--cargo-lock", action="append", default=[])
@@ -577,6 +622,7 @@ def main() -> int:
                 return rc.finish(partial=bool(only), required_checks=required)
         rc.data["toolchain"]["lake"] = U.tool_record("lake", manager="elan", cwd=pdir)
         lake = ["lake"]
+        over = None
         if store is not None:
             over = work / "lake-packages.json"  # outside the project, so no hash or slice file changes
             U.atomic_write_text(over, json.dumps({"schemaVersion": "1.3.0", "packages": overrides}, indent=1) + "\n")
@@ -584,26 +630,141 @@ def main() -> int:
         man_before = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
         r, out = U.run([*lake, "--no-cache", "--wfail", "build", *sweep_mods], cwd=pdir, env=U.base_env(), log=log,
                        timeout=7200)
-        rc.check("lake.build_wfail", r == 0, out.strip()[-500:] if r else f"built {sweep_mods}")
+        build_ok = rc.check("lake.build_wfail", r == 0, out.strip()[-500:] if r else f"built {sweep_mods}")
         man_after = U.sha256_file(pdir / "lake-manifest.json") if (pdir / "lake-manifest.json").is_file() else None
-        rc.check("a03.lake_manifest_used_unchanged", man_before is not None and man_before == man_after,
-                 f"lake-manifest.json before={man_before} after={man_after}")
-        fresh = [(m, *U.run([*lake, "env", "leanchecker", "--fresh", m], cwd=pdir, env=U.base_env(), log=log,
-                            timeout=7200)) for m in sweep_mods]
-        rc.check("lean.leanchecker_fresh", all(x[1] == 0 for x in fresh),
-                 "; ".join(f"{m}: exit {r_}" + (f" {o.strip()[-200:]}" if r_ else "") for m, r_, o in fresh))
-        prefixes = sorted({m.split(".")[0] for m in [*sweep_mods, a.namespace, a.generated_dir]})
-        out = U.kernel_sweep(rc, work, pdir, lake, log, sweep_mods, prefixes, spec["verified"],
-                             gen=a.generated_dir, rows=rows)
-        mods = [x.split("\t")[1] for x in out.splitlines() if x.startswith("MODULE\t")]
-        unverified = [m for m in mods if m not in spec["verified"]]
-        rc.check("a02.loaded_spec_modules_verified", bool(mods) and not unverified and not spec["bad"],
-                 f"{len(mods)} UPProtocol modules loaded; not in the blob-verified A02 set: {unverified}")
-        a01 = [x.split("\t") for x in out.splitlines() if x.startswith("A01\t")]
-        fails = [f"{x[2]}: {x[3]}" for x in a01 if x[1] != "PASS"]
-        rc.check("a01.spec_anchor_and_witness", bool(rows) and len(a01) == len(rows) and not fails,
-                 f"{len(a01) - len(fails)}/{len(rows)} obligations anchored + witnessed; " + "; ".join(fails[:6]),
-                 failing=fails)
+        man_ok = rc.check("a03.lake_manifest_used_unchanged", man_before is not None and man_before == man_after,
+                          f"lake-manifest.json before={man_before} after={man_after}")
+        manifest_blocked = (man_before is not None and man_before != man_after) or (bool(overrides) and not man_ok)
+        pre_freeze = None
+        if not build_ok or manifest_blocked:
+            why_block = "lake.build_wfail failed" if not build_ok else "a03.lake_manifest_used_unchanged failed"
+            rc.check("lean.leanchecker_fresh", False, f"blocked: {why_block}")
+            rc.check("kernel.axiom_opaque_unsafe_sweep", False, f"blocked: {why_block}")
+            rc.check("a02.loaded_spec_modules_verified", False, f"blocked: {why_block}")
+            rc.check("a01.spec_anchor_and_witness", False, f"blocked: {why_block}")
+        else:
+            cpus, cpu_reason = U.paired_cpus(serial=a.serial_checkers)
+            can_pair = (len(sweep_mods) == 2 and not a.copy_packages and store is not None
+                        and bool(overrides) and over is not None and man_ok and cpus is not None)
+            pair_reason = "ok"
+            lake_exe = checker_exe = None
+            if can_pair:
+                lake_exe, checker_exe, tool_err = resolve_pinned_lean_tools(pdir)
+                if tool_err:
+                    can_pair, pair_reason = False, tool_err
+                else:
+                    can_pair, pair_reason = U.probe_paired_isolation(cpus, work / "probe", [pdir, over, *shared])
+                    shutil.rmtree(work / "probe", ignore_errors=True)
+            else:
+                pair_reason = cpu_reason if cpus is None else (
+                    "copy_mode" if a.copy_packages else ("single_root" if len(sweep_mods) < 2 else "no_verified_store"))
+            tsv_rows = []
+            freeze_probs = []
+            fresh = []
+            interrupted = None
+            if can_pair:
+                try:
+                    pre_freeze = freeze_pdir(pdir, over)
+                except (OSError, ValueError, SystemExit) as exc:
+                    freeze_probs.append(f"pre-replay freeze failed: {exc}")
+                with open(log, "a", encoding="utf-8") as fh:
+                    fh.write(f"# intraslot_fresh_mode=paired cpus={cpus[0]},{cpus[1]}\n")
+                if not freeze_probs:
+                    fresh_scratch = work / "fresh-scratch"
+                    fresh_logs = work / "fresh-logs"
+                    fresh_scratch.mkdir(parents=True, exist_ok=True)
+                    fresh_logs.mkdir(parents=True, exist_ok=True)
+                    jobs = []
+                    for idx, mod in enumerate(sweep_mods):
+                        d = fresh_scratch / str(idx)
+                        (d / "tmp").mkdir(parents=True)
+                        (d / "cache").mkdir(parents=True)
+                        inner_cmd = [str(lake_exe), "--packages", str(over), "env", str(checker_exe), "--fresh", mod]
+                        argv = U.isolated_argv(cpus[idx], d, pdir, inner_cmd)
+                        jobs.append({
+                            "index": idx, "wave": "fresh", "role": mod, "cpu": cpus[idx],
+                            "cwd": pdir,
+                            "env": U.base_env(TMPDIR=d / "tmp", XDG_CACHE_HOME=d / "cache", LEAN_NUM_THREADS="2"),
+                            "separate_streams": True,
+                            "stdout_path": fresh_logs / f"{idx}.stdout.log",
+                            "stderr_path": fresh_logs / f"{idx}.stderr.log",
+                            "steps": [{"phase": "fresh", "argv": argv, "timeout": 7200}],
+                            "inner_cmd": inner_cmd,
+                        })
+                    results, wave_rows, interrupted = U._run_wave(jobs)
+                    tsv_rows.extend(wave_rows)
+                    clean_start = time.monotonic_ns()
+                    shutil.rmtree(fresh_scratch, ignore_errors=False)
+                    clean_end = time.monotonic_ns()
+                    tsv_rows.append({
+                        "wave": "fresh", "index": 0, "role_or_arch": "cleanup", "phase": "cleanup",
+                        "cpu": f"{cpus[0]}_{cpus[1]}", "pid": os.getpid(),
+                        "start_ns": clean_start, "end_ns": clean_end, "rc": 0, "reason_code": "ok",
+                    })
+                    if len(results) != len(sweep_mods) or [res["index"] for res in results] != list(range(len(sweep_mods))):
+                        freeze_probs.append("paired replay result arity or index mismatch")
+                    for idx, (mod, job) in enumerate(zip(sweep_mods, jobs)):
+                        res = results[idx] if idx < len(results) else None
+                        if res is None or res["role"] != mod or not res["steps"]:
+                            fresh.append((mod, 1, "missing paired result"))
+                            continue
+                        st0 = res["steps"][0]
+                        out_s = job["stdout_path"].read_text(encoding="utf-8", errors="replace") if job["stdout_path"].is_file() else ""
+                        err_s = job["stderr_path"].read_text(encoding="utf-8", errors="replace") if job["stderr_path"].is_file() else ""
+                        combined = out_s + err_s
+                        with open(log, "a", encoding="utf-8") as fh:
+                            fh.write(f"$ {' '.join(map(str, job['inner_cmd']))}\n{combined}\n# exit_code={st0['rc']}\n")
+                        fresh.append((mod, st0["rc"], combined))
+                    try:
+                        join_freeze = freeze_pdir(pdir, over)
+                        if join_freeze != pre_freeze:
+                            freeze_probs.append("frozen Lean inputs changed during paired replay")
+                    except (OSError, ValueError, SystemExit) as exc:
+                        freeze_probs.append(f"post-replay freeze failed: {exc}")
+                    if interrupted is not None:
+                        freeze_probs.append(f"paired replay interrupted by signal {interrupted}")
+                U.write_intraslot_tsv(work / "proofs.intraslot.tsv", tsv_rows)
+            else:
+                with open(log, "a", encoding="utf-8") as fh:
+                    fh.write(f"# intraslot_fresh_mode=serial reason={pair_reason}\n")
+                aff_tok = "_".join(map(str, sorted(os.sched_getaffinity(0)))) if hasattr(os, "sched_getaffinity") else "unknown"
+                for idx, mod in enumerate(sweep_mods):
+                    t0 = time.monotonic_ns()
+                    r_, o_ = U.run([*lake, "env", "leanchecker", "--fresh", mod], cwd=pdir, env=U.base_env(),
+                                   log=log, timeout=7200)
+                    t1 = time.monotonic_ns()
+                    fresh.append((mod, r_, o_))
+                    tsv_rows.append({
+                        "wave": "fresh", "index": idx, "role_or_arch": mod, "phase": "fresh_serial",
+                        "cpu": aff_tok, "pid": os.getpid(), "start_ns": t0, "end_ns": t1,
+                        "rc": r_, "reason_code": "ok" if r_ == 0 else f"exit_{r_}",
+                    })
+                U.write_intraslot_tsv(work / "proofs.intraslot.tsv", tsv_rows)
+            fresh_detail = "; ".join(f"{m}: exit {r_}" + (f" {o.strip()[-200:]}" if r_ else "") for m, r_, o in fresh)
+            if freeze_probs:
+                fresh_detail = (fresh_detail + "; " if fresh_detail else "") + "; ".join(freeze_probs)
+            fresh_ok = rc.check("lean.leanchecker_fresh",
+                                bool(fresh) and len(fresh) == len(sweep_mods) and all(x[1] == 0 for x in fresh)
+                                and not freeze_probs and interrupted is None,
+                                fresh_detail)
+            if fresh_ok:
+                prefixes = sorted({m.split(".")[0] for m in [*sweep_mods, a.namespace, a.generated_dir]})
+                out = U.kernel_sweep(rc, work, pdir, lake, log, sweep_mods, prefixes, spec["verified"],
+                                     gen=a.generated_dir, rows=rows)
+                mods = [x.split("\t")[1] for x in out.splitlines() if x.startswith("MODULE\t")]
+                unverified = [m for m in mods if m not in spec["verified"]]
+                rc.check("a02.loaded_spec_modules_verified", bool(mods) and not unverified and not spec["bad"],
+                         f"{len(mods)} UPProtocol modules loaded; not in the blob-verified A02 set: {unverified}")
+                a01 = [x.split("\t") for x in out.splitlines() if x.startswith("A01\t")]
+                fails = [f"{x[2]}: {x[3]}" for x in a01 if x[1] != "PASS"]
+                rc.check("a01.spec_anchor_and_witness", bool(rows) and len(a01) == len(rows) and not fails,
+                         f"{len(a01) - len(fails)}/{len(rows)} obligations anchored + witnessed; " + "; ".join(fails[:6]),
+                         failing=fails)
+            else:
+                why_sw = "lean.leanchecker_fresh failed"
+                rc.check("kernel.axiom_opaque_unsafe_sweep", False, f"blocked: {why_sw}")
+                rc.check("a02.loaded_spec_modules_verified", False, f"blocked: {why_sw}")
+                rc.check("a01.spec_anchor_and_witness", False, f"blocked: {why_sw}")
         # Defence in depth behind the #eval ban: nothing the build ran may have left a changed source.
         post = integrity(pdir, a.generated_dir)
         respec = U.verify_spec_files(Path(a.spec_checkout).resolve(), pdir)
@@ -613,6 +774,17 @@ def main() -> int:
             + ([f"proofs tree changed during the Lean stage: {pre['tree'][:16]} -> {post['tree'][:16]}"] if post["tree"] != pre["tree"] else []) \
             + [f"{k} changed during the Lean stage" for k in changed] \
             + ([f"spec blob identity after the build: {respec['bad'][:4]}"] if respec["bad"] or respec["verified"] != spec["verified"] else [])
+        if pre_freeze is not None:
+            try:
+                post_freeze = freeze_pdir(pdir, over)
+                if post_freeze[0] != pre_freeze[0]:
+                    probs.append("frozen Lean project tree changed during sweep")
+                if post_freeze[1] != pre_freeze[1]:
+                    probs.append("package override file changed during sweep")
+                if post_freeze[2] != pre_freeze[2]:
+                    probs.append("lake-manifest.json changed during sweep")
+            except (OSError, ValueError, SystemExit) as exc:
+                probs.append(f"post-sweep freeze failed: {exc}")
         rc.check("lean.post_build_source_integrity", not probs,
                  f"{len(post['files'])} spec/generated files and the proofs tree unchanged after lake build, leanchecker and "
                  f"the sweep" if not probs else "; ".join(probs[:6]), pre_build=pre, post_build=post)
