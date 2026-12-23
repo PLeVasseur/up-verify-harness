@@ -154,6 +154,8 @@ def has_control(text: str) -> bool:
 
 
 def checked_path(p) -> Path:
+    if os.fspath(p) == "":
+        raise SystemExit("UVH FAIL: empty path is not accepted")
     path = Path(p)
     if raw_path_has_symlink(path) is not None or not path.exists():
         raise SystemExit(f"UVH FAIL: missing path or symlink component: {p}")
@@ -347,6 +349,8 @@ def _config_problems(cfg: dict, where: str) -> list:
         for e in _entries(cfg.get(kind, [])):
             if isinstance(e, dict):
                 keys(e, allowed, f"{kind} {e.get('name')!r}")
+                if kind == "require" and isinstance(e.get("git"), dict):
+                    keys(e["git"], {"url", "subDir"}, f"require {e.get('name')!r} git")
                 if kind == "require" and isinstance(e.get("source"), dict):
                     keys(e["source"], _SRC_KEYS, f"require {e.get('name')!r} source")
     return out
@@ -387,6 +391,10 @@ def _owns(lib: dict, mod: str) -> bool:
         if rp and parts[:len(rp)] == rp and any(_glob_matches(g, rp) for g in globs):
             return True
     return False
+
+
+def _package_name(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and Path(name).name == name and not has_control(name)
 
 
 def _package_subdir(value) -> Path:
@@ -433,6 +441,10 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
     would be staged to its directory in the store. Nothing is staged then: `trusted` names the store
     directories, a package is a toolchain package only when it is reached through `store`, and
     `pdir` may hold no .lake/packages. Every rule above applies to the store directory itself."""
+    trusted = list(trusted)
+    for path in (pdir, *trusted):
+        if not os.fspath(path) or raw_path_has_symlink(path) is not None or not Path(path).is_dir():
+            return [f"Lake directory {path} is missing or crosses a symlink"]
     pdir = Path(pdir)
     root = pdir.resolve()
     trusted = [Path(t).resolve() for t in trusted]
@@ -485,6 +497,8 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
                        f"byte-verified {gen}/Funs.lean and {gen}/Types.lean are not bound as the module providers")
     protected = ("UPProtocol",) + ((gen,) if gen else ())
     pkgs = pdir / _PACKAGES
+    if raw_path_has_symlink(pkgs) is not None:
+        return out + [f"{pkgs} crosses a symlink"]
     mdoc, mproblems = load_lake_manifest(pdir / "lake-manifest.json")
     out += mproblems
     if str(mdoc.get("packagesDir", _PACKAGES)).rstrip("/") != _PACKAGES:
@@ -500,16 +514,19 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
     subdirs, checkouts = {}, {}
     locations = dict(store or {})
     for name, pkg in by_name.items():
+        if not _package_name(name):
+            return out + [f"invalid Lake package name {name!r}"]
         if pkg.get("type") == "path":
             continue
-        if not name or name in (".", "..") or Path(name).name != name or has_control(name):
-            return out + [f"invalid Lake package name {name!r}"]
         try:
             sub = subdirs[name] = _package_subdir(pkg.get("subDir"))
         except ValueError as exc:
             return out + [str(exc)]
         staged = pkgs / name
-        checkout = locations.get(os.path.abspath(staged), staged.resolve())
+        checkout = locations.get(os.path.abspath(staged), staged)
+        if raw_path_has_symlink(checkout) is not None:
+            return out + [f"manifest package {name}: checkout crosses a symlink: {checkout}"]
+        checkout = checkout.resolve()
         if checkout.parent in trusted and checkout.name == name:
             checkouts[name] = checkout
             if store is not None and os.path.abspath(staged) in locations:
@@ -520,9 +537,9 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
 
     def toolchain(rd: Path, name: str):
         """The manifest entry (or {}) when rd is exactly a harness-staged toolchain package, else None."""
-        if rd in trusted and rd != pkgs.resolve():  # the caller staged exactly this package directory
+        if name not in subdirs and rd in trusted and rd != pkgs.resolve():  # the caller staged exactly this package directory
             entry = next((p for p in mpkgs if p.get("type") == "path"
-                          and (place(d := pdir / str(p.get("dir", ""))) or d).resolve() == rd), None)
+                          and os.path.abspath(place(d := pdir / str(p.get("dir", ""))) or d) == str(rd)), None)
             return None if entry is not None and entry["name"] != name else (entry or {})
         if name in checkouts and rd == checkouts[name] / subdirs[name]:
             return by_name[name]
@@ -540,23 +557,26 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
     while todo:
         label, d, name = todo.pop(0)
         via = place(d)
-        d = via or d
-        if via is not None and raw_path_has_symlink(d) is not None:
-            out.append(f"{label}: package directory crosses a symlink: {d}")
+        if raw_path_has_symlink(d) is not None or (via and raw_path_has_symlink(via) is not None):
+            out.append(f"{label}: package directory crosses a symlink: {via or d}")
             continue
+        d = via or d
         if not d.is_dir():
             out.append(f"{label}: dependency directory {d} is not staged (an unavailable dependency could be "
                        f"fetched at build time)")
             continue
         rd = d.resolve()
-        if (rd, name) in seen:
-            continue
-        seen.add((rd, name))
         tc = toolchain(rd, name) if store is None or via else None
         if tc is None and not rd.is_relative_to(root):
             out.append(f"{label} ({d}) lies outside the slice's Lake project {root}: a slice dependency must be "
                        f"staged inside it (only the harness-staged toolchain packages may lie elsewhere)")
         entry = by_name.get(name) if name in by_name else None
+        if pinned_git and entry is not None and entry.get("type") == "git" and tc is None:
+            out.append(f"{label} ({d}): pinned Git package identity is unavailable (not a trusted checkout)")
+            continue
+        if (rd, name) in seen:
+            continue
+        seen.add((rd, name))
         if entry is not None:
             cf, mf = entry.get("configFile", "lakefile"), entry.get("manifestFile", "lake-manifest.json")
             ok_cf = _CONFIG_FILES if tc is not None else ("lakefile", "lakefile.toml")
@@ -597,11 +617,16 @@ def package_store(pdir, aeneas_lean=None, packages=None) -> dict:
     """The `store` map of lake_redirects(): the path at which copy mode would stage each toolchain
     package of the Lake project `pdir` -> its directory in the toolchain cache."""
     out = {}
+    for path in (aeneas_lean, packages):
+        if path is not None and (not os.fspath(path) or raw_path_has_symlink(path) is not None or not Path(path).is_dir()):
+            raise ValueError(f"package store directory {path} is missing or crosses a symlink")
     if aeneas_lean is not None:
         out[os.path.abspath(Path(pdir) / "../tc/aeneas/backends/lean")] = Path(aeneas_lean).resolve()
     if packages is not None:
         for d in sorted(Path(packages).iterdir()):
-            if d.is_dir() and not d.is_symlink():
+            if d.is_symlink():
+                raise ValueError(f"Lean package root crosses a symlink: {d}")
+            if d.is_dir():
                 out[os.path.abspath(Path(pdir) / _PACKAGES / d.name)] = d.resolve()
     return out
 
@@ -635,11 +660,14 @@ def read_only_tree(root, *, allow_internal_file_symlinks=False, link_root=None) 
     created, deleted or re-moded. Only Lean packages may contain relative file links (e.g.
     batteries/docs/README.md). The link text is hashed and the target must stay in the tree.
     lake_redirects additionally checks the individual package boundary and Git tracking."""
-    if raw_path_has_symlink(root) is not None or not Path(root).is_dir():
+    if os.fspath(root) == "" or raw_path_has_symlink(root) is not None or not Path(root).is_dir():
         return [f"{root} is not a directory reached without a symlink"], ""
+    if link_root is not None and (os.fspath(link_root) == "" or raw_path_has_symlink(link_root) is not None
+                                  or not Path(link_root).is_dir()):
+        return [f"{link_root} is not a directory reached without a symlink"], ""
     problems = ["running as root, whom write permissions do not stop"] if os.geteuid() == 0 else []
     root = Path(root).resolve()
-    allowed = Path(link_root) if link_root is not None else root
+    allowed = Path(link_root).resolve() if link_root is not None else root
     h, writable, todo = hashlib.sha256(), [], [os.fspath(root)]
     while todo:
         cur = todo.pop()
@@ -709,19 +737,38 @@ def _require_dirs(base: Path, pkgs: Path, req, owner: str, out: list, subdirs: d
     if not isinstance(req, dict) or not isinstance(req.get("name"), str):
         out.append(f"{owner} require entry is not a named table: {req!r}")
         return []
-    src = req.get("source") if isinstance(req.get("source"), dict) else {}
-    if isinstance(req.get("path"), str):
-        return [(f"{owner} requires {req['name']} (path)", base / req["path"], req["name"])]
-    if src.get("type") == "path" and isinstance(src.get("dir"), str):
-        return [(f"{owner} requires {req['name']} (source path)", base / src["dir"], req["name"])]
     name = req["name"]
+    if not _package_name(name):
+        out.append(f"{owner} requires invalid package name {name!r}")
+        return []
+    # Lake 5.0.0 Dependency.decodeToml selects path, then git, then source.
+    # Scalar git reads the enclosing subDir. Each table reads only its own.
     try:
-        declared = [_package_subdir(x["subDir"]) for x in (req, src) if "subDir" in x]
+        if "path" in req:
+            src = {"type": "path", "dir": req["path"]}
+        elif "git" in req:
+            git = req["git"]
+            if isinstance(git, str):
+                src = {"type": "git", "url": git, "subDir": req.get("subDir")}
+            elif isinstance(git, dict) and not set(git) - {"url", "subDir"}:
+                src = {"type": "git", **git}
+            else:
+                raise ValueError("expected a Git URL or a table with url and optional subDir")
+        else:
+            src = req.get("source", {})
+        if isinstance(src, dict) and src.get("type") == "path" and isinstance(src.get("dir"), str):
+            if has_control(src["dir"]):
+                raise ValueError("invalid Lake path")
+            return [(f"{owner} requires {name} (path)", base / src["dir"], name)]
+        if "source" in req or "git" in req or "path" in req:
+            if not isinstance(src, dict) or src.get("type") != "git" or not isinstance(src.get("url"), str):
+                raise ValueError("invalid Lake dependency source")
+        active = _package_subdir(src.get("subDir"))
     except ValueError as exc:
         out.append(f"{owner} requires {name}: {exc}")
         return []
-    sub = subdirs.get(name, declared[0] if declared else Path())
-    if any(s != sub for s in declared):
+    sub = subdirs.get(name, active)
+    if active != sub:
         out.append(f"{owner} requires {name}: subDir differs from the manifest")
         return []
     return [(f"{owner} requires {name} (fetched)", pkgs / name / sub, name)]

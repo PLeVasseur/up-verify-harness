@@ -121,7 +121,7 @@ fi
 # Room for the run, checked before anything is copied: its projected scratch must fit under the cap for all
 # of /var/tmp and leave the 20 GiB disk floor free. RAM-backed scratch is refused.
 SCRATCH_ROOT=$(cd -- "${TMPDIR:-/var/tmp}" 2>/dev/null && pwd -P) || preflight_error "TMPDIR ${TMPDIR:-/var/tmp} is not an accessible directory"
-[[ $(stat -f -c %T "$SCRATCH_ROOT") != tmpfs ]] || die "TMPDIR $SCRATCH_ROOT is a tmpfs; heavy scratch belongs in /var/tmp"
+[[ $(stat -f -c %T "$SCRATCH_ROOT") != tmpfs ]] || preflight_error "TMPDIR $SCRATCH_ROOT is a tmpfs; heavy scratch belongs in /var/tmp"
 NEED_KIB=$(( 3 << 19 ))  # 1.5 GiB, or 9 GiB when a proofs stage copies the Lean packages
 [[ $COPY == 0 ]] || ! grep -qs '"proofs"' "$REPO/$MANIFEST" || NEED_KIB=$(( 9 << 20 ))
 USED_KIB=0

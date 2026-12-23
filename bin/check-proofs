@@ -491,7 +491,14 @@ def main() -> int:
                     f"--generated-dir {a.generated_dir!r} must match {GEN_DIR.pattern} (no '.', '/' or '..'), so the "
                     "byte-verified Types/Funs files, the hygiene exemption and the A01 module are one location"):
         return rc.finish(partial=bool(only))
-    tc = Path(a.aeneas_dir).resolve() if a.aeneas_dir else None
+    tc = Path(a.aeneas_dir) if a.aeneas_dir is not None else None
+    backend = tc / "backends/lean" if tc and want("lean") else None
+    for path in (tc, backend):
+        if path and (not a.aeneas_dir or U.raw_path_has_symlink(path) is not None or not path.is_dir()):
+            rc.check("a02.lake_cannot_redirect_upprotocol" if want("lean") else "toolchain.aeneas_dir", False,
+                     f"--aeneas-dir {path} is not a directory reached without a symlink")
+            return rc.finish(partial=bool(only))
+    tc = tc.resolve() if tc else None
     charon, aeneas = (tc / "charon", tc / "aeneas") if tc else (None, None)
     rustup_home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
     nightly = rustup_home / "toolchains" / "nightly-2026-11-25-x86_64-unknown-linux-gnu" / "bin"
@@ -563,7 +570,6 @@ def main() -> int:
         if not rc.check("lean.no_slice_package_overrides", not shipped, f"Lake would load {shipped} by itself" if shipped else
                         f"no {U.PACKAGE_OVERRIDES} in the proofs tree"):
             return rc.finish(partial=bool(only))
-        backend = Path(a.aeneas_dir) / "backends" / "lean" if tc and (tc / "backends" / "lean").is_dir() else None
         packages = Path(a.lean_packages) if a.lean_packages is not None else None
         if packages is not None and (not a.lean_packages or U.raw_path_has_symlink(packages) is not None or not packages.is_dir()):
             rc.check("lean.stage_packages" if a.copy_packages else "lean.read_only_package_store", False,
@@ -573,7 +579,7 @@ def main() -> int:
             for src, dst in ((backend, lw / "tc" / "aeneas" / "backends" / "lean"), (packages, pdir / ".lake" / "packages")):
                 if src:
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    r, out = U.run(["cp", "-a", src.resolve(), dst], log=log)
+                    r, out = U.run(["cp", "-a", "--", src, dst], log=log)
                     r2, out2 = U.run(["chmod", "-R", "u+w", dst], log=log)
                     if not rc.check("lean.stage_packages", r == 0 and r2 == 0, (out + out2).strip()[-200:] or str(dst)):
                         return rc.finish(partial=bool(only))
@@ -581,8 +587,8 @@ def main() -> int:
         else:
             try:
                 store, trusted = U.package_store(pdir, backend, packages), [backend, packages]
-            except OSError as exc:
-                rc.check("lean.read_only_package_store", False, str(exc))
+            except (OSError, ValueError) as exc:
+                rc.check("a02.lake_cannot_redirect_upprotocol", False, str(exc))
                 return rc.finish(partial=bool(only))
         why = U.lean_pin_problem(pdir)
         if not rc.check("toolchain.lean_pin", not why, why or "lean-toolchain equals the pinned toolchain"):
