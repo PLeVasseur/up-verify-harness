@@ -71,34 +71,41 @@ def lex (ctx : InputContext) (env : Environment) : Except Hit (Array Tok) := do
     else
       let stop := tok.stxStack.back.getTailPos?.getD tok.pos
       if stop <= i then throw (err i "token did not advance")
-      ts := ts.push ⟨i, stop, ctx.extract i stop⟩
+      -- Keep the span but hide literal contents from attribute name matching.
+      let raw := if tok.stxStack.back.isOfKind strLitKind then "" else ctx.extract i stop
+      ts := ts.push ⟨i, stop, raw⟩
       s := tok.popSyntax
   if !holes.isEmpty then throw (err s.pos "unterminated interpolation")
   return ts
 
 abbrev Spans := Std.HashSet (Nat × Nat)
 
-/-- Only the rawIdent slot of an intact constructor grants a name exemption. -/
-partial def collect (x : Syntax) (acc : Spans) : Spans := Id.run do
+/-- Exempt exact name spans only. Init parses tactic `admit` as an atom, ordinary
+    `admit` as an identifier. Never infer that distinction in tactic or recovered syntax. -/
+partial def collect (x : Syntax) (acc : Spans) (allowAdmit : Bool) : Spans := Id.run do
   let mut out := acc
-  if x.isOfKind `Lean.Parser.Command.ctor && !x.hasMissing && x[3].isIdent then
-    if let some a := x[3].getPos? then
-      if let some b := x[3].getTailPos? then out := out.insert (a.byteIdx, b.byteIdx)
-  for arg in x.getArgs do out := collect arg out
+  let allowAdmit := allowAdmit && !x.isOfKind `Lean.Parser.Term.byTactic &&
+    !(`Lean.Parser.Tactic).isPrefixOf x.getKind
+  let ctor := x.isOfKind `Lean.Parser.Command.ctor && !x.hasMissing && x[3].isIdent
+  if ctor || (allowAdmit && x.isIdent && x.getId == `admit) then
+    let id := if ctor then x[3] else x
+    if let some a := id.getPos? then
+      if let some b := id.getTailPos? then out := out.insert (a.byteIdx, b.byteIdx)
+  for arg in x.getArgs do out := collect arg out allowAdmit
   return out
 
-def constructors (ctx : InputContext) (env : Environment) : IO Spans := do
+def nameSpans (ctx : InputContext) (env : Environment) : IO Spans := do
   let (_, state, _) ← parseHeader ctx
   let mut state := state
   let mut out := {}
   while !ctx.atEnd state.pos do
-    let (cmd, next, _) := parseCommand ctx {env, options := {}} state {}
+    let (cmd, next, msgs) := parseCommand ctx {env, options := {}} state {}
     if next.pos <= state.pos then break
-    out := collect cmd out
+    out := collect cmd out (!state.recovering && !next.recovering && !msgs.hasErrors && !cmd.hasMissing)
     state := next
   return out
 
-def inspect (ctx : InputContext) (ts : Array Tok) (ctors : Spans) : Array Hit := Id.run do
+def inspect (ctx : InputContext) (ts : Array Tok) (names : Spans) : Array Hit := Id.run do
   let mut hits := #[]
   let mut depth := 0
   let raw := fun i => (ts[i]?.map (·.raw)).getD ""
@@ -110,12 +117,12 @@ def inspect (ctx : InputContext) (ts : Array Tok) (ctors : Spans) : Array Hit :=
     if tok == "@[" || (tok == "[" && (depth > 0 || prev == "attribute" || prev == "@")) then
       depth := depth+1
     if tok == "]" then depth := depth-1
-    if depth > 0 then
+    if depth > 0 && !tok.isEmpty then
       if let some a := ((word i).splitOn ".").find? attrs.contains then
         hits := hit s!"attribute `{a}` is banned"
         continue
     if banned.contains tok then
-      if ctors.contains (t.first.byteIdx, t.stop.byteIdx) then continue
+      if names.contains (t.first.byteIdx, t.stop.byteIdx) then continue
       if prev == "." && ts[i-1]!.stop == t.first then
         if !["sorry", "admit", "native_decide"].contains tok then continue
         if i >= 2 && [")", "]", "}"].contains (raw (i-2)) && ts[i-2]!.stop == ts[i-1]!.first then continue
@@ -126,7 +133,7 @@ def inspect (ctx : InputContext) (ts : Array Tok) (ctors : Spans) : Array Hit :=
       let m := ((word (if word (i+1) == "all" then i+2 else i+1)).splitOn ".").head!
       if ["Lean", "Lake", "LakeMain", "LeanExport", "LeanIR"].contains m then
         hits := hit s!"`import {m}` is banned"
-    else if tok == "+" && word (i+1) == "native" then
+    else if tok == "+" && word (i+1) == "native" && t.stop == ts[i+1]!.first then
       hits := hit "`+native` is banned"
     else if tok.startsWith "#eval" || tok.startsWith "#guard" ||
             (tok == "#" && ((word (i+1)).startsWith "eval" || (word (i+1)).startsWith "guard")) then
@@ -154,12 +161,13 @@ unsafe def main (args : List String) : IO Unit := do
         | .error e => pure #[e]
         | .ok ts => do
           let mut spans := {}
-          if ts.any (fun t => t.raw == "inductive" || t.raw == "coinductive") &&
-              ts.any (fun t => banned.contains t.raw) then
+          if ts.any (fun t => t.raw == "admit") ||
+              (ts.any (fun t => t.raw == "inductive" || t.raw == "coinductive") &&
+               ts.any (fun t => banned.contains t.raw)) then
             if grammar.isNone then
               enableInitializersExecution
               grammar := some (← importModules #[{module := `Init}] {} (loadExts := true))
-            spans ← constructors ctx (grammar.getD env)
+            spans ← nameSpans ctx (grammar.getD env)
           pure (inspect ctx ts spans)
     stdout.putStrLn (toJson result).compress
     stdout.flush

@@ -70,7 +70,7 @@ affinity() { python3 -IB -c 'import os; print(",".join(map(str, sorted(os.sched_
 if ! { [[ ${UVH_PINNED:-} == "$CORES" && ${UVH_REEXEC:-} == 1 && $(affinity) == "$CORES" ]] && clean_env; }; then
   [[ ${UVH_REEXEC:-} != 1 || ${UVH_PINNED:-} != "$CORES" ]] || die "clean pinned re-exec did not take effect"
   exec taskset -c "$CORES" env -i UVH_PINNED="$CORES" UVH_REEXEC=1 HOME="$HOME" USER="${USER:-}" \
-    PATH="$HOME/.cargo/bin:$HOME/.elan/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 \
+    PATH="$HOME/.cargo/bin:${ELAN_HOME:-$HOME/.elan}/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 \
     ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} ${ELAN_HOME:+ELAN_HOME="$ELAN_HOME"} ${TMPDIR:+TMPDIR="$TMPDIR"} LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 \
     PYTHONDONTWRITEBYTECODE=1 CARGO_TERM_COLOR=never "$BASH" "${BASH_SOURCE[0]}" "${ARGS[@]}"
 fi

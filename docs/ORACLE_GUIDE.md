@@ -85,7 +85,9 @@ specification (`registry/SPEC_PIN.json`, `up-spec-lean4` `695061f8…`) over one
   sources (`inputs.sources`); Council reads those bytes.
 * The harness does not know the intended inventory of operations, branches, boundaries or mutants
   (README NG-07).
-* No kernel sweep runs on the oracle executable: it yields observations, not proofs. Custom axioms are
-  banned by token, and a `check-proofs`-style sweep would reject the `partial def` loop (README NG-16).
+* `UvhSweep` checks built declarations before either runner executes (README NG-16). A failed sweep
+  stops both runners. A `partial def` driver must be a non-private top-level `loop` or `uvhLoop` in
+  the executable root with a matching compiler-generated partial companion of the same type and
+  module. The sweep does not prove the IO loop's behavior or that observations implement the spec.
 
 Hash agreement does not authenticate who wrote the Lean oracle; the Council reviews its meaning.

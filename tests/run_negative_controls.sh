@@ -3538,6 +3538,66 @@ does not check commit-message width and Conventional Commit style
 The oracle kernel sweep checks built declarations before runner execution
 TXT
 verdict "R7-X1 no stale claim is left in the harness text, and README discloses all 16 Model 2 non-goals"
+# --- v1.0.1 R5 ---
+# Check the exact hit line and reason. A declaration or call on the preceding line must stay clean.
+r5hygiene() {
+  local label=$1; shift
+  py "$@" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+line, reason, *cases = sys.argv[2:]
+assert cases
+for src, hits in zip(cases, U.lean_hits_batch(cases), strict=True):
+    if line == "0":
+        assert hits == [], (src, hits)
+    else:
+        assert len(hits) == 1 and hits[0].startswith(line + ": ") and hits[0].endswith(f"({reason})"), (src, hits)
+PY
+  verdict "$label"
+}
+r5hygiene "V101-R5-L1 admit declarations and modifiers" 0 '' \
+  'def admit (x : Nat) : Nat := x' 'private def admit := 1' 'protected def admit := 1' \
+  'abbrev admit := 1' 'theorem admit : True := trivial' 'noncomputable def admit := 1' 'def Foo.admit := 1'
+r5hygiene "V101-R5-L2 admit in ordinary terms" 0 '' \
+  $'def admit (x : Nat) : Nat := x\ndef run := admit 1' 'def f := admit' 'def f := (admit 1)' \
+  'def f (b : Bool) := if b then admit 1 else 2' 'def f (b : Bool) := match b with | true => admit 1 | false => 0'
+# StreamerOracle.admit and the row dispatch from up-streamer-rust d459baa4, with a minimal body.
+r5hygiene "V101-R5-L3 Streamer route admission and dispatch" 0 '' \
+  $'def admit (a : Array Nat) : String := ""\ndef row (op : String) (a : Array Nat) : String :=\n  match op with\n  | "admit" => admit a\n  | _ => ""'
+ban='`admit` is banned'
+r5hygiene "V101-R5-L4 bare and parenthesized admit tactics" 1 "$ban" \
+  'def admit : Nat := by admit' 'def callAdmit := admit (by admit)' \
+  'by admit' 'example : False := by admit' 'example : False := by (admit)' 'def f := (by admit : Nat)'
+r5hygiene "V101-R5-L5 admit after tactic bullets" 2 "$ban" \
+  $'example : False := by\n  . admit' $'example : False := by\n  · admit'
+r5hygiene "V101-R5-L6 admit after tactic combinators" 1 "$ban" \
+  'example : True := by constructor <;> admit' 'example : True := by rfl; admit' \
+  'example : False := by first | rfl | admit' 'example : False := by try admit' \
+  'example (x : Nat) : x = 0 := by cases x with | zero => rfl | succ => admit'
+r5hygiene "V101-R5-L7 unknown tactic recovery keeps admit banned" 2 "$ban" \
+  $'example : False := by unknown_custom_tactic\n  admit'
+r5hygiene "V101-R5-L8 a clean name cannot mask an embedded admit tactic" 2 "$ban" \
+  $'def admit : Nat :=\n  by admit' $'def admit :=\n  by admit' $'def callAdmit := admit\n  (by admit)'
+r5hygiene "V101-R5-L9 arithmetic with native" 0 '' 'def total (emulated native : Nat) := emulated + native'
+r5hygiene "V101-R5-L10 adjacent native option" 1 '`+native` is banned' 'example : True := by decide +native'
+r5hygiene "V101-R5-L11 attribute string data" 0 '' '@[doc "a.extern.b"] def f := 1' '@[doc r#"a.extern.b"#] def f := 1'
+r5hygiene "V101-R5-L12 extern attribute" 1 'attribute `extern` is banned' '@[extern "x"] def f := 1'
+r5hygiene "V101-R5-L13 export attribute" 1 'attribute `export` is banned' '@[export foo] def f := 1'
+
+# Run the real clean re-exec up to output handling with two competing Lake proxies.
+sed '/^# Check the raw path/,$d' "$B/verify_slice.sh" > r5-launch
+echo 'command -v lake' >> r5-launch
+for home in "$SCRATCH/r5-home/.elan" "$SCRATCH/r5-elan"; do
+  mkdir -p "$home/bin" && cp /bin/true "$home/bin/lake" || flunk "Lake fixture"
+done
+for custom in "$SCRATCH/r5-elan" ""; do
+  lake=$(HOME="$SCRATCH/r5-home" ELAN_HOME="$custom" bash r5-launch --cores "$PAIR" \
+    --repo-root . --slice-manifest test.json --out unused) || flunk "re-exec"
+  [[ $lake == "${custom:-$SCRATCH/r5-home/.elan}/bin/lake" ]] || flunk "unexpected Lake path $lake"
+done
+verdict "V101-R5-P1 clean launcher resolves Lake under custom and default ELAN_HOME"
+
 if [[ -n ${UVH_ARCHIVE:-} ]]; then
   # Keep case evidence, never the crates, toolchains or build trees.
   [[ $UVH_ARCHIVE == /* && ! -e $UVH_ARCHIVE && ! -L $UVH_ARCHIVE ]] &&
