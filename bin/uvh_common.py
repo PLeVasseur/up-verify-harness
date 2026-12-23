@@ -52,8 +52,11 @@ def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False, cargo
     named target."""
     root = Path(root)
     h = hashlib.sha256()
+    def walk_error(exc):
+        raise exc
+
     files = []
-    for cur, dirs, names in os.walk(root, followlinks=False):
+    for cur, dirs, names in os.walk(root, followlinks=False, onerror=walk_error):
         rel_cur = Path(cur).relative_to(root)
         for n in sorted(dirs):
             rel = rel_cur / n
@@ -909,186 +912,262 @@ def lean_build_eval(text: str) -> list:
     return hits
 
 
-# Statement-level bans for hand-written Lean, shared by check-proofs (hygiene) and check-oracle. They are
-# matched on the tokens of lean_tokens(), at any position. All are reserved words, which Lean reads as a
-# plain name in the few places lean_statement_hits() excuses.
-STATEMENT_BANS = frozenset("""axiom opaque unsafe elab elab_rules macro macro_rules syntax initialize
-    builtin_initialize run_cmd run_elab run_meta run_tac declare_syntax_cat sorry admit native_decide""".split())
-# Attributes that swap or export a declaration's compiled code, or run code at initialisation.
-ATTRIBUTE_BANS = frozenset({"extern", "implemented_by", "csimp", "init", "builtin_init", "export"})
-# Lean 4.36.0 identifier characters (Init/Meta/Defs.lean: isIdFirst, isIdRest).
-_LETTERLIKE = ("\u03b1-\u03ba\u03bc-\u03c9\u0391-\u039f\u03a1\u03a2\u03a4-\u03a9\u03ca-\u03fb\u1f00-\u1ffe\u2100-\u214f"
-               "\U0001d49c-\U0001d59f\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u017f")
-_ID_PART = rf"(?:[A-Za-z_{_LETTERLIKE}][A-Za-z0-9_'!?{_LETTERLIKE}\u2080-\u2089\u2090-\u209c\u1d62-\u1d6a\u2c7c]*|\u00ab[^\u00bb]*\u00bb)"
-_WORD = re.compile(rf"{_ID_PART}(?:\.{_ID_PART})*")
-_NUMBER = re.compile(r"0[xX][0-9a-fA-F_]*|0[bB][01_]*|0[oO][0-7_]*|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?")
-_CHAR = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'])'", re.S)
-_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
-_RAW_STRING = re.compile(r'r(#*)"')
-_INTERPOLATED = re.compile(r'(?:[^"\\{]|\\.)*(["{])', re.S)
-# Words whose string argument is an interpolatedStr(term): the `{...}` parts of it are code.
-_INTERPOLATES = re.compile(r"(?:s|m|f|v|panic|println)!|throwError|dbg_trace|log(?:Info|Warning|Error)")
-
-
-def _skip_comment(text: str, i: int) -> int:
-    """End of the block comment that opens at offset i, or -1. As in Lean, the character after `/-` never
-    closes or nests (`/-/` is no complete comment and `/-/-/` is one), and later `/-` nest."""
-    depth, i = 1, i + 3
-    while i < len(text):
-        two = text[i:i + 2]
-        depth += (two == "/-") - (two == "-/")
-        i += 2 if two in ("/-", "-/") else 1
-        if not depth:
-            return i
-    return -1
-
-
-def lean_tokens(text: str):
-    """(tokens, problem) of a Lean source in one left-to-right pass, as Lean 4.36.0 reads it: `--` comments,
-    nested `/- -/` comments (doc comments too), strings with escapes, raw strings, interpolated strings
-    (their `{...}` parts are code), character literals, names, numbers. A token is (offset, text): a
-    whole dotted name, one punctuation character, or `""` for a literal. An unterminated comment,
-    string or `\u00ab` name is a problem (fail closed) and ends the pass."""
-    toks, i, n = [], 0, len(text)
-    braces = []  # one open-brace count per enclosing `{...}` of an interpolated string
-    while i < n:
-        c, two, end, body = text[i], text[i:i + 2], None, None
-        if c.isspace():
-            i += 1
-            continue
-        if two == "--":
-            i = text.find("\n", i)
-            if i < 0:
-                break
-            continue
-        if two == "/-":
-            end = _skip_comment(text, i)
-            if end < 0:
-                return toks, (i, "unterminated block comment")
-            i = end
-            continue
-        if c == "}" and braces and not braces[-1]:  # back into the literal part of the string
-            braces.pop()
-            body = i + 1
-        elif c == '"' and toks and _INTERPOLATES.fullmatch(toks[-1][1]):
-            body = i + 1
-        if body is not None:
-            m = _INTERPOLATED.match(text, body)
-            if not m:
-                return toks, (i, "unterminated interpolated string")
-            if m.group(1) == "{":
-                braces.append(0)
-            toks.append((i, ""))
-            i = m.end()
-            continue
-        if c == '"':
-            m = _STRING.match(text, i)
-            end = m.end() if m else -1
-        elif m := _RAW_STRING.match(text, i):
-            close = text.find('"' + m.group(1), m.end())
-            end = close + 1 + len(m.group(1)) if close >= 0 else -1
-        elif m := _CHAR.match(text, i):
-            end = m.end()
-        if end is not None:
-            if end < 0:
-                return toks, (i, "unterminated string literal")
-            toks.append((i, ""))
-            i = end
-            continue
-        if c == "\u00ab" and "\u00bb" not in text[i:]:
-            return toks, (i, "unterminated \u00ab name")
-        if braces:
-            braces[-1] += (c == "{") - (c == "}")
-        m = _WORD.match(text, i) or _NUMBER.match(text, i)
-        end = m.end() if m else i + 1
-        toks.append((i, text[i:end]))
-        i = end
-    return (toks, None) if not braces else (toks, (n, "unterminated interpolated string"))
-
-
-def _constructor_names(text, toks):
-    """Token indices in the rawIdent slot of inductive constructors (Lean.Parser.Command.ctor).
-    A bar in a term or a tactic does not introduce a name. Track the declaration header, optional
-    separator, constructor names, balanced binders and result types. Stop at the next command."""
-    names = set()
-    for start, (_, keyword) in enumerate(toks):
-        if keyword not in ("inductive", "coinductive") or start + 1 >= len(toks):
-            continue
-        if not _WORD.fullmatch(toks[start + 1][1]):
-            continue
-        i, header, depth, in_type = start + 2, True, 0, False
-        while i < len(toks):
-            at, token = toks[i]
-            i += 1
-            if token in ("(", "[", "{", "⦃"):
-                depth += 1
-            elif depth:
-                depth -= token in (")", "]", "}", "⦄")
-            elif token == "|":
-                if i < len(toks) and toks[i][1] in ("private", "protected"):
-                    i += 1
-                if i == len(toks) or not _WORD.fullmatch(toks[i][1]) or "\n" in text[at:toks[i][0]]:
-                    break
-                names.add(i)
-                i, header, in_type = i + 1, False, False
-            elif header and token == "where":
-                header, in_type = False, False
-            elif header and token == "." and i < len(toks) and toks[i][1] == "{":
-                continue  # explicit universe parameters
-            elif token == ":":
-                if header and i < len(toks) and toks[i][1] == "=":
-                    i, header, in_type = i + 1, False, False
-                else:
-                    in_type = True
-            elif not in_type or token in ("#", "def", "theorem", "example", "abbrev", "instance", "end",
-                                          "inductive", "deriving", "with", "by", "match", "notation", "="):
-                break
-    return names
+def lean_hits_batch(texts: list[str]) -> list[list[str]]:
+    """One pinned, offline lexer per batch. A JSON string per line keeps source data inert."""
+    if not texts:
+        return []
+    pin = toolchain_pins()["lean"]
+    home = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
+    lean = (home / "toolchains" / pin["toolchain"].replace("/", "--").replace(":", "---") / "bin/lean").absolute()
+    env = base_env()
+    try:
+        if not lean.is_file():
+            raise ValueError(f"missing pinned compiler {lean}")
+        rc, version = run([lean, "--version"], cwd=HARNESS, env=env, timeout=10)
+        if rc or not version.startswith(f"Lean (version {pin['version']},"):
+            raise ValueError(f"unexpected Lean version: {version[:200]}")
+        proc = subprocess.run([lean, "--run", HARNESS / "bin/uvh_lean_hygiene.lean", "--stdio"],
+                              cwd=HARNESS, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
+                              input="".join(json.dumps(t, ensure_ascii=False) + "\n" for t in texts))
+        frames = proc.stdout.splitlines()
+        if proc.returncode or len(frames) != len(texts):
+            raise ValueError(f"helper exit {proc.returncode}, {len(frames)} replies: {(proc.stderr or proc.stdout)[:200]}")
+        results = []
+        for text, frame in zip(texts, frames):
+            hits, lines, records = {}, text.split("\n"), json.loads(frame)
+            if not isinstance(records, list):
+                raise ValueError("bad hygiene response")
+            for n, why in records:
+                if not isinstance(n, int) or not 1 <= n <= len(lines) or not isinstance(why, str):
+                    raise ValueError("bad hygiene hit")
+                hits.setdefault(n, f"{n}: {' '.join(lines[n - 1].split())[:90]} ({why})")
+            results.append(list(hits.values()))
+        return results
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+        return [[f"Lean hygiene failed closed: {exc}"] for _ in texts]
 
 
 def lean_statement_hits(text: str) -> list:
-    """Statement-level bans in a hand-written Lean source, as ["<line>: <code> (<reason>)"] ([]: none), on
-    the tokens of lean_tokens(), so no comment or string hides or fakes one: a STATEMENT_BANS word at
-    any position, `debug.skipKernelTC`, `import Lean`, `#eval` / `#guard...`, and an ATTRIBUTE_BANS name
-    anywhere in an `@[...]` or `attribute [...]` list. A word is excused only where Lean reads a plain
-    name: after a backquote, in a projection or in a constructor such as `| opaque (r : R)`.
-    A standalone ASCII dot can focus a tactic even without a space after it."""
-    toks, problem = lean_tokens(text)
-    constructors = _constructor_names(text, toks)
-    lines, hits = text.split("\n"), {}
+    return lean_hits_batch([text])[0]
 
-    def hit(at: int, why: str) -> None:
-        n = text.count("\n", 0, at) + 1
-        hits.setdefault(n, f"{n}: {' '.join(lines[n - 1].split())[:90]} ({why})")
 
-    word = lambda k: toks[k][1].replace("\u00ab", "").replace("\u00bb", "") if k < len(toks) else ""  # noqa: E731
-    for k, (at, tok) in enumerate(toks):
-        if tok in STATEMENT_BANS:
-            before = text[max(at - 2, 0):at]
-            # Dotted identifiers are already one token. A tactic after a separate dot
-            # needs a closing receiver delimiter to be a field projection.
-            if before.endswith("`") or (before.endswith(".") and before != ".." and
-                    (tok not in ("sorry", "admit", "native_decide") or before.startswith((")", "]", "}", "»")))):
-                continue
-            if k in constructors:
-                continue
-            hit(at, f"`{tok}` is banned")
-        elif word(k) == "debug.skipKernelTC":
-            hit(at, "`debug.skipKernelTC` is banned")
-        elif tok == "import" and word(k + 1 + (word(k + 1) == "all")).split(".", 1)[0] == "Lean":
-            hit(at, "`import Lean` is banned")
-        elif tok == "#" and re.match(r"eval|guard", word(k + 1)):
-            hit(at, f"`#{word(k + 1)}` is banned")
-        elif tok in ("@", "attribute") and word(k + 1) == "[":
-            depth, j = 1, k + 2
-            while j < len(toks) and depth:  # an unclosed list runs to the end
-                depth += (toks[j][1] == "[") - (toks[j][1] == "]")
-                if bad := ATTRIBUTE_BANS & set(word(j).split(".")):
-                    hit(toks[j][0], f"attribute `{min(bad)}` is banned")
-                j += 1
-    if problem:
-        hit(min(problem[0], len(text)), f"{problem[1]} (fail closed)")
-    return [hits[n] for n in sorted(hits)]
+def lean_file_hits(root: Path, files: list[Path]) -> list[str]:
+    hits, paths, texts = [], [], []
+    for f in files:
+        try:
+            if raw_path_has_symlink(f) or not f.is_file():
+                raise ValueError("symlink or not a regular Lean file")
+            texts.append(read_lean(f))
+            paths.append(f.relative_to(root))
+        except (OSError, ValueError) as exc:
+            hits.append(f"{f}: {exc}")
+    for path, result in zip(paths, lean_hits_batch(texts)):
+        hits.extend(f"{path}:{h}" for h in result)
+    return hits
+
+
+SWEEP = r"""import Lean
+-- up-verify-harness shared proof and oracle kernel sweep (generated; runs out of process, imports only Lean).
+open Lean
+
+def roots : Array Name := #[{roots}]
+def oracle : Bool := {oracle}
+def localPrefixes : List Name := [{locals}]
+def specPrefix : Name := `UPProtocol.Spec
+def genPrefix : Name := `{gen}
+def verifiedSpec : List Name := [{verified}]
+def allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
+def obligations : List (Name × Name × Name × Name) := [{obligations}]
+
+def fail (msg : String) : IO α := throw (IO.userError msg)
+def isLocalMod (m : Name) : Bool := localPrefixes.any (·.isPrefixOf m)
+
+def constDeps (ci : ConstantInfo) : Array Name :=
+  match ci with
+  | .defnInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
+  | .thmInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
+  | .opaqueInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
+  | .inductInfo v => v.type.getUsedConstants ++ v.ctors.toArray
+  | ci => ci.type.getUsedConstants
+
+/-- Unfold the head of `e` through definitions/abbreviations (not `Not`/`Ne`) and `let`. `none` when
+a definition or `let` still heads the term after `fuel` steps: never a silent partial answer. -/
+partial def unfoldHead (env : Environment) (e : Expr) (fuel : Nat := 512) : Option Expr :=
+  let e := e.consumeMData.headBeta
+  let step (e : Expr) : Option Expr := match fuel with
+    | 0 => none
+    | fuel + 1 => unfoldHead env e fuel
+  match e.getAppFn with
+  | .letE _ _ v b _ => step ((b.instantiate1 v).beta e.getAppArgs)
+  | .mdata _ f => step (f.beta e.getAppArgs)
+  | .const c us =>
+    if c == ``Not || c == ``Ne then some e else
+    match env.find? c with
+    | some (.defnInfo v) => step ((v.value.instantiateLevelParams v.levelParams us).beta e.getAppArgs)
+    | _ => some e
+  | _ => some e
+
+/-- Leading binders after unfolding at every step (loose bound variables are left in place). -/
+partial def binders (env : Environment) (e : Expr) : Option Nat :=
+  match unfoldHead env e with
+  | some (.forallE _ _ b _) => (binders env b).map (· + 1)
+  | some _ => some 0
+  | none => none
+
+/-- What a statement concludes, below its binders, after unfolding at every step. -/
+partial def conclusion (env : Environment) (e : Expr) : Option Expr :=
+  match unfoldHead env e with
+  | some (.forallE _ _ b _) => conclusion env b
+  | r => r
+
+/-- `True`, `a = a`, `a <-> a`, `HEq a a`, or a conjunction of such. The two sides are compared
+syntactically, not up to definitional equality: a theorem proved by `rfl` is definitionally
+reflexive and may still state something. -/
+partial def vacuous (env : Environment) (e : Expr) : Bool :=
+  let side (e : Expr) : Bool := match conclusion env e with
+    | some c => vacuous env c
+    | none => true
+  e.isConstOf ``True ||
+  (e.isAppOfArity ``Eq 3 && e.appFn!.appArg! == e.appArg!) ||
+  (e.isAppOfArity ``Iff 2 && e.appFn!.appArg! == e.appArg!) ||
+  (e.isAppOfArity ``HEq 4 && e.appFn!.appFn!.appArg! == e.appArg!) ||
+  (e.isAppOfArity ``And 2 && side e.appFn!.appArg! && side e.appArg!)
+
+-- In an executable, only the actual loop/uvhLoop pair in the root module may be partial.
+def driverPair (env : Environment) (n : Name) : Bool := Id.run do
+  unless oracle && (n == `loop || n == `uvhLoop) do return false
+  let aux := Compiler.mkUnsafeRecName n
+  let some (.opaqueInfo decl) := env.find? n | return false
+  let some (.defnInfo impl) := env.find? aux | return false
+  let idx := env.getModuleIdx? roots[0]!
+  return idx.isSome && env.getModuleIdxFor? n == idx && env.getModuleIdxFor? aux == idx &&
+    impl.safety == .partial && impl.type == decl.type
+
+def badKind (env : Environment) (n : Name) (ci : ConstantInfo) : Option String :=
+  match ci with
+  | .axiomInfo _ => some "axiom declaration"
+  | .opaqueInfo _ => if driverPair env n then none else some "opaque declaration"
+  | .defnInfo v =>
+    -- Only Lean's own compiler auxiliaries `<decl>._impl` / `<decl>._unsafe_rec` are exempt (code
+    -- generation only; the kernel forbids safe declarations from referencing unsafe constants).
+    if !oracle then
+      if v.safety == .safe || (match n with | .str _ s => s == "_impl" || s == "_unsafe_rec" | _ => false) then none
+      else some "unsafe/partial definition"
+    else
+      let p := n.getPrefix
+      let same := env.getModuleIdxFor? p == env.getModuleIdxFor? n
+      let impl := n == p.str "_impl" && (isCtorIdxCore? env p).isSome &&
+        Compiler.getImplementedBy? env p == some n
+      let recAux := Compiler.isUnsafeRecName? n == some p && ci.isPartial &&
+        (driverPair env p || (env.find? p).any fun c => c.isDefinition && !c.isUnsafe && !c.isPartial)
+      if v.safety == .safe || (same && (impl || recAux)) then none
+      else some "unsafe/partial definition"
+  | _ => none
+
+def checkObligation (env : Environment) (modOf : Name → Name) (thm fn spec wit : Name) : String :=
+  match env.find? thm with
+  | some (.thmInfo t) =>
+    let refs := t.type.getUsedConstants
+    let anchors := refs.filter fun c => specPrefix.isPrefixOf (modOf c)
+    let fnOk := match env.find? fn with
+      | some (.defnInfo _) => modOf fn == genPrefix.str "Funs"
+      | _ => false
+    let n? := binders env t.type
+    let c? := conclusion env t.type
+    let n := n?.getD 0
+    let why : List String :=
+      (if fnOk then [] else [s!"function {{fn}} is not a definition in the byte-verified {{genPrefix}}.Funs module ({{modOf fn}})"]) ++
+      (if refs.contains fn then [] else [s!"statement does not mention {{fn}}"]) ++
+      (if spec == .anonymous then [s!"no declared spec anchor (candidates {{anchors.toList}})"]
+       else if spec == fn then ["function and spec anchor are the same constant"]
+       else if !(specPrefix.isPrefixOf (modOf spec) && verifiedSpec.contains (modOf spec)) then
+         [s!"spec {{spec}} is not declared in a blob-verified UPProtocol.Spec module ({{modOf spec}})"]
+       else if !refs.contains spec then [s!"statement does not mention spec {{spec}}"] else []) ++
+      (if n?.isNone || c?.isNone then ["unfolding depth exceeded in the statement"] else []) ++
+      (if c?.any (vacuous env) then ["vacuous conclusion (a = a / a <-> a / True, or a conjunction of such)"] else []) ++
+      (match env.find? wit with
+       | some (.thmInfo w) =>
+         (match binders env w.type with
+          | some 0 => []
+          | some _ => ["witness is not closed (its unfolded type has binders)"]
+          | none => ["unfolding depth exceeded in the witness type"]) ++
+         (if w.value.consumeMData.getAppFn.isConstOf thm && w.value.consumeMData.getAppNumArgs ≥ n then []
+          else [s!"witness proof is not the obligation applied to {{n}} concrete argument(s)"])
+       | _ => [s!"no concrete witness {{wit}}"])
+    if why.isEmpty then s!"A01\tPASS\t{{thm}}\tspec={{spec}} binders={{n}}"
+    else s!"A01\tFAIL\t{{thm}}\t{{", ".intercalate why}}"
+  | _ => s!"A01\tFAIL\t{{thm}}\tobligation theorem missing"
+
+def main : IO UInt32 := do
+  let some bin := (← IO.appPath).parent | fail "no lean binary directory"
+  let some sysroot := bin.parent | fail "no lean sysroot"
+  initSearchPath sysroot
+  let env ← importModules (roots.map fun r => {{ module := r }}) {{}} (trustLevel := 0) (loadExts := false)
+  let env := env.setExporting false
+  let modOf (c : Name) : Name :=
+    match env.getModuleIdxFor? c with
+    | some i => env.header.moduleNames[i.toNat]!
+    | none => .anonymous
+  let mut visited : Std.HashSet Name := {{}}
+  let mut checked := 0
+  let mut bad := 0
+  let mut seeds : Array (Name × Name) := #[]
+  for mod in env.header.moduleNames, data in env.header.moduleData do
+    if (`UPProtocol).isPrefixOf mod then
+      IO.println s!"MODULE\t{{mod}}"
+    if oracle && (`UPProtocol).isPrefixOf mod && !verifiedSpec.contains mod then
+      fail s!"unverified oracle module {{mod}}"
+    if isLocalMod mod || specPrefix.isPrefixOf mod || (oracle && (`UPProtocol).isPrefixOf mod) then
+      for n in data.constNames do
+        seeds := seeds.push (mod, n)
+  -- Every obligation theorem and witness is an explicit closure root, wherever it is declared.
+  for (thm, _, _, wit) in obligations do
+    for c in [thm, wit] do
+      if (env.find? c).isSome then seeds := seeds.push (modOf c, c)
+  if oracle && (seeds.isEmpty || !env.header.moduleNames.any (fun m => verifiedSpec.contains m)) then
+    fail "empty oracle sweep or no verified spec module"
+  for (mod, n) in seeds do
+    let some ci := env.find? n | fail s!"unresolved {{n}}"
+    checked := checked + 1
+    if let some k := badKind env n ci then
+      IO.println s!"BAD\t{{k}}\t{{mod}}\t{{n}}"
+      bad := bad + 1
+    let mut stack : Array Name := #[n]
+    while _h : stack.size > 0 do
+      let c := stack.back!
+      stack := stack.pop
+      if visited.contains c then continue
+      visited := visited.insert c
+      let some cci := env.find? c | fail s!"unresolved dependency {{c}}"
+      if let .axiomInfo _ := cci then
+        unless allowed.contains c do
+          IO.println s!"BAD\tdisallowed axiom {{c}}\t{{mod}}\t{{n}}"
+          bad := bad + 1
+      stack := stack ++ constDeps cci
+  for (thm, fn, spec, wit) in obligations do
+    IO.println (checkObligation env modOf thm fn spec wit)
+  IO.println s!"SWEEP\tconstants={{checked}}\tclosure={{visited.size}}\tbad={{bad}}"
+  return 0
+"""
+
+
+def kernel_sweep(rc, work, pdir, lake, log, roots, prefixes, verified, *, gen=None, rows=()):
+    """Import built modules without extensions, sharing the same trust and axiom policy."""
+    names = lambda ms: ", ".join("`" + m for m in ms)  # noqa: E731
+    driver = SWEEP.format(
+        oracle="true" if gen is None else "false", roots=names(roots), locals=names(prefixes),
+        gen=gen or "NoGeneratedModule", verified=names(sorted(verified)),
+        obligations=", ".join(f"(`{o['theorem']}, `{o['function']}, " + (f"`{o['spec']}" if o.get("spec") else "Name.anonymous")
+                              + f", `{o['witness']})" for o in rows))
+    path = work / "UvhSweep.lean"
+    path.write_text(driver, encoding="utf-8")
+    r, out = run([*lake, "env", "lean", "--run", path], cwd=pdir, env=base_env(), log=log, timeout=3600)
+    (work / "sweep.txt").write_text(out, encoding="utf-8")
+    bad = [x for x in out.splitlines() if x.startswith("BAD\t")]
+    summ = next((x for x in out.splitlines() if x.startswith("SWEEP\t")), None)
+    rc.check("kernel.axiom_opaque_unsafe_sweep", r == 0 and summ is not None and not bad,
+             (summ or out.strip()[-300:]) + "; " + "; ".join(bad[:8]))
+    return out
 
 
 def has_workspace_inheritance(doc) -> bool:
@@ -1384,11 +1463,19 @@ class Receipt:
     def failed(self) -> list:
         return [c["id"] for c in self.data["checks"] if c["status"] == "FAIL"]
 
-    def finish(self, partial: bool = False, **extra) -> int:
-        """PASS needs at least one PASS check and no FAIL. A focused (--only) run is never a PASS: it is
+    def finish(self, partial: bool = False, required_checks=(), **extra) -> int:
+        """PASS needs all mandatory check IDs to pass and no FAIL. A focused (--only) run is never a PASS: it is
         PARTIAL and exits 3, so no orchestrator can take it for a complete gate."""
         self.data.update(extra)
-        passed = any(c["status"] == "PASS" for c in self.data["checks"])
+        passed = {c["id"] for c in self.data["checks"] if c["status"] == "PASS"}
+        if not partial:
+            needed = sorted(set(required_checks or ()))
+            self.data["required_checks"] = needed
+            absent = [k for k in needed if k not in passed]
+            if not needed or absent:
+                self.check("receipt.required_checks", False, f"empty inventory or missing PASS checks: {absent}")
+        if (self.failed or partial) and "HOST_VERIFICATION_PASS" in self.data:
+            self.data["HOST_VERIFICATION_PASS"] = False
         self.data["verdict"] = "FAIL" if self.failed or not passed else ("PARTIAL" if partial else "PASS")
         self.data["failed_checks"] = self.failed
         self.data["seconds"] = round(time.time() - self.started, 3)
@@ -1472,7 +1559,7 @@ def tool_record(tool, manager=None, cwd=None) -> dict:
 
 
 def base_env(**extra) -> dict:
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "RUSTUP_HOME", "CARGO_HOME", "TMPDIR",
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "RUSTUP_HOME", "ELAN_HOME", "CARGO_HOME", "TMPDIR",
                                       "LEAN_NUM_THREADS", "CARGO_BUILD_JOBS", "RAYON_NUM_THREADS")
            if k in os.environ}
     env.update({"LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "CARGO_TERM_COLOR": "never", "CARGO_INCREMENTAL": "0"})

@@ -819,7 +819,7 @@ fn num(mut n: u32) {
 extern "C" fn uvh_main() -> ! {
     let (mut pass, mut fail) = (0u32, 0u32);
     super::smoke::uvh_smoke(&mut |name: &'static str, ok: bool| {
-        if ok { pass += 1 } else { fail += 1; put(b"UVH_SMOKE_FAIL "); put(name.as_bytes()); put(b"\n"); }
+        if ok { pass = pass.saturating_add(1) } else { fail = fail.saturating_add(1); put(b"UVH_SMOKE_FAIL "); put(name.as_bytes()); put(b"\n"); }
     });
     put(b"UVH_SMOKE target=__TARGET__ passed="); num(pass); put(b" failed="); num(fail);
     put(b" evidence=QEMU_EMULATED_ONLY\n");
@@ -981,8 +981,14 @@ def cmd_audit(a) -> int:
                         log=log, env=BUILD_ENV)
         if not rc_.check(f"{triple}.build_rlib", rc == 0, out.strip()[-600:]):
             continue
-        U.run(["ar", "x", str(rlib)], cwd=tdir / "obj")
+        listed, members = U.run(["ar", "t", rlib], log=log)
+        extracted, error = U.run(["ar", "x", rlib], cwd=tdir / "obj", log=log)
         objs = sorted((tdir / "obj").glob("*.o"))
+        expected = sorted(n for n in members.splitlines() if n.endswith(".o"))
+        if listed or extracted or not expected or [o.name for o in objs] != expected:
+            rc_.check(f"{triple}.objects_zero_trap_zero_panic", False,
+                      f"ar t exit={listed}, ar x exit={extracted}, objects={len(objs)}/{len(expected)}; {error[-200:]}")
+            continue
         stats, v_obj = {}, []
         for o in objs:
             scan_file(o, False, tdir / "objects.dis", stats, v_obj)
@@ -1048,7 +1054,16 @@ def cmd_audit(a) -> int:
                                                "summary": m.group(0) if m else None,
                                                "smoke_image_sha256": U.sha256_file(smoke)}
     host_ok = not rc_.failed and bool(results)
-    return rc_.finish(targets=results, HOST_VERIFICATION_PASS=host_ok, PRODUCT_QUALIFICATION_PASS=False,
+    required = ["toolchain.rustc_pin", "toolchain.llvm_pin"]
+    for t in a.target:
+        required += [f"{t}.{k}" for k in ("build_rlib", "objects_zero_trap_zero_panic", "link_audit_image",
+                     "linked_image_zero_trap_zero_panic", "linked_image_undefined_symbols", "stack_sizes_section",
+                     "call_graph_no_recursion")]
+        if t in TARGETS and TARGETS[t][1] == "bare":
+            required.append(t + (".stack_budget" if a.stack_budget is not None else ".stack_bounded"))
+        if a.qemu and t in TARGETS and TARGETS[t][-1] is not None:
+            required += ["toolchain.qemu_pin", f"{t}.link_smoke_image", f"{t}.qemu_smoke"]
+    return rc_.finish(required_checks=required, targets=results, HOST_VERIFICATION_PASS=host_ok, PRODUCT_QUALIFICATION_PASS=False,
                       qualification_blockers=["unqualified rustc (Ferrocene 26.11.0 qualification PENDING)",
                                               "no final ECU image / real silicon", "no hardware stack-budget evidence",
                                               "emulation is QEMU_EMULATED_ONLY", "no safety case"])
@@ -1058,13 +1073,16 @@ def cmd_scan(a) -> int:
     rc_ = U.Receipt("check-target-elf", a.receipt, files=a.files)
     for f in a.files:
         stats, v = {}, []
-        text = U.run([READELF, "-h", f])[1]
+        code, text = U.run([READELF, "-h", f])
+        if code:
+            rc_.check(f"scan.{Path(f).name}", False, f"{READELF} -h exit={code}: {text[-200:]}")
+            continue
         linked = "REL (Relocatable" not in text
         arch, *_ = scan_file(Path(f), linked, None, stats, v)
         rc_.check(f"scan.{Path(f).name}", not v and arch is not None and stats.get("instructions", 0) > 0,
                   f"arch={arch} linked={linked} rows={stats.get('instructions', 0)}; " +
                   "; ".join(f"{c}: {d}" for c, d in v[:12]), classes=sorted({c for c, _ in v}))
-    return rc_.finish(HOST_VERIFICATION_PASS=not rc_.failed, PRODUCT_QUALIFICATION_PASS=False)
+    return rc_.finish(required_checks=[f"scan.{Path(f).name}" for f in a.files], HOST_VERIFICATION_PASS=False)
 
 
 def cmd_scan_listing(a) -> int:
@@ -1084,7 +1102,7 @@ def cmd_scan_listing(a) -> int:
         worst, cycles, unknown, derived = stack_analysis(a.arch, sections, funcs, sizes, a.stack_root)
         rc_.check("stack_bound", not cycles and not unknown and worst is not None,
                   f"worst={worst} cycles={cycles} unknown={unknown} derived={derived}")
-    return rc_.finish(HOST_VERIFICATION_PASS=not rc_.failed, PRODUCT_QUALIFICATION_PASS=False)
+    return rc_.finish(required_checks=["scan_listing"], HOST_VERIFICATION_PASS=False)
 
 
 def main() -> int:

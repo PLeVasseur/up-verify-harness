@@ -203,10 +203,12 @@ def main() -> int:
     rc.check("layout.no_cargo_config_override", not configs,
              f"no .cargo/config or .cargo/config.toml at the repository root or in a safety workspace, because Cargo would "
              f"prefer it to the harness's CARGO_HOME: {configs}")
+    checks = ["profile.required_workspaces", "profile.no_foreign_workspaces",
+              "layout.no_undeclared_cargo_manifests", "layout.no_cargo_config_override"]
     if a.profile == "bootstrap-only" or not present:
         for cid in ("edition", "dependencies", "unsafe_policy"):
             rc.not_applicable(cid, "bootstrap-only: no Cargo workspace exists")
-        return rc.finish()
+        return rc.finish(required_checks=checks)
 
     metas, wt = {}, {}
     for w in sorted(present):
@@ -343,6 +345,10 @@ def main() -> int:
         by_id = {p["id"]: p["name"] for p in meta["packages"]}
         nodes = {n["id"]: n for n in resolve["nodes"]}
         core_ids = [i for i, n in by_id.items() if n == "up-core"]
+        if not core_ids:
+            rc.not_applicable(f"{w}.up-core.no_wire_dependency", "workspace does not resolve up-core")
+            continue
+        checks.append(f"{w}.up-core.no_wire_dependency")
         closure, stack = set(), list(core_ids)
         while stack:
             i = stack.pop()
@@ -371,7 +377,9 @@ def main() -> int:
     rc.check("up-core.single_resolved_identity", len(up_core_ids) == 1 if need_one else len(up_core_ids) <= 1,
              f"{len(up_core_ids)} distinct up-core (version, source/path) identities: {sorted(map(str, up_core_ids))}"
              + (" (up-rust requires exactly one)" if need_one else ""))
-    return rc.finish(workspaces=sorted(metas))
+    checks += [f"{w}.{k}" for w in present for k in ("separate_lockfile", "is_workspace_root",
+                                                     "cargo_metadata_locked_offline", "workspace_root", "has_members")]
+    return rc.finish(required_checks=[*checks, "up-core.single_resolved_identity"], workspaces=sorted(metas))
 
 
 if __name__ == "__main__":

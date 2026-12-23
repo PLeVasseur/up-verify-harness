@@ -40,7 +40,7 @@ The harness owns every step that decides credit:
             unconditional and lexer-free, comments and strings included), and no module of that
             closure outside UPProtocol has an axiom, opaque, unsafe, macro, elab or an
             extern/implemented_by/init attribute (uvh_common.lean_statement_hits, as in check-proofs;
-            `partial def` is fine). This proves origin and import, not that every observation is
+            the root loop also has to pass the kernel sweep). This proves origin and import, not that every observation is
             computed from a spec declaration: Council reads the runner. After `lake build` the spec files must still carry
             the pinned blob ids, or build.lean_runner fails.
 * gate      PASS only when every required check above ran and passed; an omitted, empty or
@@ -77,7 +77,7 @@ import uvh_common as U  # noqa: E402
 MASK = (1 << 64) - 1
 FLAGS = ["--edition", "2021", "-C", "opt-level=2", "-C", "overflow-checks=yes", "-C", "panic=abort"]
 REQUIRED = ("manifest.schema", "toolchain.rustc_pin", "toolchain.lean_pin", "spec.pinned_origin", "vectors.splitmix64_unique_ordered", "build.rust_runner",
-            "build.lean_runner", "a05.mutant_patch_applies_and_compiles", "provenance.distinct_harness_built_binaries",
+            "build.lean_runner", "kernel.axiom_opaque_unsafe_sweep", "a05.mutant_patch_applies_and_compiles", "provenance.distinct_harness_built_binaries",
             "runners.executed", "observations.complete_unique_ordered", "differential.rust_equals_lean",
             "coverage.required_branch_hits", "a05.mutant_divergence", "source.inputs_unchanged")
 SYSTEM_TOOLS = ("/bin/cat", "/usr/bin/cat", "/bin/sed", "/usr/bin/sed", "/usr/bin/tee", "/bin/echo", "/usr/bin/awk")
@@ -280,7 +280,11 @@ def import_closure(root: Path, mod: str) -> tuple[set, set, list]:
         if not f.is_file():
             missing.add(cur)
             continue
-        mods, problem = U.lean_header_imports(U.read_lean(f))  # no newline translation (lone CR)
+        try:
+            mods, problem = U.lean_header_imports(U.read_lean(f))  # no newline translation (lone CR)
+        except UnicodeDecodeError:
+            problems.append(f"{f.name}: invalid UTF-8")
+            continue
         if problem:
             problems.append(f"{f.relative_to(root)}: {problem}")
         todo += mods
@@ -288,14 +292,14 @@ def import_closure(root: Path, mod: str) -> tuple[set, set, list]:
 
 
 def exe_root(lean_dir: Path, exe: str):
-    """Root module of the manifest's `lean_exe`, read from its unique [[lean_exe]] table, else None."""
+    """Root module of the manifest's `lean_exe`, read from its unique lean_exe table, else None."""
     cfg = U.lake_toml(lean_dir)
     if cfg is None:
         return None
     exes = cfg.get("lean_exe", [])
-    hits = [e for e in (exes if isinstance(exes, list) else []) if isinstance(e, dict) and e.get("name") == exe]
+    hits = [e for e in U._entries(exes) if isinstance(e, dict) and e.get("name") == exe]
     root = hits[0].get("root", exe) if len(hits) == 1 else None
-    return root if isinstance(root, str) and root else None
+    return root if isinstance(root, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*", root) else None
 
 
 def spec_origin(rc, spec, lean_dir: Path, exe: str) -> dict:
@@ -310,14 +314,16 @@ def spec_origin(rc, spec, lean_dir: Path, exe: str) -> dict:
     requires = cfg is None or "require" in cfg or bool(mdoc.get("packages"))
     found, missing, lex = import_closure(lean_dir, root) if root else (set(), set(), [])
     redirects += lex
-    for mod in sorted(found):  # the runner's own modules; the pinned spec is bound by blob id
-        if mod.split(".")[0] != "UPProtocol":
-            rel = mod.replace(".", "/") + ".lean"
-            redirects += [f"{rel}:{h} (statement-level ban)" for h in U.lean_statement_hits(U.read_lean(lean_dir / rel))]
+    local = sorted(m for m in found if m.split(".")[0] != "UPProtocol")
+    files = [lean_dir / (mod.replace(".", "/") + ".lean") for mod in local]
+    redirects += [f"{h} (statement-level ban)" for h in U.lean_file_hits(lean_dir, files)]
     for f in sorted(lean_dir.rglob("*.lean")):  # build-time IO in any staged module Lake could elaborate
         rel = f.relative_to(lean_dir)
         if f.is_file() and rel.parts[0] not in ("UPProtocol", "UPProtocol.lean", ".lake"):
-            redirects += [f"{rel.as_posix()}: {h}" for h in U.lean_build_eval(U.read_lean(f))]
+            try:
+                redirects += [f"{rel.as_posix()}: {h}" for h in U.lean_build_eval(U.read_lean(f))]
+            except UnicodeDecodeError:
+                redirects.append(f"{rel}: invalid UTF-8")
     used = sorted(m for m in found | missing if m == "UPProtocol" or m.startswith("UPProtocol."))
     unverified = [m for m in used if m not in res["verified"]]
     ok = (res["head"] == res["pin"] and res["dirty"] is False and not res["bad"] and not requires
@@ -327,7 +333,7 @@ def spec_origin(rc, spec, lean_dir: Path, exe: str) -> dict:
              f"exe_root={root} imported={used} unverified={unverified} lake_require={requires} "
              f"redirects={redirects}; " + "; ".join(res["bad"][:6]),
              spec_pin=res["pin"], spec_modules=res["verified"])
-    return res
+    return {**res, "root": root, "local": local}
 
 
 def build_rust(rustc, crate_dir: Path, runner: Path, out: Path, log, deps=()) -> tuple[int, str]:
@@ -397,7 +403,7 @@ def main() -> int:
         st = {c["id"]: c["status"] for c in rc.data["checks"]}
         absent = [k for k in REQUIRED if st.get(k) != "PASS"]
         rc.check("g10.all_required_checks_passed", not absent, f"missing or not PASS: {absent}")
-        return rc.finish()
+        return rc.finish(required_checks=REQUIRED)
 
     probs = manifest_problems(m, base, root) if isinstance(m, dict) else [bad]
     if not rc.check("manifest.schema", not probs, "; ".join(probs) or str(mpath)):
@@ -471,7 +477,12 @@ def main() -> int:
                  "manifest, crate, deps, runner, mutant patch, Lean sources, vectors and both Rust binaries unchanged after the runs")
 
     bins = {"rust": rust_bin, "lean": lean_bin, "mutant": mut_bin}
-    if not all(b.is_file() for b in bins.values()):
+    exe = spec_res["root"]
+    if r2 == 0 and lean_bin.is_file() and exe in spec_res["local"] and kept:
+        U.kernel_sweep(rc, work, lean_dir, ["lake"], log, [exe], spec_res["local"], after["verified"])
+    else:
+        rc.check("kernel.axiom_opaque_unsafe_sweep", False, "no built local executable root with unchanged spec")
+    if rc.failed or not all(b.is_file() for b in bins.values()):
         unchanged()
         return done()
 

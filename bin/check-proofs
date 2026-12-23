@@ -105,164 +105,6 @@ SHADOW = {"ok", "fail", "div", "cont", "done", "lift", "loop", "massert", "panic
           "assertionFailure", "integerOverflow", "divisionByZero", "arrayOutOfBounds", "maximumSizeExceeded"}
 LEAN_TYPES = {"Result", "Option", "Array", "Slice", "Str", "Unit", "Bool"}
 KERNEL = {"mk", "rec", "casesOn", "recOn", "noConfusion", "noConfusionType", "ctorIdx", "below", "brecOn"}
-SWEEP = r"""import Lean
--- up-verify-harness check-proofs kernel sweep (generated; runs out of process, imports only Lean).
-open Lean
-
-def roots : Array Name := #[{roots}]
-def localPrefixes : List Name := [{locals}]
-def specPrefix : Name := `UPProtocol.Spec
-def genPrefix : Name := `{gen}
-def verifiedSpec : List Name := [{verified}]
-def allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
-def obligations : List (Name × Name × Name × Name) := [{obligations}]
-
-def fail (msg : String) : IO α := throw (IO.userError msg)
-def isLocalMod (m : Name) : Bool := localPrefixes.any (·.isPrefixOf m)
-
-def constDeps (ci : ConstantInfo) : Array Name :=
-  match ci with
-  | .defnInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
-  | .thmInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
-  | .opaqueInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
-  | .inductInfo v => v.type.getUsedConstants ++ v.ctors.toArray
-  | ci => ci.type.getUsedConstants
-
-/-- Unfold the head of `e` through definitions/abbreviations (not `Not`/`Ne`) and `let`. `none` when
-a definition or `let` still heads the term after `fuel` steps: never a silent partial answer. -/
-partial def unfoldHead (env : Environment) (e : Expr) (fuel : Nat := 512) : Option Expr :=
-  let e := e.consumeMData.headBeta
-  let step (e : Expr) : Option Expr := match fuel with
-    | 0 => none
-    | fuel + 1 => unfoldHead env e fuel
-  match e.getAppFn with
-  | .letE _ _ v b _ => step ((b.instantiate1 v).beta e.getAppArgs)
-  | .mdata _ f => step (f.beta e.getAppArgs)
-  | .const c us =>
-    if c == ``Not || c == ``Ne then some e else
-    match env.find? c with
-    | some (.defnInfo v) => step ((v.value.instantiateLevelParams v.levelParams us).beta e.getAppArgs)
-    | _ => some e
-  | _ => some e
-
-/-- Leading binders after unfolding at every step (loose bound variables are left in place). -/
-partial def binders (env : Environment) (e : Expr) : Option Nat :=
-  match unfoldHead env e with
-  | some (.forallE _ _ b _) => (binders env b).map (· + 1)
-  | some _ => some 0
-  | none => none
-
-/-- What a statement concludes, below its binders, after unfolding at every step. -/
-partial def conclusion (env : Environment) (e : Expr) : Option Expr :=
-  match unfoldHead env e with
-  | some (.forallE _ _ b _) => conclusion env b
-  | r => r
-
-/-- `True`, `a = a`, `a <-> a`, `HEq a a`, or a conjunction of such. The two sides are compared
-syntactically, not up to definitional equality: a theorem proved by `rfl` is definitionally
-reflexive and may still state something. -/
-partial def vacuous (env : Environment) (e : Expr) : Bool :=
-  let side (e : Expr) : Bool := match conclusion env e with
-    | some c => vacuous env c
-    | none => true
-  e.isConstOf ``True ||
-  (e.isAppOfArity ``Eq 3 && e.appFn!.appArg! == e.appArg!) ||
-  (e.isAppOfArity ``Iff 2 && e.appFn!.appArg! == e.appArg!) ||
-  (e.isAppOfArity ``HEq 4 && e.appFn!.appFn!.appArg! == e.appArg!) ||
-  (e.isAppOfArity ``And 2 && side e.appFn!.appArg! && side e.appArg!)
-
-def badKind (n : Name) (ci : ConstantInfo) : Option String :=
-  match ci with
-  | .axiomInfo _ => some "axiom declaration"
-  | .opaqueInfo _ => some "opaque declaration"
-  | .defnInfo v =>
-    -- Only Lean's own compiler auxiliaries `<decl>._impl` / `<decl>._unsafe_rec` are exempt (code
-    -- generation only; the kernel forbids safe declarations from referencing unsafe constants).
-    if v.safety == .safe || (match n with | .str _ s => s == "_impl" || s == "_unsafe_rec" | _ => false) then none
-    else some "unsafe/partial definition"
-  | _ => none
-
-def checkObligation (env : Environment) (modOf : Name → Name) (thm fn spec wit : Name) : String :=
-  match env.find? thm with
-  | some (.thmInfo t) =>
-    let refs := t.type.getUsedConstants
-    let anchors := refs.filter fun c => specPrefix.isPrefixOf (modOf c)
-    let fnOk := match env.find? fn with
-      | some (.defnInfo _) => modOf fn == genPrefix.str "Funs"
-      | _ => false
-    let n? := binders env t.type
-    let c? := conclusion env t.type
-    let n := n?.getD 0
-    let why : List String :=
-      (if fnOk then [] else [s!"function {{fn}} is not a definition in the byte-verified {{genPrefix}}.Funs module ({{modOf fn}})"]) ++
-      (if refs.contains fn then [] else [s!"statement does not mention {{fn}}"]) ++
-      (if spec == .anonymous then [s!"no declared spec anchor (candidates {{anchors.toList}})"]
-       else if spec == fn then ["function and spec anchor are the same constant"]
-       else if !(specPrefix.isPrefixOf (modOf spec) && verifiedSpec.contains (modOf spec)) then
-         [s!"spec {{spec}} is not declared in a blob-verified UPProtocol.Spec module ({{modOf spec}})"]
-       else if !refs.contains spec then [s!"statement does not mention spec {{spec}}"] else []) ++
-      (if n?.isNone || c?.isNone then ["unfolding depth exceeded in the statement"] else []) ++
-      (if c?.any (vacuous env) then ["vacuous conclusion (a = a / a <-> a / True, or a conjunction of such)"] else []) ++
-      (match env.find? wit with
-       | some (.thmInfo w) =>
-         (match binders env w.type with
-          | some 0 => []
-          | some _ => ["witness is not closed (its unfolded type has binders)"]
-          | none => ["unfolding depth exceeded in the witness type"]) ++
-         (if w.value.consumeMData.getAppFn.isConstOf thm && w.value.consumeMData.getAppNumArgs ≥ n then []
-          else [s!"witness proof is not the obligation applied to {{n}} concrete argument(s)"])
-       | _ => [s!"no concrete witness {{wit}}"])
-    if why.isEmpty then s!"A01\tPASS\t{{thm}}\tspec={{spec}} binders={{n}}"
-    else s!"A01\tFAIL\t{{thm}}\t{{", ".intercalate why}}"
-  | _ => s!"A01\tFAIL\t{{thm}}\tobligation theorem missing"
-
-def main : IO UInt32 := do
-  let some bin := (← IO.appPath).parent | fail "no lean binary directory"
-  let some sysroot := bin.parent | fail "no lean sysroot"
-  initSearchPath sysroot
-  let env ← importModules (roots.map fun r => {{ module := r }}) {{}} (trustLevel := 0) (loadExts := false)
-  let env := env.setExporting false
-  let modOf (c : Name) : Name :=
-    match env.getModuleIdxFor? c with
-    | some i => env.header.moduleNames[i.toNat]!
-    | none => .anonymous
-  let mut visited : Std.HashSet Name := {{}}
-  let mut checked := 0
-  let mut bad := 0
-  let mut seeds : Array (Name × Name) := #[]
-  for mod in env.header.moduleNames, data in env.header.moduleData do
-    if (`UPProtocol).isPrefixOf mod then
-      IO.println s!"MODULE\t{{mod}}"
-    if isLocalMod mod || specPrefix.isPrefixOf mod then
-      for n in data.constNames do
-        seeds := seeds.push (mod, n)
-  -- Every obligation theorem and witness is an explicit closure root, wherever it is declared.
-  for (thm, _, _, wit) in obligations do
-    for c in [thm, wit] do
-      if (env.find? c).isSome then seeds := seeds.push (modOf c, c)
-  for (mod, n) in seeds do
-    let some ci := env.find? n | fail s!"unresolved {{n}}"
-    checked := checked + 1
-    if let some k := badKind n ci then
-      IO.println s!"BAD\t{{k}}\t{{mod}}\t{{n}}"
-      bad := bad + 1
-    let mut stack : Array Name := #[n]
-    while _h : stack.size > 0 do
-      let c := stack.back!
-      stack := stack.pop
-      if visited.contains c then continue
-      visited := visited.insert c
-      let some cci := env.find? c | fail s!"unresolved dependency {{c}}"
-      if let .axiomInfo _ := cci then
-        unless allowed.contains c do
-          IO.println s!"BAD\tdisallowed axiom {{c}}\t{{mod}}\t{{n}}"
-          bad := bad + 1
-      stack := stack ++ constDeps cci
-  for (thm, fn, spec, wit) in obligations do
-    IO.println (checkObligation env modOf thm fn spec wit)
-  IO.println s!"SWEEP\tconstants={{checked}}\tclosure={{visited.size}}\tbad={{bad}}"
-  return 0
-"""
 
 
 def pretty_items(text: str, crate: str):
@@ -368,15 +210,23 @@ def import_closure(proofs: Path, roots) -> tuple[list[Path], list[str]]:
             continue
         seen.add(mod)
         f = proofs / (mod.replace(".", "/") + ".lean")
+        if not f.is_file() and mod in roots:
+            problems.append(f"missing declared root {mod} ({f.name})")
         if f.is_file():
             files.append(f)
-            text = U.read_lean(f)
+            try:
+                text = U.read_lean(f)
+            except UnicodeDecodeError:
+                problems.append(f"{f.name}: invalid UTF-8")
+                continue
             for line in IMPORT.findall(text):
                 todo += [t for t in re.findall(r"[A-Za-z_][\w.']*", line.split("--")[0]) if t != "all"]
             mods, problem = U.lean_header_imports(text)
             todo += mods  # superset: also an import after a same-line comment
             if problem:
                 problems.append(f"{f.relative_to(proofs)}: {problem}")
+    if not files:
+        problems.append("no Lean files reached")
     return files, problems
 
 
@@ -487,17 +337,24 @@ def main() -> int:
                    release_root=a.release_root, witness_module=wmod, obligations_sha256=U.sha256_file(a.obligations),
                    only=sorted(only) or None,
                    cargo_locks=[{"path": str(x.resolve()), "sha256": U.sha256_file(x) if x.is_file() else None} for x in locks])
+    required = ("a01.generated_dir_single_identifier a03.cargo_lake_producer_lockstep a02.spec_checkout_pinned_clean "
+                "a02.staged_spec_blob_identity charon.extract toolchain.charon_pin llbc.no_errors llbc.local_transparent "
+                "llbc.rec_groups_audited charon.pretty_print llbc.drop_free llbc.tier3_guard aeneas.impl_namespace_translation "
+                "aeneas.generated_identity_impl_namespace lean.hand_written_hygiene lean.no_slice_package_overrides "
+                "toolchain.lean_pin a02.lake_cannot_redirect_upprotocol lake.build_wfail a03.lake_manifest_used_unchanged "
+                "lean.leanchecker_fresh kernel.axiom_opaque_unsafe_sweep a02.loaded_spec_modules_verified "
+                "a01.spec_anchor_and_witness lean.post_build_source_integrity").split()
     if not rc.check("a01.generated_dir_single_identifier", bool(GEN_DIR.fullmatch(a.generated_dir)),
                     f"--generated-dir {a.generated_dir!r} must match {GEN_DIR.pattern} (no '.', '/' or '..'), so the "
                     "byte-verified Types/Funs files, the hygiene exemption and the A01 module are one location"):
-        return rc.finish(partial=bool(only))
+        return rc.finish(partial=bool(only), required_checks=required)
     tc = Path(a.aeneas_dir) if a.aeneas_dir is not None else None
     backend = tc / "backends/lean" if tc and want("lean") else None
     for path in (tc, backend):
         if path and (not a.aeneas_dir or U.raw_path_has_symlink(path) is not None or not path.is_dir()):
             rc.check("a02.lake_cannot_redirect_upprotocol" if want("lean") else "toolchain.aeneas_dir", False,
                      f"--aeneas-dir {path} is not a directory reached without a symlink")
-            return rc.finish(partial=bool(only))
+            return rc.finish(partial=bool(only), required_checks=required)
     tc = tc.resolve() if tc else None
     charon, aeneas = (tc / "charon", tc / "aeneas") if tc else (None, None)
     rustup_home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
@@ -553,12 +410,13 @@ def main() -> int:
     if want("hygiene"):
         gen_dir = (proofs / a.generated_dir).resolve()
         closure, hits = import_closure(proofs, sweep_mods)
-        for f in closure:
-            if f.resolve().parent == gen_dir and f.name in ("Types.lean", "Funs.lean"):
-                continue
-            hits += [f"{f.relative_to(proofs)}:{h}" for h in U.lean_statement_hits(U.read_lean(f))]
-        for f in eval_scope(proofs):  # build-time IO: every file Lake could elaborate, not only the closure
-            hits += [f"{f.relative_to(proofs)}: {h}" for h in U.lean_build_eval(U.read_lean(f))]
+        hand = [f for f in closure if f.resolve().parent != gen_dir or f.name not in ("Types.lean", "Funs.lean")]
+        hits += U.lean_file_hits(proofs, hand)
+        for f in eval_scope(proofs):  # build-time IO covers even modules outside the import closure
+            try:
+                hits += [f"{f.relative_to(proofs)}: {h}" for h in U.lean_build_eval(U.read_lean(f))]
+            except UnicodeDecodeError:
+                hits.append(f"{f.name}: invalid UTF-8")
         rc.check("lean.hand_written_hygiene", not hits, "; ".join(hits[:10]))
 
     if want("lean"):
@@ -569,12 +427,12 @@ def main() -> int:
         shipped = [str(d / U.PACKAGE_OVERRIDES) for d in (proofs, pdir) if os.path.lexists(d / U.PACKAGE_OVERRIDES)]
         if not rc.check("lean.no_slice_package_overrides", not shipped, f"Lake would load {shipped} by itself" if shipped else
                         f"no {U.PACKAGE_OVERRIDES} in the proofs tree"):
-            return rc.finish(partial=bool(only))
+            return rc.finish(partial=bool(only), required_checks=required)
         packages = Path(a.lean_packages) if a.lean_packages is not None else None
         if packages is not None and (not a.lean_packages or U.raw_path_has_symlink(packages) is not None or not packages.is_dir()):
             rc.check("lean.stage_packages" if a.copy_packages else "lean.read_only_package_store", False,
                      f"--lean-packages {packages} is not a directory reached without a symlink")
-            return rc.finish(partial=bool(only))
+            return rc.finish(partial=bool(only), required_checks=required)
         if a.copy_packages:  # `cp -a` of a read-only store keeps its modes: make the copy deletable again
             for src, dst in ((backend, lw / "tc" / "aeneas" / "backends" / "lean"), (packages, pdir / ".lake" / "packages")):
                 if src:
@@ -582,28 +440,28 @@ def main() -> int:
                     r, out = U.run(["cp", "-a", "--", src, dst], log=log)
                     r2, out2 = U.run(["chmod", "-R", "u+w", dst], log=log)
                     if not rc.check("lean.stage_packages", r == 0 and r2 == 0, (out + out2).strip()[-200:] or str(dst)):
-                        return rc.finish(partial=bool(only))
+                        return rc.finish(partial=bool(only), required_checks=required)
             store, trusted = None, [lw / "tc" / "aeneas" / "backends" / "lean" if tc else None, pdir / ".lake" / "packages" if packages else None]
         else:
             try:
                 store, trusted = U.package_store(pdir, backend, packages), [backend, packages]
             except (OSError, ValueError) as exc:
                 rc.check("a02.lake_cannot_redirect_upprotocol", False, str(exc))
-                return rc.finish(partial=bool(only))
+                return rc.finish(partial=bool(only), required_checks=required)
         why = U.lean_pin_problem(pdir)
         if not rc.check("toolchain.lean_pin", not why, why or "lean-toolchain equals the pinned toolchain"):
-            return rc.finish(partial=bool(only))  # never let elan select or fetch another Lean
+            return rc.finish(partial=bool(only), required_checks=required)  # never let elan select or fetch another Lean
         # Trusted: exactly the packages of the pinned toolchain cache (the Aeneas Lean backend, and each
         # prebuilt package under its manifest name, verified as the Git checkout at its manifest rev),
         # read in place or copied by this run. Every other dependency is a slice input.
         redirects = U.lake_redirects(pdir, trusted=[p for p in trusted if p], gen=a.generated_dir, pinned_git=True, store=store)
         if not rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects)):
-            return rc.finish(partial=bool(only))
+            return rc.finish(partial=bool(only), required_checks=required)
         try:
             overrides = U.package_overrides(pdir, store) if store is not None else []
         except (ValueError, OSError) as exc:
             rc.check("lean.read_only_package_store", False, str(exc))
-            return rc.finish(partial=bool(only))
+            return rc.finish(partial=bool(only), required_checks=required)
         shared = [d for d in (backend, packages) if d and any(Path(o["dir"]).is_relative_to(d.resolve()) for o in overrides)]
 
         def fingerprint(d):
@@ -617,7 +475,7 @@ def main() -> int:
                 why.append("no shared directory covers the package overrides")
             if not rc.check("lean.read_only_package_store", not why, "; ".join(why[:4]) + " (create a store with bin/prepare-ro-cache "
                             "or pass --copy-packages)" if why else f"{len(overrides)} package(s) read in place from {sorted(map(str, state))}"):
-                return rc.finish(partial=bool(only))
+                return rc.finish(partial=bool(only), required_checks=required)
         rc.data["toolchain"]["lake"] = U.tool_record("lake", manager="elan", cwd=pdir)
         lake = ["lake"]
         if store is not None:
@@ -636,19 +494,8 @@ def main() -> int:
         rc.check("lean.leanchecker_fresh", all(x[1] == 0 for x in fresh),
                  "; ".join(f"{m}: exit {r_}" + (f" {o.strip()[-200:]}" if r_ else "") for m, r_, o in fresh))
         prefixes = sorted({m.split(".")[0] for m in [*sweep_mods, a.namespace, a.generated_dir]})
-        driver = SWEEP.format(
-            roots=", ".join("`" + m for m in sweep_mods), locals=", ".join("`" + p for p in prefixes),
-            gen=a.generated_dir, verified=", ".join("`" + m for m in sorted(spec["verified"])),
-            obligations=", ".join(f"(`{o['theorem']}, `{o['function']}, " + (f"`{o['spec']}" if o.get("spec") else "Name.anonymous")
-                                  + f", `{o['witness']})" for o in rows))
-        (pdir / "UvhSweep.lean").write_text(driver, encoding="utf-8")
-        r, out = U.run([*lake, "env", "lean", "--run", "UvhSweep.lean"], cwd=pdir, env=U.base_env(), log=log,
-                       timeout=3600)
-        (work / "sweep.txt").write_text(out, encoding="utf-8")
-        bad = [x for x in out.splitlines() if x.startswith("BAD\t")]
-        summ = next((x for x in out.splitlines() if x.startswith("SWEEP\t")), None)
-        rc.check("kernel.axiom_opaque_unsafe_sweep", r == 0 and summ is not None and not bad,
-                 (summ or out.strip()[-300:]) + "; " + "; ".join(bad[:8]))
+        out = U.kernel_sweep(rc, work, pdir, lake, log, sweep_mods, prefixes, spec["verified"],
+                             gen=a.generated_dir, rows=rows)
         mods = [x.split("\t")[1] for x in out.splitlines() if x.startswith("MODULE\t")]
         unverified = [m for m in mods if m not in spec["verified"]]
         rc.check("a02.loaded_spec_modules_verified", bool(mods) and not unverified and not spec["bad"],
@@ -675,11 +522,13 @@ def main() -> int:
             probs += [f"{x} appeared in the project" for x in (".lake/packages", U.PACKAGE_OVERRIDES) if os.path.lexists(pdir / x)]
             probs += [f"symlink in the work directory: {x}" for x in U.tree_symlinks(lw)[:3]]
             detail = "no package copy, symlink or override file in the project"
+            required.append("lean.package_store_unwritten" if state else "lean.no_package_copy")
             if state:
+                required.append("lean.read_only_package_store")
                 detail = "unchanged store fingerprints; " + detail
             rc.check("lean.package_store_unwritten" if state else "lean.no_package_copy", not probs,
                      "; ".join(probs) if probs else detail, fingerprints={str(d): f for d, (_, f) in state.items()})
-    return rc.finish(partial=bool(only))
+    return rc.finish(partial=bool(only), required_checks=required)
 
 
 if __name__ == "__main__":
