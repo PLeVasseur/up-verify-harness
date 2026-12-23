@@ -964,8 +964,8 @@ def lean_statement_hits(text: str) -> list:
     the tokens of lean_tokens(), so no comment or string hides or fakes one: a STATEMENT_BANS word at
     any position, `debug.skipKernelTC`, `import Lean`, `#eval` / `#guard...`, and an ATTRIBUTE_BANS name
     anywhere in an `@[...]` or `attribute [...]` list. A word is excused only where Lean reads a plain
-    name: right after a backquote (a name literal) or a single dot (`(p).admit`, a field), and for a
-    constructor `| opaque (r : R)`, since an axiom or opaque declaration names its constant first."""
+    name: after a backquote, in a projection or in a constructor such as `| opaque (r : R)`.
+    A standalone ASCII dot can focus a tactic even without a space after it."""
     toks, problem = lean_tokens(text)
     lines, hits = text.split("\n"), {}
 
@@ -975,10 +975,19 @@ def lean_statement_hits(text: str) -> list:
 
     word = lambda k: toks[k][1].replace("\u00ab", "").replace("\u00bb", "") if k < len(toks) else ""  # noqa: E731
     for k, (at, tok) in enumerate(toks):
-        before = text[max(at - 2, 0):at]
-        named = before[-1:] == "`" or (before[-1:] == "." and before != "..") or (
-            tok in ("axiom", "opaque") and k and toks[k - 1][1] == "|" and not _WORD.match(toks[k + 1][1] if k + 1 < len(toks) else ""))
-        if tok in STATEMENT_BANS and not named:
+        if tok in STATEMENT_BANS:
+            before = text[max(at - 2, 0):at]
+            # Dotted identifiers are already one token. A tactic after a separate dot
+            # needs a closing receiver delimiter to be a field projection.
+            if before.endswith("`") or (before.endswith(".") and before != ".." and
+                    (tok not in ("sorry", "admit", "native_decide") or before.startswith((")", "]", "}", "»")))):
+                continue
+            if tok in ("axiom", "opaque") and k and toks[k - 1][1] == "|":
+                bar = toks[k - 1][0]
+                leading = not text[text.rfind("\n", 0, bar) + 1:bar].strip()
+                if (k + 1 == len(toks) or not _WORD.match(toks[k + 1][1])
+                        or (leading and "\n" in text[at:toks[k + 1][0]])):
+                    continue
             hit(at, f"`{tok}` is banned")
         elif word(k) == "debug.skipKernelTC":
             hit(at, "`debug.skipKernelTC` is banned")
