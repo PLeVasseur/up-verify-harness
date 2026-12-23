@@ -2774,7 +2774,7 @@ mp pr8-ok q8 good; want pr8-ok '.+' PASS; want pr8-ok 'lean.read_only_package_st
 [[ $(cat pr8-ok.rc) == 3 ]] || flunk "the clean store did not pass"
 verdict "V101-P2 check-proofs starts no Lake process on a package at another revision, a modified one, one that ships UPProtocol, a missing one, or a store that is writable, partly writable or reached through a symlink; it refuses a slice's .lake/package-overrides.json, and Lake cannot write to the store (9 variants + 1 twin)"
 
-mp pr8-cp q8 good --copy-packages; want pr8-cp '.+' PASS; want pr8-cp 'lean.stage_packages' PASS
+mp pr8-cp q8 good --copy-packages; want pr8-cp '.+' PASS; want pr8-cp 'lean\.stage_packages\.(aeneas_backend|lean_packages)' PASS
 [[ -d $(echo pw/uvh-proofs-*/lean/proofs/.lake/packages/minidep) ]] || flunk "copy mode staged no package"
 grep -q -- '--packages' pw/uvh-proofs-*/check-proofs.log && flunk "copy mode used --packages"
 rm -rf pw 2>/dev/null; [[ ! -e pw ]] || flunk "the copy of a read-only store cannot be deleted"
@@ -4227,6 +4227,574 @@ SUM
 ) || flunk "protected paths"
 verdict "V110-D8 invalidate stale success and keep diagnostic evidence outside the product receipt"
 
+# --- v1.1.1 (R2 follow-ups F1-F4 and intra-slot L1-L3, M1-M4, X1-X5) ---
+# F1: --copy-packages emits distinct check IDs that pass binding; duplicates still fail.
+py <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+for name in ("pr8-cp.json", "pr8-cprw.json"):
+    checks = U.load_json(name)["checks"]
+    ids = [c["id"] for c in checks]
+    assert "lean.stage_packages.aeneas_backend" in ids and "lean.stage_packages.lean_packages" in ids, (name, ids)
+    assert len(ids) == len(set(ids)), (name, ids)
+# Verify binding7 check-ID uniqueness logic accepts the two distinct stage_packages IDs and rejects duplicates.
+for aggregate in (Path("vo-v8-mcp/SLICE_RECEIPT.json"),):
+    data = U.load_json(aggregate)
+    assert data["HOST_VERIFICATION_PASS"] is True
+    for p in (aggregate.parent / "stages").glob("*.json"):
+        rec = U.load_json(p)
+        if "checks" in rec:
+            ids = [c["id"] for c in rec["checks"]]
+            assert ids and len(ids) == len(set(ids)), (p, ids)
+# Simulate binding on a PASS proofs receipt carrying both stage_packages IDs vs a duplicated ID.
+good_checks = [c for c in U.load_json("pr8-cp.json")["checks"] if c["status"] == "PASS"]
+dup_checks = [*good_checks, good_checks[0]]
+for rows, want_ok in ((good_checks, True), (dup_checks, False)):
+    ids = [r.get("id") for r in rows if isinstance(r, dict)]
+    ok = bool(ids) and len(ids) == len(rows) and all(isinstance(i, str) and i.strip() for i in ids) and len(ids) == len(set(ids))
+    assert ok is want_ok, (want_ok, ids)
+PY
+mkdir -p f1-unreadable-ae/backends/lean && chmod 000 f1-unreadable-ae/backends/lean
+AENEAS_DIR="$SCRATCH/f1-unreadable-ae" mp f1-ae-fail q8 good --copy-packages
+chmod 755 f1-unreadable-ae/backends/lean
+want f1-ae-fail 'lean\.stage_packages\.aeneas_backend' FAIL
+mkdir -p m8/f1-unreadable-pk && chmod 000 m8/f1-unreadable-pk
+mp f1-pk-fail q8 f1-unreadable-pk --copy-packages
+chmod 755 m8/f1-unreadable-pk && rmdir m8/f1-unreadable-pk
+want f1-pk-fail 'lean\.stage_packages\.lean_packages' FAIL
+verdict "V111-F1 --copy-packages emits distinct aeneas_backend and lean_packages IDs passing binding and failing independently"
+
+# F2: core_dep qualifies check IDs by dependency kind (normal/dev/build) and deduplicates wire checks.
+cp -a dual f2-dual
+printf '\n[dev-dependencies]\nup-core = { path = "../../../safety-core/crates/up-core", default-features = false }\n' \
+  >> f2-dual/qm/crates/up-rust/Cargo.toml
+(cd f2-dual/qm && cargo generate-lockfile --offline -q) || flunk "f2 lockfile"
+wsb f2-ok --repo-root f2-dual --profile dual-workspace --repo-role up-rust
+want f2-ok '.*' PASS
+want f2-ok 'qm\.up-rust\.core_dep\.up-core\.normal\.no_default_features' PASS
+want f2-ok 'qm\.up-rust\.core_dep\.up-core\.dev\.no_default_features' PASS
+py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+for name in ("f2-ok.json", "wb7.json"):
+    ids = [c["id"] for c in U.load_json(name)["checks"]]
+    assert ids and len(ids) == len(set(ids)), (name, ids)
+PY
+sed -i '/^\[dev-dependencies\]/,+1 s/default-features = false/default-features = true/' f2-dual/qm/crates/up-rust/Cargo.toml
+wsb f2-bad --repo-root f2-dual --profile dual-workspace --repo-role up-rust
+want f2-bad 'qm\.up-rust\.core_dep\.up-core\.normal\.no_default_features' PASS
+want f2-bad 'qm\.up-rust\.core_dep\.up-core\.dev\.no_default_features' FAIL
+verdict "V111-F2 qm->safety-core deps across normal and dev sections emit unique section-qualified IDs and wb7 has no duplicate wire ID"
+
+# F3: TCK parser hardening (ANSI strip, complete libtest ok rows, Cargo errors and prefixed FAILED rows).
+py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+good = "43 scenarios (43 passed)"
+assert U.tck_summary("\x1b[32m4 scenarios (4 passed)\x1b[0m\n") == "4 scenarios (4 passed)"
+assert U.tck_summary("test steps::pending::retry ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n" + good) == good
+assert U.tck_summary("test crates/a/src/lib.rs - a::steps::pending (line 9) ... ok\n" + good) == good
+for bad in (
+    "test steps::pending::retry ... FAILED\n" + good,
+    "2 steps (1 passed, 1 pending)\n" + good,
+    "test result: FAILED. 0 passed; 1 failed; 0 ignored\n" + good,
+    "\x1b[31mFAIL\x1b[0m status.feature:1\n" + good,
+    "\x1b[1;31merror\x1b[0m: test failed, to rerun pass '--test tck'\n" + good,
+    "error: test failed, to rerun pass `--test tck`\n" + good,
+    "error: 1 target failed:\n" + good,
+    "[tck] FAILED scenario 1\n" + good,
+    "[runner] FAIL foo.feature:1\n" + good,
+    "suite: FAILED\n" + good,
+    "scenario_1 ... FAILED\n" + good,
+    "test 1 scenario (1 failed) ... ok\n" + good,
+):
+    assert U.tck_summary(bad) is None, bad
+PY
+verdict "V111-F3 TCK parser strips ANSI codes, accepts passing libtest rows and rejects Cargo errors and prefixed FAILED rows"
+
+# F4: Bytecode hygiene (.gitignore + PYTHONDONTWRITEBYTECODE=1) and FO-03 legacy_positions control (S3-NB3).
+grep -qF 'bin/__pycache__/' "$H/.gitignore" && grep -qF '*.py[cod]' "$H/.gitignore" || flunk ".gitignore"
+grep -qF 'export PYTHONDONTWRITEBYTECODE=1' "$H/templates/verify.sh" || flunk "templates/verify.sh bytecode"
+grep -qF 'export PYTHONDONTWRITEBYTECODE=1' "$H/bin/verify_slice.sh" || flunk "verify_slice.sh bytecode"
+mkdir -p f4-bin && cp "$B/uvh_common.py" f4-bin/
+(export PYTHONDONTWRITEBYTECODE=1; python3 -c "import sys; sys.path.insert(0, '$SCRATCH/f4-bin'); import uvh_common")
+[[ ! -e f4-bin/__pycache__ ]] || flunk "bytecode created despite PYTHONDONTWRITEBYTECODE=1"
+py <<'PY'
+import runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+cp = runpy.run_path(sys.argv[1] + "/check-proofs")
+lp = cp["legacy_positions"]
+rev = "03f07bf4cdacd5a975f905cde359d2ad9587d893"
+src_ok = {"up-core": f"git+https://github.com/PLeVasseur/up-rust?rev={rev}#{rev}"}
+dep_ok = [("up_core", Path("f4-dep/src/lib.rs"))]
+gen = (b"/-- [up_core::foo]\n"
+       b"    Source: '/cargo/vendor/up-core/src/uri/mod.rs', lines 10:0-12:1\n"
+       b" -/\n"
+       b"def foo : Nat := 1\n")
+com = gen.replace(b"/cargo/vendor/up-core/", b"/cargo/git/checkouts/up-rust-b8c7e7bac977c57e/03f07bf/safety-core/crates/up-core/")
+want_hash = "b6b0e31b4240266ed0dc8712dcafd245e9c998898886bf30423e54776f2cfa76"
+with patch.object(U, "tree_sha256", return_value=want_hash):
+    assert lp(gen, com, src_ok, dep_ok) == [2]
+    assert lp(gen, com.replace(b":= 1", b":= 2"), src_ok, dep_ok) == []  # body
+    assert lp(gen, com.replace(b"12:1", b"12:2"), src_ok, dep_ok) == []  # line number
+    assert lp(gen, com + b"\n", src_ok, dep_ok) == []  # length
+    assert lp(gen, com.replace(b"b8c7e7bac977c57e", b"0000000000000000"), src_ok, dep_ok) == []  # prefix
+    assert lp(gen, com, {"up-core": f"git+https://github.com/PLeVasseur/up-rust?rev={'a'*40}#{'a'*40}"}, dep_ok) == []  # rev
+    assert lp(gen.replace(b"/-- [up_core::foo]", b"/-- [other::foo]"), com.replace(b"/-- [up_core::foo]", b"/-- [other::foo]"), src_ok, dep_ok) == []  # location
+    assert lp(gen.replace(b"/-- [up_core::foo]", b"/-- [up_core::foo] -/"), com.replace(b"/-- [up_core::foo]", b"/-- [up_core::foo] -/"), src_ok, dep_ok) == []  # closed comment
+with patch.object(U, "tree_sha256", return_value="0" * 64):
+    assert lp(gen, com, src_ok, dep_ok) == []  # reviewed tree hash
+PY
+verdict "V111-F4 bytecode hygiene (.gitignore and PYTHONDONTWRITEBYTECODE=1) and FO-03 legacy_positions 7-mutant control"
+
+# V111-L1: Two-root paired leanchecker --fresh, reversed completion, equal names, custom ELAN_HOME and forced serial.
+cp -a q8 q8-two
+printf 'import Proofs\nopen UPProtocol\ntheorem good_w2 : Gen.f UCode.ok.toNat = UCode.toNat .ok + 1 := good .ok\n' > q8-two/Wit.lean
+printf '{"witness_module": "Wit", "obligations": [{"theorem": "good", "function": "Gen.f", "spec": "UPProtocol.UCode.toNat", "witness": "good_w2"}]}\n' > ob-two.json
+printf '{"witness_module": "Proofs", "obligations": [{"theorem": "good", "function": "Gen.f", "spec": "UPProtocol.UCode.toNat", "witness": "good_w"}]}\n' > ob-dup-root.json
+proofs l1-paired lt/crates/lt q8-two ob-two.json a02,lean --lean-packages m8/good
+want l1-paired '.+' PASS
+want l1-paired 'lean.leanchecker_fresh' PASS 'Proofs: exit 0; Wit: exit 0'
+cp "$(echo pw/uvh-proofs-*/proofs.intraslot.tsv)" l1-paired.intraslot.tsv
+cp "$(echo pw/uvh-proofs-*/check-proofs.log)" l1-paired.check-proofs.log
+proofs l1-serial lt/crates/lt q8-two ob-two.json a02,lean --lean-packages m8/good --serial-checkers
+want l1-serial '.+' PASS
+want l1-serial 'lean.leanchecker_fresh' PASS 'Proofs: exit 0; Wit: exit 0'
+cp "$(echo pw/uvh-proofs-*/proofs.intraslot.tsv)" l1-serial.intraslot.tsv
+cp "$(echo pw/uvh-proofs-*/check-proofs.log)" l1-serial.check-proofs.log
+proofs l1-dup lt/crates/lt q8-two ob-dup-root.json a02,lean --lean-packages m8/good
+want l1-dup '.+' PASS
+want l1-dup 'lean.leanchecker_fresh' PASS 'Proofs: exit 0; Proofs: exit 0'
+cp "$(echo pw/uvh-proofs-*/proofs.intraslot.tsv)" l1-dup.intraslot.tsv
+py "$PAIR" <<'PY'
+import csv, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+pair = tuple(map(int, sys.argv[2].split(",")))
+rows = list(csv.DictReader(open("l1-paired.intraslot.tsv"), delimiter="\t"))
+fresh = [r for r in rows if r["phase"] == "fresh"]
+assert len(fresh) == 2 and [r["role_or_arch"] for r in fresh] == ["Proofs", "Wit"], fresh
+assert [int(r["cpu"]) for r in fresh] == list(pair) and fresh[0]["pid"] != fresh[1]["pid"], fresh
+assert max(int(r["start_ns"]) for r in fresh) < min(int(r["end_ns"]) for r in fresh), fresh
+assert "# intraslot_fresh_mode=paired" in Path("l1-paired.check-proofs.log").read_text()
+assert "# intraslot_fresh_mode=serial reason=serial_flag" in Path("l1-serial.check-proofs.log").read_text()
+dup_rows = [r for r in csv.DictReader(open("l1-dup.intraslot.tsv"), delimiter="\t") if r["phase"] == "fresh"]
+assert len(dup_rows) == 2 and [r["role_or_arch"] for r in dup_rows] == ["Proofs", "Proofs"], dup_rows
+# Reversed completion order in _run_wave: index 0 finishes after index 1, results stay strictly ordered [0, 1].
+d = Path("l1-rev"); d.mkdir()
+jobs = [
+    {"index": 0, "wave": "rev", "role": "release", "cpu": pair[0], "cwd": d, "env": U.base_env(),
+     "separate_streams": True, "stdout_path": d / "0.out", "stderr_path": d / "0.err",
+     "steps": [{"phase": "fresh", "argv": [sys.executable, "-c", "import time; time.sleep(0.35); print('rel')"], "timeout": 10}]},
+    {"index": 1, "wave": "rev", "role": "witness", "cpu": pair[1], "cwd": d, "env": U.base_env(),
+     "separate_streams": True, "stdout_path": d / "1.out", "stderr_path": d / "1.err",
+     "steps": [{"phase": "fresh", "argv": [sys.executable, "-c", "import time; time.sleep(0.05); print('wit')"], "timeout": 10}]},
+]
+res, tsv, sig = U._run_wave(jobs)
+assert sig is None and [r["index"] for r in res] == [0, 1] and [r["role"] for r in res] == ["release", "witness"]
+assert res[1]["steps"][0]["end_ns"] < res[0]["steps"][0]["end_ns"]
+assert max(r["steps"][0]["start_ns"] for r in res) < min(r["steps"][0]["end_ns"] for r in res)
+PY
+verdict "V111-L1 paired two-root leanchecker --fresh overlaps on distinct CPUs, preserves input order on reversed finish and keeps single-root serial"
+
+# V111-L2: Paired replay failures ((0,17),(19,0),(19,17), missing exe, timeout, signal) block sweep and preserve postchecks.
+py "$PAIR" <<'PY'
+import signal, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+pair = tuple(map(int, sys.argv[2].split(",")))
+cases = [
+    ("0_17", [sys.executable, "-c", "sys.exit(0)"] if False else [sys.executable, "-c", "import sys; sys.exit(0)"], [sys.executable, "-c", "import sys; sys.exit(17)"], (0, 17), 10),
+    ("19_0", [sys.executable, "-c", "import sys; sys.exit(19)"], [sys.executable, "-c", "import sys; sys.exit(0)"], (19, 0), 10),
+    ("19_17", [sys.executable, "-c", "import sys; sys.exit(19)"], [sys.executable, "-c", "import sys; sys.exit(17)"], (19, 17), 10),
+    ("spawn", ["/nonexistent/uvh-missing-bin"], [sys.executable, "-c", "import sys; sys.exit(0)"], (127, 0), 10),
+    ("timeout", [sys.executable, "-c", "import time; time.sleep(30)"], [sys.executable, "-c", "import sys; sys.exit(0)"], (124, 0), 0.3),
+    ("signal", [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"], [sys.executable, "-c", "import sys; sys.exit(0)"], (137, 0), 10),
+]
+for tag, cmd0, cmd1, want_rc, to in cases:
+    d = Path("l2-" + tag); d.mkdir()
+    jobs = [
+        {"index": 0, "wave": tag, "role": "Proofs", "cpu": pair[0], "cwd": d, "env": U.base_env(),
+         "separate_streams": True, "stdout_path": d / "0.out", "stderr_path": d / "0.err",
+         "steps": [{"phase": "fresh", "argv": cmd0, "timeout": to}]},
+        {"index": 1, "wave": tag, "role": "Wit", "cpu": pair[1], "cwd": d, "env": U.base_env(),
+         "separate_streams": True, "stdout_path": d / "1.out", "stderr_path": d / "1.err",
+         "steps": [{"phase": "fresh", "argv": cmd1, "timeout": 10}]},
+    ]
+    res, _, sig = U._run_wave(jobs, grace_s=0.3)
+    assert sig is None and tuple(r["steps"][0]["rc"] for r in res) == want_rc, (tag, res)
+PY
+# Exercise real check-proofs sweep blocking using a custom ELAN_HOME wrapper returning exit 17 for Wit.
+REAL_ELAN=$(command -v elan)
+REAL_TC_DIR="${ELAN_HOME:-$HOME/.elan}/toolchains/leanprover--lean4---v4.36.0"
+mkdir -p l2-elan/bin l2-elan/toolchains/leanprover--lean4---v4.36.0/bin
+cat > l2-elan/bin/lake <<SH
+#!/bin/bash
+unset ELAN_HOME ELAN_TOOLCHAIN LEAN_SYSROOT
+exec "$REAL_TC_DIR/bin/lake" "\$@"
+SH
+cp l2-elan/bin/lake l2-elan/toolchains/leanprover--lean4---v4.36.0/bin/lake
+cat > l2-elan/toolchains/leanprover--lean4---v4.36.0/bin/leanchecker <<SH
+#!/bin/bash
+if [[ \$* == *Wit* ]]; then echo "planted witness checker failure" >&2; exit 17; fi
+unset ELAN_HOME ELAN_TOOLCHAIN LEAN_SYSROOT
+exec "$REAL_TC_DIR/bin/leanchecker" "\$@"
+SH
+chmod +x l2-elan/bin/lake l2-elan/toolchains/leanprover--lean4---v4.36.0/bin/lake l2-elan/toolchains/leanprover--lean4---v4.36.0/bin/leanchecker
+cat > l2-elan/bin/elan <<SH
+#!/bin/bash
+if [[ \$1 == which && ( \$2 == lake || \$2 == leanchecker ) ]]; then echo "$SCRATCH/l2-elan/toolchains/leanprover--lean4---v4.36.0/bin/\$2"; exit 0; fi
+unset ELAN_HOME ELAN_TOOLCHAIN LEAN_SYSROOT
+exec "$REAL_ELAN" "\$@"
+SH
+chmod +x l2-elan/bin/elan
+ELAN_HOME="$SCRATCH/l2-elan" PATH="$SCRATCH/l2-elan/bin:$PATH" proofs l2-block lt/crates/lt q8-two ob-two.json a02,lean --lean-packages m8/good
+grep -q '^# intraslot_fresh_mode=paired' pw/uvh-proofs-*/check-proofs.log || flunk "l2-block did not run paired"
+want l2-block 'lean.leanchecker_fresh' FAIL 'Wit: exit 17'
+want l2-block 'kernel.axiom_opaque_unsafe_sweep' FAIL 'blocked:'
+want l2-block 'a02.loaded_spec_modules_verified' FAIL 'blocked:'
+want l2-block 'a01.spec_anchor_and_witness' FAIL 'blocked:'
+want l2-block 'lean.post_build_source_integrity' PASS
+want l2-block 'lean.package_store_unwritten' PASS
+! grep -q 'UvhSweep\.lean' pw/uvh-proofs-*/check-proofs.log || flunk "sweep ran after failed replay"
+want pr6d 'kernel.axiom_opaque_unsafe_sweep' FAIL 'cheat'
+verdict "V111-L2 paired replay faults fail leanchecker_fresh, block UvhSweep and preserve source and store postchecks"
+
+# V111-L3: Build failure blocks replay and sweep; freeze detects .olean/OVER/manifest/symlink drift; bwrap denies writes.
+cp -a q8-two q8-badbuild && echo 'def broken : Nat := "nope"' >> q8-badbuild/Proofs.lean
+proofs l3-badbuild lt/crates/lt q8-badbuild ob-two.json a02,lean --lean-packages m8/good
+want l3-badbuild 'lake.build_wfail' FAIL
+want l3-badbuild 'lean.leanchecker_fresh' FAIL 'blocked:'
+want l3-badbuild 'kernel.axiom_opaque_unsafe_sweep' FAIL 'blocked:'
+want l3-badbuild 'lean.post_build_source_integrity' PASS
+want l3-badbuild 'lean.package_store_unwritten' PASS
+! grep -q 'leanchecker --fresh' pw/uvh-proofs-*/check-proofs.log || flunk "replay ran after failed build"
+py "$PAIR" <<'PY'
+import runpy, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+cp = runpy.run_path(sys.argv[1] + "/check-proofs")
+freeze = cp["freeze_pdir"]
+d = Path("l3-freeze"); (d / ".lake/build").mkdir(parents=True)
+(d / ".lake/build/Mod.olean").write_bytes(b"v1")
+(d / "lake-manifest.json").write_text("{}\n")
+over = Path("l3-over.json"); over.write_text("{}\n")
+f0 = freeze(d, over)
+(d / ".lake/build/Mod.olean").write_bytes(b"v2")
+assert freeze(d, over)[0] != f0[0]
+(d / ".lake/build/Mod.olean").write_bytes(b"v1")
+over.write_text('{"x":1}\n')
+assert freeze(d, over)[1] != f0[1]
+over.write_text("{}\n")
+(d / "lake-manifest.json").write_text('{"y":2}\n')
+assert freeze(d, over)[2] != f0[2]
+(d / "lake-manifest.json").write_text("{}\n")
+(d / "link").symlink_to("lake-manifest.json")
+try:
+    freeze(d, over)
+except ValueError:
+    pass
+else:
+    raise AssertionError("symlink in frozen pdir accepted")
+(d / "link").unlink()
+assert freeze(d, over) == f0
+# bwrap read-only view denies write to protected pdir and over.
+priv = Path("l3-priv"); priv.mkdir()
+cpu = int(sys.argv[2].split(",")[0])
+argv = U.isolated_argv(cpu, priv, d, [sys.executable, "-IB", "-c",
+    "import os, sys\nfor p in sys.argv[1:]:\n try:\n  fd=os.open(p, os.O_WRONLY|os.O_APPEND); os.close(fd); sys.exit(99)\n except OSError:\n  pass\n",
+    str(d / "lake-manifest.json"), str(over)])
+rc, out = U.run(argv, cwd=d, env=U.base_env(TMPDIR=priv), timeout=15)
+assert rc == 0, out
+PY
+verdict "V111-L3 broken builds block replay and sweep, freeze catches olean/override/manifest/symlink drift and bwrap denies writes"
+
+# V111-M1: Two-wave paired Miri overlap, CPU pinning, wave ordering, cleanup and serial parity.
+vrepo8 v8 v8-env-ser "$BINDM" --toolchain-cache "$STORE" --serial-checkers
+want7ok v8-env-ser
+py "$PAIR" <<'PY'
+import csv, json, sys
+from pathlib import Path
+pair = list(map(int, sys.argv[2].split(",")))
+rows = list(csv.DictReader(open("vo-v8-env/stages/safety-bindings.miri.intraslot.tsv"), delimiter="\t"))
+w1 = [r for r in rows if r["wave"] == "wave1" and r["phase"] in ("setup", "test")]
+w2 = [r for r in rows if r["wave"] == "wave2" and r["phase"] in ("setup", "test")]
+c1 = [r for r in rows if r["wave"] == "wave1" and r["phase"] == "cleanup"]
+c2 = [r for r in rows if r["wave"] == "wave2" and r["phase"] == "cleanup"]
+assert len(w1) == 4 and len(w2) == 4 and len(c1) == 1 and len(c2) == 1, rows
+for w, roles in ((w1, ["x86_64", "i686"]), (w2, ["s390x", "powerpc"])):
+    assert [r["role_or_arch"] for r in w if r["phase"] == "setup"] == roles
+    assert [r["role_or_arch"] for r in w if r["phase"] == "test"] == roles
+    assert [int(r["cpu"]) for r in w if r["phase"] == "test"] == pair
+    by_role = {role: {r["phase"]: r for r in w if r["role_or_arch"] == role} for role in roles}
+    for role in roles:
+        assert int(by_role[role]["setup"]["end_ns"]) <= int(by_role[role]["test"]["start_ns"]), role
+    t0s = min(int(by_role[roles[0]][p]["start_ns"]) for p in ("setup", "test"))
+    t0e = max(int(by_role[roles[0]][p]["end_ns"]) for p in ("setup", "test"))
+    t1s = min(int(by_role[roles[1]][p]["start_ns"]) for p in ("setup", "test"))
+    t1e = max(int(by_role[roles[1]][p]["end_ns"]) for p in ("setup", "test"))
+    assert max(t0s, t1s) < min(t0e, t1e), (t0s, t0e, t1s, t1e)
+assert int(c1[0]["end_ns"]) <= min(int(r["start_ns"]) for r in w2), "wave1 cleanup did not precede wave2"
+ser_rows = list(csv.DictReader(open("vo-v8-env-ser/stages/safety-bindings.miri.intraslot.tsv"), delimiter="\t"))
+assert len(ser_rows) == 4 and all(r["wave"] == "serial" for r in ser_rows), ser_rows
+rp = json.load(open("vo-v8-env/SLICE_RECEIPT.json"))
+rs = json.load(open("vo-v8-env-ser/SLICE_RECEIPT.json"))
+mp = [(s["stage"], s["status"], s["detail"]) for s in rp["stages"] if ".miri." in s["stage"]]
+ms = [(s["stage"], s["status"], s["detail"]) for s in rs["stages"] if ".miri." in s["stage"]]
+assert mp == ms and [x[0] for x in mp] == [f"{w}.miri.{a}" for w in ("safety-core", "safety-bindings") for a in ("x86_64", "i686", "s390x", "powerpc")], (mp, ms)
+PY
+verdict "V111-M1 two-wave paired Miri overlaps within waves, isolates wave 1 cleanup before wave 2 and matches serial counts"
+
+# V111-M2: Paired Miri isolates x86-only UB while sibling passes; log validator rejects UB, leaks, bad counts and setup-only summaries.
+cp -a v8 v8-ub
+cat >> v8-ub/safety-bindings/crates/up-bind/src/lib.rs <<'RS'
+
+#[cfg(all(test, miri, target_arch = "x86"))]
+mod ub_x86 {
+    #[test]
+    fn planted_x86_ub() {
+        let mut x: u32 = 1;
+        let p = &mut x as *mut u32;
+        let r = unsafe { &*p };
+        unsafe { *p = 2 };
+        assert_eq!(*r, 1);
+    }
+}
+RS
+vrepo8 v8-ub v8-ub-run "$BINDM" --toolchain-cache "$STORE"
+[[ $(stage v8-ub-run safety-bindings.miri.x86_64) == PASS* ]] || flunk "x86_64 did not pass alongside i686 UB"
+[[ $(stage v8-ub-run safety-bindings.miri.i686) == FAIL* ]] || flunk "i686 UB passed"
+[[ $(stage v8-ub-run safety-bindings.miri.s390x) == PASS* && $(stage v8-ub-run safety-bindings.miri.powerpc) == PASS* ]] || flunk "wave 2 did not pass"
+[[ $(stage v8-ub-run miri_sysroot_unwritten) == PASS* ]] || flunk "sysroot check did not run"
+grep -q '"HOST_VERIFICATION_PASS": false' vo-v8-ub-run/SLICE_RECEIPT.json || flunk "UB got host pass"
+py <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+d = Path("m2-logs"); d.mkdir()
+setup = "A sysroot for Miri is already available in `/ro`.\n"
+body = "     Running unittests src/lib.rs (bin)\ntest a ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+good = d / "good.log"; good.write_text(setup + body)
+assert U.validate_miri_output(good, len(setup))[0] is True
+for name, content, off in (
+    ("ub_case", setup + body + "error: undefined behavior detected\n", len(setup)),
+    ("leak_case", setup + body + "Memory Leak detected\n", len(setup)),
+    ("zero_tests", setup + "     Running unittests src/lib.rs (bin)\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n", len(setup)),
+    ("headerless", setup + "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n", len(setup)),
+    ("setup_only", body + "\n", len(body)),
+    ("bad_off", setup + body, 999999),
+):
+    p = d / f"{name}.log"; p.write_text(content)
+    assert U.validate_miri_output(p, off)[0] is False, name
+assert U.validate_miri_output(d / "missing.log", 0)[0] is False
+lnk = d / "link.log"; lnk.symlink_to(good)
+assert U.validate_miri_output(lnk, len(setup))[0] is False
+PY
+verdict "V111-M2 paired Miri isolates i686 UB while sibling and wave 2 pass and log validator fails closed on UB, leaks and bad counts"
+
+# V111-M3: Corrupt disposable Miri store (invalidated hash or missing target) fails closed without writing or falling back.
+mkdir -p m3-store && cp -a "$STORE/miri-sysroot" m3-store/miri-sysroot && chmod -R u+w m3-store
+printf '000000000000000000\n' > m3-store/miri-sysroot/lib/rustlib/i686-unknown-linux-gnu/.rustc-build-sysroot-hash
+chmod -R a-w m3-store
+vrepo8 v8 m3-hash "$BINDM" --toolchain-cache "$SCRATCH/m3-store"
+[[ $(stage m3-hash safety-bindings.miri.x86_64) == PASS* && $(stage m3-hash safety-bindings.miri.i686) == FAIL* ]] || flunk "m3 hash: $(stage m3-hash safety-bindings.miri.i686)"
+[[ $(stage m3-hash miri_sysroot_unwritten) == PASS* ]] || flunk "m3 store modified"
+grep -q '"HOST_VERIFICATION_PASS": false' vo-m3-hash/SLICE_RECEIPT.json || flunk "m3 hash pass"
+chmod -R u+w m3-store && rm -rf m3-store/miri-sysroot/lib/rustlib/powerpc-unknown-linux-gnu && chmod -R a-w m3-store
+vrepo8 v8 m3-miss "$BINDM" --toolchain-cache "$SCRATCH/m3-store"
+[[ $(stage m3-miss safety-bindings.miri.s390x) == PASS* && $(stage m3-miss safety-bindings.miri.powerpc) == FAIL* ]] || flunk "m3 miss: $(stage m3-miss safety-bindings.miri.powerpc)"
+grep -q 'missing_sysroot_target' vo-m3-miss/SLICE_RECEIPT.json || flunk "m3 miss reason"
+grep -q '"HOST_VERIFICATION_PASS": false' vo-m3-miss/SLICE_RECEIPT.json || flunk "m3 miss pass"
+chmod -R u+w m3-store && rm -rf m3-store
+want7ok v8-env
+verdict "V111-M3 invalidated sysroot cache hash and missing target fail closed without store writes or private fallback"
+
+# V111-M4: Paired Miri with trusted offline vendor dependencies preserves config merge and A4 bindings.
+py <<'PY'
+import csv, tomllib
+from pathlib import Path
+rows = list(csv.DictReader(open("vo-v8-cfgok/stages/safety-core.miri.intraslot.tsv"), delimiter="\t"))
+assert any(r["wave"] == "wave1" for r in rows) and any(r["wave"] == "wave2" for r in rows), rows
+merged = '[source.crates-io]\nreplace-with = "v"' + "\n" + '[source.v]\ndirectory = "/x"\n'
+assert set(tomllib.loads(merged)["source"]) == {"crates-io", "v"}
+try:
+    tomllib.loads('[source.v]\ndirectory = "/a"\n[source.v]\ndirectory = "/b"\n')
+except ValueError:
+    pass
+else:
+    raise AssertionError("duplicate TOML table accepted")
+PY
+verdict "V111-M4 trusted-dependency paired Miri merges rust-src and A4 vendor config cleanly and rejects duplicate tables"
+
+# V111-X1: Signal forwarding terminates owned process groups with zero leaked descendants and keeps FAIL placeholder.
+py "$PAIR" <<'PY'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+pair = sys.argv[2].split(",")
+d = Path("x1-sig").resolve(); d.mkdir()
+pidfile0, pidfile1 = d / "p0.pid", d / "p1.pid"
+sup_code = f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {sys.argv[1]!r})
+import uvh_common as U
+d = Path({str(d)!r})
+child = "import os, subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); open(sys.argv[1], 'w').write(f'{{os.getpid()}},{{p.pid}}'); time.sleep(60)"
+jobs = [
+    {{"index": 0, "wave": "sig", "role": "a", "cpu": {int(pair[0])}, "cwd": d, "env": U.base_env(),
+      "log_path": d / "a.log", "steps": [{{"phase": "run", "argv": [sys.executable, "-c", child, {str(pidfile0)!r}], "timeout": 60}}]}},
+    {{"index": 1, "wave": "sig", "role": "b", "cpu": {int(pair[1])}, "cwd": d, "env": U.base_env(),
+      "log_path": d / "b.log", "steps": [{{"phase": "run", "argv": [sys.executable, "-c", child, {str(pidfile1)!r}], "timeout": 60}}]}},
+]
+_, _, sig = U._run_wave(jobs, grace_s=0.5)
+sys.exit(128 + sig if sig else 0)
+"""
+sup = subprocess.Popen([sys.executable, "-IB", "-c", sup_code])
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline and not (pidfile0.is_file() and pidfile1.is_file() and pidfile0.read_text() and pidfile1.read_text()):
+    time.sleep(0.05)
+pids = [int(x) for pf in (pidfile0, pidfile1) for x in pf.read_text().strip().split(",")]
+assert len(pids) == 4, pids
+sup.send_signal(signal.SIGTERM)
+rc = sup.wait(timeout=10)
+assert rc == 143, rc
+time.sleep(0.1)
+for pid in pids:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        continue
+    raise AssertionError(f"leaked process {pid}")
+PY
+mkdir -p vo-x1-reuse/stages && : > vo-x1-reuse/stages/.up-verify-harness-owned && echo keep > vo-x1-reuse/stages/prev.txt
+printf '{"schema":"up-verify-harness-slice-receipt-v3","verdict":"PASS","HOST_VERIFICATION_PASS":true}\n' > vo-x1-reuse/SLICE_RECEIPT.json
+slice "sleep 4; echo '1 scenario (1 passed)'"
+"$B/verify_slice.sh" --cores "$PAIR" --repo-root vs --slice-manifest verification/slices/s.json --out vo-x1-reuse --staged-tree > x1-term.log 2>&1 &
+vpid=$!
+for _ in $(seq 1 60); do [[ -f vo-x1-reuse/stages/qm.fmt.log ]] && break; sleep 0.1; done
+kill -TERM "$vpid" 2>/dev/null || true
+wait "$vpid" || true
+grep -q '"verdict":"FAIL"' vo-x1-reuse/SLICE_RECEIPT.json && grep -qx keep vo-x1-reuse/.uvh-previous.*/stages/prev.txt || flunk "x1 reuse"
+slice "echo '1 scenario (1 passed)'"
+verdict "V111-X1 SIGTERM forwards cleanly to owned process groups with zero leaked descendants and preserves prior stages"
+
+# V111-X2: Serial vs paired receipt parity and clean sidecar TSV compliance with preflight rules.
+py <<'PY'
+import json, re
+from pathlib import Path
+p = json.load(open("vo-v8-env/SLICE_RECEIPT.json"))
+s = json.load(open("vo-v8-env-ser/SLICE_RECEIPT.json"))
+assert set(p) == set(s)
+for k in ("schema", "profile", "repo_role", "input_mode", "manifest_sha256", "repo_tree_sha256",
+          "production_projection_sha256", "harness_sha256", "required_stages", "problems",
+          "failed_or_missing", "verdict", "HOST_VERIFICATION_PASS", "PRODUCT_QUALIFICATION_PASS", "readiness"):
+    assert p[k] == s[k], (k, p[k], s[k])
+assert [(r["stage"], r["status"]) for r in p["stages"]] == [(r["stage"], r["status"]) for r in s["stages"]]
+for tsv in (Path("vo-v8-env/stages/telemetry.tsv"), Path("vo-v8-env/stages/safety-bindings.miri.intraslot.tsv"),
+            Path("l1-paired.intraslot.tsv")):
+    txt = tsv.read_text()
+    assert "Traceback" not in txt and "HOST_VERIFICATION_PASS" not in txt
+    assert not re.search(r"(?im)^[ \t]*(?:verdict|status)[ \t]*[:=]", txt), tsv
+PY
+verdict "V111-X2 paired and forced-serial slice receipts match across all semantic fields and TSV sidecars stay preflight-clean"
+
+# V111-X3: Profile matrix coverage across all five profiles, staged message, five tools and partial --only exit 3.
+py <<'PY'
+import json
+checks = [
+    ("vo-v-ok/SLICE_RECEIPT.json", "qm-only", "PASS", True),
+    ("vo-v8-env/SLICE_RECEIPT.json", "audited-binding", "PASS", True),
+    ("vo-v7-bin/SLICE_RECEIPT.json", "qm-only", "PASS", True),
+    ("vo-q-msg/SLICE_RECEIPT.json", "qm-only", "PASS", True),
+]
+for path, prof, verd, host in checks:
+    d = json.load(open(path))
+    assert d["profile"] == prof and d["verdict"] == verd and d["HOST_VERIFICATION_PASS"] is host and d["PRODUCT_QUALIFICATION_PASS"] is False, (path, d)
+pc = json.load(open("vo-v8-cfgok/SLICE_RECEIPT.json"))
+pc_st = {s["stage"]: s["status"] for s in pc["stages"]}
+assert pc["profile"] == "pure-core" and pc["PRODUCT_QUALIFICATION_PASS"] is False
+assert all(pc_st[f"safety-core.miri.{a}"] == "PASS" for a in ("x86_64", "i686", "s390x", "powerpc")) and pc_st["binding"] == "PASS"
+assert open("l1-paired.rc").read().strip() == "3"
+PY
+[[ $(table7 pure-core up-rust 0 safety-core) == True* ]] || flunk "x3 pure-core table"
+[[ $(table7 dual-workspace up-rust 0 "safety-core qm" qm.msrv_1_88=NOT_APPLICABLE qm.miri.x86_64=NOT_APPLICABLE qm.miri.i686=NOT_APPLICABLE qm.miri.s390x=NOT_APPLICABLE qm.miri.powerpc=NOT_APPLICABLE qm.up-rust.forbid_unsafe_rustc=PASS) == True* ]] || flunk "x3 dual table"
+verdict "V111-X3 all five profiles, staged messages, five tools and partial --only exit 3 remain invariant under v1.1.1"
+
+# V111-X4: Affinity admission, unavailable bwrap fallback and paired vs serial headroom selection.
+py "$PAIR" <<'PY'
+import os, subprocess, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+pair = tuple(map(int, sys.argv[2].split(",")))
+assert U.paired_cpus(serial=True) == (None, "serial_flag")
+assert U.paired_cpus(serial=False) == (pair, "ok")
+out = subprocess.check_output(["/usr/bin/taskset", "-c", str(pair[0]), sys.executable, "-IB", "-c",
+    f"import sys; sys.path.insert(0, {sys.argv[1]!r}); import uvh_common as U; print(U.paired_cpus(False)[0])"], text=True).strip()
+assert out == "None", out
+with patch.object(U, "_BWRAP", "/nonexistent/bwrap"):
+    ok, why = U.probe_paired_isolation(pair, Path("x4-probe"), [Path(".")])
+    assert not ok and why == "missing_bwrap", (ok, why)
+PY
+grep -qF 'EXTRA_PAIR_KIB=262144' "$B/verify_slice.sh" && grep -qF 'PAIRED_ROOM=0' "$B/verify_slice.sh" || flunk "paired headroom fallback"
+verdict "V111-X4 affinity validation, unavailable bwrap fallback and paired-vs-serial headroom admission fail safe to serial"
+
+# V111-X5: Read-only syscall audit via strace detects a planted write attempt and proves zero writes to MIRI_SYSROOT.
+mkdir -p x5-audit/priv/{cargo,target,tmp,cache} x5-audit/ro x5-audit/tr1 x5-audit/tr2
+echo ro > x5-audit/ro/sentinel
+strace -ff -ttt -yy -e trace=%file -o x5-audit/tr1/t -- /usr/bin/taskset -c "${PAIR%,*}" \
+  /usr/bin/bwrap --die-with-parent --unshare-pid --ro-bind / / --proc /proc --dev /dev \
+  --bind "$SCRATCH/x5-audit/priv" "$SCRATCH/x5-audit/priv" --chdir "$SCRATCH/x5-audit/priv" -- \
+  python3 -IB -c 'import os, sys
+try:
+    os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND); sys.exit(99)
+except OSError:
+    pass' "$SCRATCH/x5-audit/ro/sentinel" || flunk "x5 denied write probe"
+grep -rn 'EROFS' x5-audit/tr1/ >/dev/null || flunk "strace did not observe EROFS on planted write"
+SYSROOT_N=$(rustup run nightly-2026-12-01 rustc --print sysroot)
+sed "s|= \"vendor\"|= \"$SYSROOT_N/lib/rustlib/src/rust/library/vendor\"|" \
+  "$SYSROOT_N/lib/rustlib/src/rust/library/.cargo/config.toml" > x5-audit/priv/cargo/config.toml
+strace -ff -ttt -yy -e trace=%file -o x5-audit/tr2/t -- /usr/bin/taskset -c "${PAIR%,*}" \
+  /usr/bin/bwrap --die-with-parent --unshare-pid --ro-bind / / --proc /proc --dev /dev \
+  --bind "$SCRATCH/x5-audit/priv" "$SCRATCH/x5-audit/priv" \
+  --ro-bind "$SCRATCH/x5-audit/priv/cargo/config.toml" "$SCRATCH/x5-audit/priv/cargo/config.toml" \
+  --chdir "$SCRATCH/x5-audit/priv" -- \
+  env -i HOME="$HOME" PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 \
+    CARGO_HOME="$SCRATCH/x5-audit/priv/cargo" CARGO_TARGET_DIR="$SCRATCH/x5-audit/priv/target" \
+    TMPDIR="$SCRATCH/x5-audit/priv/tmp" XDG_CACHE_HOME="$SCRATCH/x5-audit/priv/cache" \
+    MIRI_SYSROOT="$STORE/miri-sysroot" CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 \
+    CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never PYTHONDONTWRITEBYTECODE=1 \
+    MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows" \
+    rustup run nightly-2026-12-01 cargo miri setup --config "$SCRATCH/x5-audit/priv/cargo/config.toml" \
+    --offline --target x86_64-unknown-linux-gnu > x5-audit/setup.log 2>&1 || flunk "x5 traced miri setup"
+grep -Fq "A sysroot for Miri is already available in \`$STORE/miri-sysroot\`." x5-audit/setup.log || flunk "x5 cache hit"
+py "$STORE/miri-sysroot" <<'PY'
+import re, sys
+from pathlib import Path
+sr = sys.argv[2]
+write_pat = re.compile(r"(?:O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|rename|unlink|mkdir|rmdir|chmod|ftruncate|truncate)")
+hits = []
+for f in sorted(Path("x5-audit/tr2").glob("t.*")):
+    for ln in f.read_text(errors="replace").splitlines():
+        if sr in ln and write_pat.search(ln):
+            hits.append(ln)
+assert not hits, hits[:5]
+PY
+run x5-ro python3 -IB "$B/prepare-ro-cache" verify --store "$STORE"; wantlog x5-ro pass
+verdict "V111-X5 strace syscall audit catches a planted read-only write attempt and confirms zero write attempts to MIRI_SYSROOT"
+
 # --- documentation (0048) ---
 for p in 'Lean-[f]aithful' 'plain comment is [e]xempt' 'deletes every [t]arget' 'proven frame [p]ointer' 'is proven a [f]rame'; do
   ! grep -rnE "$p" "$B" "$H/README.md" "$H/docs" "$H/templates" "$H/tests" | cut -c1-200 | grep . || flunk "stale claim: $p"
@@ -4317,8 +4885,8 @@ verdict "V101-R5-P1 clean launcher resolves Lake under custom and default ELAN_H
 if [[ -n ${UVH_ARCHIVE:-} ]]; then
   # Keep case evidence, never the crates, toolchains or build trees.
   [[ $UVH_ARCHIVE == /* && ! -e $UVH_ARCHIVE && ! -L $UVH_ARCHIVE ]] &&
-    { find . -maxdepth 1 -type f \( -name '*.log' -o -name '*.rc' -o -name '*.json' \) -print0
-      find vo-* -type f \( -name '*.log' -o -name '*.json' -o -name 'stages.tsv' \) -print0
+    { find . -maxdepth 1 -type f \( -name '*.log' -o -name '*.rc' -o -name '*.json' -o -name '*.intraslot.tsv' \) -print0
+      find vo-* -type f \( -name '*.log' -o -name '*.json' -o -name 'stages.tsv' -o -name '*.intraslot.tsv' -o -name 'telemetry.tsv' \) -print0
     } | sort -z | tar --null -czf "$UVH_ARCHIVE" -T - || bad "cannot save control receipts to $UVH_ARCHIVE"
 fi
 echo

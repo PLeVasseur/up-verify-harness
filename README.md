@@ -214,7 +214,7 @@ symlink.
   partial companion of the same type and module. Failed sweeps stop the runners. The sweep does
   not prove the behavior of that IO loop or establish that observations implement the spec.
 
-## Read-only toolchain store
+## Read-only toolchain store and intra-slot parallelism (v1.1.1)
 
 `check-proofs` used to copy about 8 GiB of prebuilt Lean packages into every run. It now reads them in
 place from one store that all concurrent runs share. Make the store once, from an existing toolchain
@@ -223,7 +223,7 @@ cache (which is only read):
 ```
 bin/prepare-ro-cache prepare --source <toolchain-cache> --dest <new dir>   # copy, check, chmod -R a-w
 bin/prepare-ro-cache verify  --store <dir> [--digests]
-bin/verify_slice.sh ... --toolchain-cache <dir>
+bin/verify_slice.sh ... --toolchain-cache <dir> [--serial-checkers]
 ```
 
 * Lake 5.0.0 gets `--packages <file>`, a list of path packages (`"copy": false`) that the harness writes
@@ -243,6 +243,30 @@ bin/verify_slice.sh ... --toolchain-cache <dir>
 * The store also holds the Miri sysroot, fingerprinted before and after use. Without a store, or with `--copy-packages`, a run builds a private
   one. No run uses `$HOME/.cache/miri`, which a run with other flags would wipe.
 * `--copy-packages` keeps the old behaviour for a writable cache and needs about 9 GiB of scratch.
+* **Intra-slot parallelism (`v1.1.1`):** When running on one of the six allowed physical two-core pairs
+  (`4,5` through `14,15`) with a verified read-only store and unprivileged `/usr/bin/bwrap` available,
+  the harness overlaps two read-only workers inside the single assigned slot without adding heavy slots,
+  tools, profiles, or receipt JSON fields:
+  * **Paired `leanchecker --fresh`:** For two-root proof projects (release root plus witness module),
+    after a single clean `lake --no-cache --wfail build` and unchanged `lake-manifest.json`, both roots
+    are replayed concurrently on the two cores inside read-only `bwrap` views using resolved pinned
+    absolute `lake` and `leanchecker` binaries. Full project, override, and manifest digests are frozen
+    across the replays; any build, manifest, replay, or freeze failure blocks `UvhSweep` while source
+    and store postchecks still execute. Results and logs are emitted in deterministic input order.
+  * **Two-wave paired Miri:** Each safety workspace runs two waves (`x86_64`+`i686`, then `s390x`+`powerpc`)
+    inside read-only `bwrap` views with disjoint private `CARGO_HOME`, `CARGO_TARGET_DIR`, `TMPDIR`,
+    `XDG_CACHE_HOME`, `CARGO_BUILD_JOBS=1`, `RAYON_NUM_THREADS=1`, and a read-only overlaid `config.toml`
+    checked by SHA-256 before and after setup and test. Each target advances from `setup` to `test` only
+    after verifying the pinned warm-sysroot cache-hit line, the original `MIRI_SYSROOT` fingerprint is
+    rechecked between waves, private worker trees are reaped between waves, and stages are recorded
+    strictly in registry order by the parent Bash launcher.
+  * **Automatic serial selection:** Passing `--serial-checkers`, having a single Lean root, using
+    `--copy-packages`, lacking a verified read-only store, running on unassigned affinity, lacking
+    working `bwrap` isolation, or having scratch headroom for serial only selects the original serial
+    paths before dispatch (no automatic retry after a started pair fails).
+  * **Telemetry outside JSON receipts:** Per-process monotonic intervals (`stages/proofs.intraslot.tsv`,
+    `stages/<workspace>.miri.intraslot.tsv`) and per-stage wall-time/cgroup memory telemetry
+    (`stages/telemetry.tsv`) are recorded outside JSON receipts and confer no qualification credit.
 
 `verify_slice.sh` deletes each stage's build tree once that stage is recorded, and keeps the sources, the
 vendor copies and `qm/target` for the binding (`stages/scratch_at_binding.txt` lists what was left).
