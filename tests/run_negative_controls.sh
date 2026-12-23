@@ -2611,7 +2611,7 @@ pos = {"comments": "/-- an axiom, unsafe -/\ndef a := 1 -- sorry\n/- opaque /- m
        "names": "def a := Gen.Permit.impl.admit b\ndef b := (p).admit\ndef c := `sorry\ntheorem init : True := trivial\nexport Foo (bar)\n",
        "constructors": "inductive R where\n  | opaque (route : Nat)\n  | axiom\n  | plain\n", "attribute strings": '@[rust_fun "core::init"] def a := 1\n',
        "characters": "def a := ['\"', '\\'', '\\\\', 'x', '\\x41']\ndef x' := a'\ndef p := f \u207b\u00b9' s\n", "escaped names": "def \u00abaxiom\u00bb := 1\ndef \u00aba \" b\u00bb := 2\n",
-       "interpolation": 'def a := s!"a \\{ {f "x" {a := 1}} -- axiom"\ndef b := panic! "x"\n', "imports": "import Lean.Data\nimport Mathlib\n"}
+       "interpolation": 'def a := s!"a \\{ {f "x" {a := 1}} -- axiom"\ndef b := panic! "x"\n', "imports": "import Leanish.Data\nimport Mathlib\n"}
 bad = [k for k, v in neg.items() if not U.lean_statement_hits(v)] + [(k, h) for k, v in pos.items() if (h := U.lean_statement_hits(v))]
 print("    ", bad) if bad else None
 sys.exit(bool(bad))
@@ -2763,7 +2763,7 @@ mp pr8-cprev q8-rev good --copy-packages; want pr8-cprev 'a02.lake_cannot_redire
 verdict "V101-P3 --copy-packages still stages a private copy, from a read-only or a writable cache, and the copy can be deleted; a wrong revision still fails"
 
 run ro8-ok python3 -IB "$B/prepare-ro-cache" verify --store "$STORE"; wantlog ro8-ok pass
-mkdir -p st8/lean-template/.lake st8/tc/aeneas/backends/lean/.lake st8/miri-sysroot && cp -a m8/pk st8/lean-template/.lake/packages && cp q8/lake-manifest.json st8/lean-template/
+mkdir -p st8/lean-template/.lake st8/tc/aeneas/backends/lean/.lake st8/miri-sysroot && cp -a m8/pk st8/lean-template/.lake/packages && cp q8/lake-manifest.json q8/lean-toolchain q8/lakefile.toml st8/lean-template/
 echo 'import Lake' > st8/tc/aeneas/backends/lean/lakefile.lean
 py "$MREV" <<'PY'
 import json, sys
@@ -3107,6 +3107,263 @@ for t in x86_64 i686 s390x powerpc; do
 done
 want7ok v8-mcp
 verdict "V101-R2-S4 private cargo miri setup receives the same explicit config as test and all four targets run"
+
+# --- v1.0.1 Round 3 ---
+# Use a tiny real backend with no executables for --only a02,lean. No rejected case may reach Lake.
+mkdir -p r3-tc/backends/lean/.lake
+ln -s r3-tc r3-tc-link
+mkdir r3-bad
+ln -s ../r3-tc/backends r3-bad/backends
+mkdir -p r3-end/backends
+ln -s ../../r3-tc/backends/lean r3-end/backends/lean
+for kind in leaf ancestor root; do
+  cp -a m8/nested "m8/$kind" && chmod -R u+w "m8/$kind"
+  case $kind in
+    leaf) item=m8/$kind/minidep/libs/mini ;;
+    ancestor) item=m8/$kind/minidep/libs ;;
+    root) item=m8/$kind/minidep ;;
+  esac
+  mv "$item" "$item-real" && ln -s "$(basename "$item")-real" "$item"
+  ro "$kind"
+done
+cp -a q8-nested r3-table
+sed -i -E 's|^git = (.*)$|git = { url = \1, subDir = "libs/mini" }|; /^subDir =/d' r3-table/lakefile.toml
+for bad in stale escape omitted; do
+  cp -a r3-table "r3-$bad"
+  case $bad in
+    stale) sed -i 's|libs/mini|libs/stale|' r3-stale/lakefile.toml ;;
+    escape) sed -i 's|libs/mini|../escape|' r3-escape/lakefile.toml ;;
+    omitted) sed -i 's|, subDir = "libs/mini"||' r3-omitted/lakefile.toml ;;
+  esac
+done
+for mode in ro copy; do
+  flags=()
+  if [[ $mode == copy ]]; then flags=(--copy-packages); fi
+  for c in 'leaf q8-nested leaf symlink' 'ancestor q8-nested ancestor symlink' 'root q8-nested root symlink' \
+           'revision q8-rev good pinned' 'dirty q8 dirty modified' 'stale r3-stale nested subDir' \
+           'escape r3-escape nested subDir' 'omitted r3-omitted nested subDir' \
+           'r3-tc-link q8 good symlink' 'r3-bad q8 good symlink' 'r3-end q8 good symlink'; do
+    read -r k proj cache why <<< "$c"
+    n=r3-$mode-$k
+    tc=r3-tc
+    if [[ $k == r3-* ]]; then tc=$k; fi
+    AENEAS_DIR="$SCRATCH/$tc" mp "$n" "$proj" "$cache" "${flags[@]}"
+    want "$n" 'a02.lake_cannot_redirect_upprotocol' FAIL "$why"
+    nolake "$n"; notrace "$n"
+    [[ $(cat "$n.rc") == 1 && ! -e $(echo pw/uvh-proofs-*/lake-packages.json) ]] || flunk "$n exit or override"
+    grep -q '"verdict": "FAIL"' "$n.json" || flunk "$n verdict"
+  done
+  want "pr8-$([[ $mode == ro ]] && echo ok || echo cp)" 'a02.lake_cannot_redirect_upprotocol' PASS
+  verdict "V101-R3-P-$mode linked checkout components, wrong or dirty Git revision, bad Git tables and linked Aeneas paths fail A02 before Lake or overrides"
+done
+
+py <<'PY'
+import json, shutil, subprocess, sys, tomllib
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+d, cache = Path("r3-table"), Path("m8/nested")
+toml = d / "lakefile.toml"
+root, libs = d / ".lake/packages", "libs/mini"
+formats = ['git = "local"\nsubDir = "libs/mini"', 'git = {url="local", subDir="libs/mini"}',
+           'source = {type="git",url="local",subDir="libs/mini"}',
+           'git = {url="local",subDir="libs/mini"}\nsource = {type="path",dir="ignored"}\nsubDir="ignored"']
+original = toml.read_text()
+for idx, form in enumerate(formats + ['path="vendor"\ngit="ignored"\nsource={type="path",dir="ignored"}']):
+    toml.write_text(original.replace(next(x for x in original.splitlines() if x.startswith("git = ")), form))
+    name = f"normalized-{idx}.toml"
+    subprocess.run(["lake", "translate-config", "toml", name], cwd=d, check=True)
+    native = tomllib.loads((d / name).read_text())["require"][0]
+    req = U.lake_toml(d)["require"][0]
+    out = []
+    dirs = U._require_dirs(d, root, req, "test", out, {"minidep": Path(libs)})
+    assert not out and len(dirs) == 1, (req, out)
+    if "path" in native:
+        assert idx == len(formats) and dirs[0][1] == d / native["path"] == d / "vendor"
+        continue
+    assert native["git"] == "local" and dirs[0][1] == root / "minidep" / native["subDir"] == root / "minidep" / libs
+    store = U.package_store(d, packages=cache)
+    assert not U.lake_redirects(d, trusted=[cache], store=store, pinned_git=True)
+    assert Path(U.package_overrides(d, store)[0]["dir"]) == cache.resolve() / "minidep" / libs
+    shutil.copytree(cache, root, symlinks=True)
+    assert not U.lake_redirects(d, trusted=[root], pinned_git=True)
+    assert any("identity" in e for e in U.lake_redirects(d, pinned_git=True))
+    subprocess.run(["chmod", "-R", "u+w", root], check=True)
+    shutil.rmtree(root)
+toml.write_text(original)
+for bad in ("../evil", ".", "..", "", "x/y", "x\n"):
+    out = []
+    assert not U._require_dirs(d, root, {"name": bad, "git": "u"}, "test", out, {}) and out
+for bad in ({"url":"u", "extra":1}, {"subDir":"libs/mini"}, 42):
+    out = []
+    req = {"name":"mini","git":bad,"source":{"type":"path","dir":"ignored"}}
+    assert not U._require_dirs(d, root, req, "test", out, {}) and out
+assert U._config_problems({"require":[{"name":"mini","git":{"url":"u","extra":1}}]}, "test")
+for shape in ('git="u"', 'git={url="u"}', 'source={type="git",url="u"}'):
+    req = {"name":"minidep", **tomllib.loads(shape)}
+    out = []
+    assert not U._require_dirs(d, root, req, "test", out, {"minidep":Path(libs)}) and "subDir" in out[0]
+    assert U._require_dirs(d, root, req, "test", [], {"minidep":Path()})[0][1] == root / "minidep"
+PY
+verdict "V101-R3-T1 native Lake selects path, scalar Git, Git tables and source consistently with both package modes"
+
+# A successful miniature prepare uses only a stand-in for the expensive Miri construction.
+# The suite also verifies the real prepared four-target store above.
+py <<'PY'
+import os, runpy, shutil, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+main = runpy.run_path(str(Path(sys.argv[1]) / "prepare-ro-cache"))["main"]
+def snapshot(root):
+    return {p.relative_to(root): (p.lstat().st_mode, os.readlink(p) if p.is_symlink() else
+            U.sha256_file(p) if p.is_file() else None) for p in [root, *root.rglob("*")]}
+def attempt(label, link=None, late=False):
+    src, dest = Path("r3-src-" + label), Path("r3-out-" + label)
+    shutil.copytree("r2-store", src, symlinks=True)
+    os.chmod(src, 0o755)
+    lake = src / "tc/aeneas/backends/lean/.lake"
+    lake.chmod(0o755)
+    archive = Path("lean-build-aeneas-test.tar.gz")
+    (lake / archive).write_bytes(b"source archive")
+    if link:
+        target = src / link
+        target.parent.chmod(0o755)
+        if target.is_dir():
+            target.chmod(0o755)
+        target.rename(src / "saved")
+        target.symlink_to((src / "saved").absolute())
+    before = snapshot(src)
+    with patch.object(sys, "argv", ["prepare-ro-cache", "prepare", "--source", str(src), "--dest", str(dest)]), \
+         patch.dict(main.__globals__, build_sysroot=lambda p: p.mkdir()) as env:
+        if late:
+            def fail(store, digests):
+                assert not (store.stat().st_mode & 0o222)
+                return ["injected post-lock failure"]
+            env["verify"] = fail
+        try:
+            result = main()
+        except SystemExit as e:
+            assert (link and "symlink" in str(e)) or (late and "post-lock failure" in str(e)), e
+            assert not os.path.lexists(dest)
+        else:
+            assert not link and not late and result == 0
+            assert not (dest / lake.relative_to(src) / archive).exists()
+            assert not env["verify"](dest, True)
+    assert before == snapshot(src), label
+attempt("ok")
+attempt("late", late=True)
+for i, link in enumerate(("tc", "tc/aeneas", "tc/aeneas/backends", "tc/aeneas/backends/lean", "tc/aeneas/backends/lean/.lake",
+                          "lean-template", "lean-template/.lake", "lean-template/lakefile.toml",
+                          "lean-template/lake-manifest.json", "lean-template/lean-toolchain")):
+    attempt(str(i), link)
+PY
+verdict "V101-R3-R1 source names, links, modes and bytes survive preparation, rejected ancestors and failed post-lock verification with no failed store left behind"
+
+for k in pin hex; do
+  cp -a r2-store "r3-$k" && chmod -R u+w "r3-$k"
+  if [[ $k == pin ]]; then echo invalid > r3-pin/lean-template/lean-toolchain; why=lean-toolchain
+  else sed -i "s/\"$(printf 'a%.0s' {1..64})\"/null/g" r3-hex/RO_STORE.json; why=content_sha256; fi
+  chmod -R a-w "r3-$k"
+  run "r3-check-$k" "$B/prepare-ro-cache" verify --store "r3-$k"
+  wantlog "r3-check-$k" fail "$why"; notrace "r3-check-$k"
+done
+py <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+try:
+    U.checked_path("")
+except SystemExit as e:
+    assert "empty" in str(e)
+else:
+    raise AssertionError("empty path")
+assert U.read_only_tree("")[-1] == ""
+root = Path("r3-links")
+sub = root / "real"
+sub.mkdir(parents=True)
+(sub/"file").touch(mode=0o444)
+(sub/"link").symlink_to("file")
+sub.chmod(0o555)
+root.chmod(0o555)
+args = dict(allow_internal_file_symlinks=True)
+assert not U.read_only_tree(root, link_root=sub, **args)[0]
+Path("r3-alias").symlink_to(sub)
+assert U.read_only_tree(root, link_root="r3-alias", **args)[0]
+PY
+verdict "V101-R3-R2 normal store verification checks the Lean pin and hex digests, rejects empty paths and validates relative link roots"
+
+TMPDIR=/dev/shm vslice r3-tmpfs --staged-tree
+wantlog r3-tmpfs fail "is a tmpfs"
+py <<'PY'
+import json
+from pathlib import Path
+r = json.loads(Path("vo-r3-tmpfs/SLICE_RECEIPT.json").read_text())
+assert r["verdict"] == "FAIL" and "is a tmpfs" in r["reason"] and Path("r3-tmpfs.rc").read_text().strip() == "2"
+PY
+verdict "V101-R3-S1 tmpfs preflight reports its reason in the failure receipt"
+
+cat > r3-constructors.lean <<'LEAN'
+inductive Key where | plain | opaque
+def isOpaque : Key → Bool | .opaque => true | .plain => false
+inductive Cmd where
+  | start | axiom
+def one : Nat := 1
+inductive Kind where
+  | opaque deriving Repr
+inductive Doc where
+  /-- doc -/ | opaque
+def two := 2
+inductive Vis where
+  | private opaque
+  | protected axiom
+inductive Words where | macro | syntax | elab
+inductive Bare | axiom
+inductive Arg (α : Type) where | opaque (n : α) | axiom : Arg α
+LEAN
+(cd a1 && lean --stdin) < r3-constructors.lean > r3-constructors.log 2>&1 || flunk "Lean rejected constructors"
+evp r3-ctor "$EVH$(cat r3-constructors.lean)"
+want r3-ctor 'lean.hand_written_hygiene' PASS
+[[ $(cat r3-ctor.rc) == 3 ]] && grep -q '"verdict": "PARTIAL"' r3-ctor.json || flunk "hygiene focus must be PARTIAL"
+cp -a or/lean or/lean-ctor && cat r3-constructors.lean >> or/lean-ctor/Main.lean
+oracle r3-o-ctor '{"lean_project":"lean-ctor"}'
+want r3-o-ctor 'spec.pinned_origin' PASS; want r3-o-ctor '.*' PASS
+verdict "V101-R3-L1 both clients accept Lean constructors on compact and separate lines with modifiers, docs and deriving"
+
+for k in bars import; do
+  if [[ $k == bars ]]; then
+    body='notation "|" x "|" => x\ndef y (x : Nat) := |\nx\n|\naxiom\nsecret : False\n'
+    why='axiom'
+  else
+    body='import Lean.Elab\nimport Lean.Meta\n'
+    why='import Lean'
+  fi
+  printf '%b' "$body" | (cd a1 && lean --stdin) > "r3-$k-native.log" 2>&1 || flunk "$k native Lean"
+  evp "r3-$k" "$body"
+  want "r3-$k" 'lean.hand_written_hygiene' FAIL "$why"
+  cp -a or/lean "or/lean-$k"
+  if [[ $k == bars ]]; then printf '\n%b' "$body" >> "or/lean-$k/Main.lean"
+  else { printf '%b' "$body"; cat or/lean/Main.lean; } > "or/lean-$k/Main.lean"; fi
+  oracle "r3-o-$k" "{\"lean_project\":\"lean-$k\"}"
+  want "r3-o-$k" 'spec.pinned_origin' FAIL "statement-level ban"
+  want "r3-o-$k" 'spec.pinned_origin' FAIL "$why"
+done
+py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+for mod in ("Lean.Data", "Lean.Elab", "Lean.Meta", "«Lean».Meta"):
+    for prefix in ("import", "module\npublic import", "module\nimport all", "module\nmeta import"):
+        assert U.lean_statement_hits(f"{prefix} {mod}")
+for word in ("axiom", "opaque"):
+    for bar in ("|x| ", "|x| \n", "|\nx\n|\n"):
+        assert U.lean_statement_hits(f"inductive T where | opaque\ndef y := {bar}{word}\nsecret : False")
+for tactic in ("sorry", "admit", "native_decide"):
+    assert U.lean_statement_hits(f"inductive T where | plain\nexample : True := by first | {tactic}")
+PY
+verdict "V101-R3-L2 actual declarations after closing bars, focusing tactics and imports under Lean stay banned"
 
 # --- documentation (0048) ---
 for p in 'Lean-[f]aithful' 'plain comment is [e]xempt' 'deletes every [t]arget' 'proven frame [p]ointer' 'is proven a [f]rame'; do
