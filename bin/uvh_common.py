@@ -1227,7 +1227,8 @@ def registry_repo(registry: dict, role: str) -> dict:
     return hits[0]
 
 
-PROFILES = ("pure-core", "dual-workspace", "shell-only", "audited-binding", "bootstrap-only")
+QM_GLOSS = '`qm/` is the non-safety-critical Rust Edition 2024 `std` workspace with its own `Cargo.lock` and no formal extraction. QM denotes ISO 26262 Quality Management scope and makes no certification claim.'
+PROFILES = ("pure-core", "dual-workspace", "qm-only", "audited-binding", "bootstrap-only")
 
 
 CRATE_NAME = re.compile(r"[a-z_][a-z0-9_]*")
@@ -1525,10 +1526,10 @@ def toolchain_pins() -> dict:
     return load_json(HARNESS / "registry" / "TOOLCHAIN_PINS.json")
 
 
-def rustc_pin_problem(rustc) -> str:
+def rustc_pin_problem(rustc, pin=None) -> str:
     """"" when `rustc -Vv` reports exactly the pinned stable release and commit-hash, else why not.
     This checks what the executable says about itself; it does not authenticate the executable."""
-    pin = toolchain_pins()["stable"]
+    pin = pin or toolchain_pins()["stable"]
     rc, out = run([rustc, "-Vv"])
     said = dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
     want = {"release": pin["release"], "commit-hash": pin["commit"]}
@@ -1565,3 +1566,50 @@ def base_env(**extra) -> dict:
     env.update({"LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "CARGO_TERM_COLOR": "never", "CARGO_INCREMENTAL": "0"})
     env.update({k: str(v) for k, v in extra.items()})
     return env
+
+
+def stable_tools():
+    """Resolve one installation for metadata and native work, independent of directory overrides."""
+    pin = toolchain_pins()["stable"]
+    channel = pin["toolchain"]
+    rc, path = run(["rustup", "which", "--toolchain", channel, "rustc"])
+    if rc:
+        raise ValueError(f"{channel}: {path}")
+    bindir = Path(path.strip()).parent
+    problem = rustc_pin_problem(bindir / "rustc", pin)
+    if problem:
+        raise ValueError(problem)
+    info = {"channel": channel, "bindir": str(bindir), "rustc": pin["commit"], "release": pin["release"],
+            "rustc_path": str(bindir / "rustc"), "cargo_path": str(bindir / "cargo")}
+    for tool in ("cargo", "clippy-driver"):
+        rc, out = run([bindir / tool, "-V"])
+        version = pin["release"] if tool == "cargo" else "0.1." + pin["release"].split(".")[1]
+        if rc or not out.startswith(("cargo" if tool == "cargo" else "clippy") + " " + version + " ") or (
+                tool != "cargo" and pin["commit"][:9] not in out):
+            raise ValueError(f"{bindir / tool}: {out!r} differs from {pin}")
+        info[tool] = out.strip()
+    return info
+
+
+def tck_summary(text):
+    """One complete, unambiguous scenario result across the entire combined log."""
+    candidates = []
+    for line in text.splitlines():
+        # A passing feature row includes a free-form scenario title and a step count.
+        # The title may itself describe a failed operation.
+        if re.fullmatch(r"\s*PASS\s+\S+\.feature:\d+ \[.+\] .+ \(\d+ steps?\)\s*", line):
+            continue
+        if re.match(r"\s*(?:FAIL(?:ED)?|SKIP(?:PED)?|UNDEFINED|PENDING)\b", line):
+            return None
+        if re.match(r"\s*test (?:result:\s*FAILED\b|.+ \.\.\. FAILED\b)", line):
+            return None
+        if re.search(r"\b(?:scenarios?|steps?)\b", line, re.I) and re.search(
+                r"\b(?:failed|skipped|undefined|pending)\b", line, re.I):
+            return None
+        if re.search(r"\b\d+\s+scenarios?\b|^\s*scenarios?\s*[:(]", line, re.I):
+            candidates.append(line)
+    if len(candidates) == 1:
+        match = re.fullmatch(r"[ \t]*([1-9][0-9]*) scenarios? \(([1-9][0-9]*) passed\)[ \t]*", candidates[0])
+        if match and match[1] == match[2]:
+            return candidates[0].strip()
+    return None

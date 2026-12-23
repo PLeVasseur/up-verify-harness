@@ -29,7 +29,7 @@
 # marked; previous stages retained on reuse), under an exclusive .uvh.lock. The repository is copied into a
 # private scratch tree; the original is never written and is re-hashed at the end. The offline Cargo
 # config of the staged safety dependencies lives in a separate CARGO_HOME outside that copy, used for
-# safety-core/ and safety-bindings/ only, so the copy stays byte-identical and shell/ never sees it. The
+# safety-core/ and safety-bindings/ only, so the copy stays byte-identical and qm/ never sees it. The
 # same source replacement is passed to safety builds with --config (after clippy and miri).
 # Charon invokes its own Cargo without this option, and fmt does not build dependencies.
 # Exit 75 (EX_TEMPFAIL): not started, because this host has no room for the run now; retry later.
@@ -143,6 +143,9 @@ SCRATCH_ROOT=$(cd -- "${TMPDIR:-/var/tmp}" 2>/dev/null && pwd -P) || preflight_e
 [[ $(stat -f -c %T "$SCRATCH_ROOT") != tmpfs ]] || preflight_error "TMPDIR $SCRATCH_ROOT is a tmpfs; heavy scratch belongs in /var/tmp"
 NEED_KIB=$(( 3 << 19 ))  # 1.5 GiB, or 9 GiB when a proofs stage copies the Lean packages
 [[ $COPY == 0 ]] || ! grep -qs '"proofs"' "$REPO/$MANIFEST" || NEED_KIB=$(( 9 << 20 ))
+if [[ ( -z $TC || $COPY == 1 ) && ( -f $REPO/safety-core/Cargo.toml || -f $REPO/safety-bindings/Cargo.toml ) ]]; then
+  NEED_KIB=$(( NEED_KIB + (1 << 20) ))  # private Miri sysroot
+fi
 USED_KIB=0
 [[ $SCRATCH_ROOT/ != /var/tmp/* ]] || USED_KIB=$({ du -sk /var/tmp 2>/dev/null || true; } | cut -f1)
 FREE_KIB=$(df -k --output=avail "$SCRATCH_ROOT" | tail -1 | tr -d ' ')
@@ -191,7 +194,7 @@ run_stage() {
 }
 # reap <path>...: delete scratch that no later stage reads, as soon as its own stage has been recorded. The
 # sources in $R, $SCRATCH/vendor and $OUT/stages are inputs of the binding and stay; so does
-# shell/target. The tools never delete their own --work.
+# qm/target. The tools never delete their own --work.
 reap() { rm -rf -- "$@"; }
 # Line tables of dev and test builds are dead weight here. Only these builds get this variable: Miri, the
 # ELF audit, the oracle and Charon keep their own flags, and RUSTFLAGS is never used for it.
@@ -207,6 +210,7 @@ PROFILE=$(mf profile) ROLE=$(mf repo_role)
 [[ $SRC_BEFORE == "$SNAP" ]] && record source.snapshot PASS "tested snapshot $SNAP == source" \
   || record source.snapshot FAIL "scratch copy $SNAP != source $SRC_BEFORE"
 
+MSG_SHA="" MSG_RECEIPT=""
 # 1. check-git-guard (a .git file, i.e. a linked worktree, is a checkout too)
 if [[ -e $REPO/.git ]]; then
   [[ $STAGED == 0 ]] || die "--staged-tree given but $REPO is a Git checkout"
@@ -214,7 +218,12 @@ if [[ -e $REPO/.git ]]; then
     --receipt "$SD/git_guard.json"
 elif [[ $STAGED == 1 ]]; then
   record git_guard NOT_APPLICABLE "explicit --staged-tree input (not a Git checkout); role $ROLE validated against the registry"
-  [[ -z $MSG ]] || run_stage git_message "$BIN/check-git-guard" --commit-msg-file "$MSG" --receipt "$SD/git_message.json"
+  if [[ -n $MSG ]]; then
+    MSG_SHA=$(sha256sum < "$MSG" | cut -d' ' -f1)
+    run_stage git_message "$BIN/check-git-guard" --commit-msg-file "$MSG" --receipt "$SD/git_message.json"
+    MSG_RECEIPT=$(sha256sum < "$SD/git_message.json" | cut -d' ' -f1)
+    [[ $(sha256sum < "$MSG" | cut -d' ' -f1) == "$MSG_SHA" ]] || record git_message FAIL "message changed"
+  fi
 else
   record git_guard MISSING "repository root is not a Git checkout (pass --staged-tree for a staged input)"
 fi
@@ -283,42 +292,58 @@ miri_env() {
   sed "s|= \"vendor\"|= \"$rustlib/vendor\"|" "$rustlib/.cargo/config.toml" > "$SCRATCH/miri-home/config.toml"
 }
 WSS=()
-for ws in safety-core safety-bindings shell; do
+BINARY=0
+if [[ $PROFILE != bootstrap-only ]]; then
+  # Cargo can select build.rustc independently of rustup. Bind only the stable
+  # invocations, leaving MSRV, Miri and extraction on their own toolchains.
+  STABLE=$(python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
+tools = U.stable_tools()
+if tools != U.load_json(sys.argv[2]).get("stable"):
+    sys.exit("stable toolchain changed after metadata")
+print(tools["channel"], tools["bindir"], sep="\t")' "$BIN" "$SD/workspace_boundary.json") \
+    || preflight_error "stable toolchain not verified by workspace_boundary"
+  IFS=$'\t' read -r CHANNEL BINDIR <<< "$STABLE"
+  NATIVE=(env RUSTUP_TOOLCHAIN="$CHANNEL" PATH="$BINDIR:$PATH" RUSTC="$BINDIR/rustc"
+          RUSTDOC="$BINDIR/rustdoc" RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=)
+fi
+for ws in safety-core safety-bindings qm; do
   [[ -f $R/$ws/Cargo.toml ]] || continue
   WSS+=("$ws")
   W=$R/$ws
   CFG=""
-  if [[ $ws != shell && -n $VENDOR ]]; then
+  if [[ $ws != qm && -n $VENDOR ]]; then
     export CARGO_HOME=$SCRATCH/safety-cargo; CFG="--config '$CARGO_HOME/config.toml'"
   else export CARGO_HOME=$HOME/.cargo; fi
-  run_stage "$ws.fmt" bash -c "cd '$W' && cargo fmt --all -- --check"
-  run_stage "$ws.clippy" "${NODEBUG[@]}" bash -c "cd '$W' && cargo clippy $CFG --workspace --all-targets --locked --offline -- -D warnings"
-  COUNT=1 run_stage "$ws.test" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG test --workspace --all-targets --locked --offline"
-  # cargo test --doc exits 101 in a workspace without any library target (a binary-only shell).
-  if [[ $ws == shell ]] && ( cd "$W" && cargo metadata --no-deps --format-version 1 --locked --offline ) > "$SCRATCH/shell-meta.json" 2>/dev/null \
-    && python3 -IB -c 'import json, sys
-libs = {"lib", "rlib", "proc-macro", "dylib", "cdylib", "staticlib"}
-sys.exit(1 if any(libs & set(t["kind"]) for p in json.load(open(sys.argv[1]))["packages"] for t in p["targets"]) else 0)' "$SCRATCH/shell-meta.json"; then
-    record "$ws.doctest" NOT_APPLICABLE "no member of shell/ has a library target"
-    record "$ws.doctest_count" NOT_APPLICABLE "no member of shell/ has a library target"
+  LINT=""
+  if [[ $ws == qm ]]; then LINT="-F unsafe_code"
+  elif [[ $ws == safety-bindings ]]; then LINT="-D unsafe_op_in_unsafe_fn"; fi
+  run_stage "$ws.fmt" "${NATIVE[@]}" bash -c "cd '$W' && cargo fmt --all -- --check"
+  run_stage "$ws.clippy" "${NATIVE[@]}" "${NODEBUG[@]}" bash -c "cd '$W' && cargo clippy $CFG --workspace --all-targets --locked --offline -- -D warnings $LINT"
+  COUNT=1 run_stage "$ws.test" "${NATIVE[@]}" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG test --workspace --all-targets --locked --offline"
+  # cargo test --doc exits 101 in a workspace without any library target (a binary-only qm).
+  if [[ $ws == qm ]] && python3 -IB -c 'import json,sys
+sys.exit(json.load(open(sys.argv[1])).get("qm_binary_only") is not True)' "$SD/workspace_boundary.json"; then
+    BINARY=1
+    record "$ws.doctest" NOT_APPLICABLE "no member of qm/ has a library target"
+    record "$ws.doctest_count" NOT_APPLICABLE "no member of qm/ has a library target"
   else
-    run_stage "$ws.doctest" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG test --workspace --doc --locked --offline"
+    run_stage "$ws.doctest" "${NATIVE[@]}" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG test --workspace --doc --locked --offline"
     n_doc=$(count_tests "$SD/$ws.doctest.log")
     record "$ws.doctest_count" "$( [[ $n_doc -gt 0 ]] && echo PASS || echo WARN)" "$n_doc doc tests passed (counted)"
   fi
-  [[ $ws == shell ]] || reap "$W/target"  # shell/target is kept: the TCK command may reuse it
+  [[ $ws == qm ]] || reap "$W/target"  # qm/target is kept: the TCK command may reuse it
   if [[ $ws == safety-core ]]; then
-    run_stage "$ws.forbid_unsafe_rustc" bash -c "cd '$W' && RUSTFLAGS='-F unsafe_code' CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
+    run_stage "$ws.forbid_unsafe_rustc" "${NATIVE[@]}" bash -c "cd '$W' && RUSTFLAGS='-F unsafe_code' CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
       cargo $CFG check --workspace --all-targets --locked --offline"
-  elif [[ $ws == shell && -f $W/crates/up-rust/Cargo.toml ]]; then
-    run_stage shell.up-rust.forbid_unsafe_rustc bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
+  elif [[ $ws == qm && -f $W/crates/up-rust/Cargo.toml ]]; then
+    run_stage qm.up-rust.forbid_unsafe_rustc "${NATIVE[@]}" bash -c "cd '$W' && CARGO_TARGET_DIR='$SCRATCH/forbid-$ws' \
       cargo rustc -p up-rust --lib --locked --offline -- -F unsafe_code"
   fi
   reap "$SCRATCH/forbid-$ws"
-  if [[ $ws == shell ]]; then
-    record "$ws.msrv_1_88" NOT_APPLICABLE "QM shell: the harness pins MSRV 1.88 for safety workspaces only"
+  if [[ $ws == qm ]]; then
+    record "$ws.msrv_1_88" NOT_APPLICABLE "QM: the harness pins MSRV 1.88 for safety workspaces only"
     for t in x86_64 i686 s390x powerpc; do
-      record "$ws.miri.$t" NOT_APPLICABLE "QM shell: Miri is mandatory for safety-core and audited bindings only"
+      record "$ws.miri.$t" NOT_APPLICABLE "QM: Miri is mandatory for safety-core and audited bindings only"
     done
     continue
   fi
@@ -326,7 +351,13 @@ sys.exit(1 if any(libs & set(t["kind"]) for p in json.load(open(sys.argv[1]))["p
     cargo +1.88.0 $CFG test --workspace --all-targets --locked --offline"
   reap "$SCRATCH/msrv-$ws"
   miri_env
-  [[ -z $VENDOR ]] || cat "$SCRATCH/safety-cargo/config.toml" >> "$SCRATCH/miri-home/config.toml"
+  if [[ -n $VENDOR ]]; then
+    { printf '\n'; cat "$SCRATCH/safety-cargo/config.toml"; } >> "$SCRATCH/miri-home/config.toml"
+  fi
+  python3 -IB -c 'import sys,tomllib; tomllib.load(open(sys.argv[1],"rb"))' "$SCRATCH/miri-home/config.toml"
+  rustup run nightly-2026-12-01 rustc -Vv | grep -Fxq "commit-hash: $(python3 -IB -c \
+    'import json,sys; print(json.load(open(sys.argv[1]))["miri"]["commit"])' "$HARNESS/registry/TOOLCHAIN_PINS.json")" \
+    || preflight_error "Miri compiler differs from pin"
   for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc-unknown-linux-gnu; do
     COUNT=1 run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' MIRI_SYSROOT='$MIRI_SYSROOT_DIR' \
       MIRIFLAGS='-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows' \
@@ -384,16 +415,17 @@ if [[ -n $(mf elf) ]]; then
 elif has safety-core || has safety-bindings; then record target_elf MISSING "safety workspaces require check-target-elf"
 else record target_elf NOT_APPLICABLE "no safety workspace ships an image"; fi
 if [[ -n $(mf tck_command) ]]; then
-  run_stage tck "${NODEBUG[@]}" bash -c "cd '$R' && $(mf tck_command)"
+  run_stage tck "${NATIVE[@]}" "${NODEBUG[@]}" bash -eo pipefail -c "cd '$R' || exit 1
+$(mf tck_command)"
   # A TCK earns credit only for a counted, all-passing run: "N scenarios (N passed)" with N > 0.
-  summary=$(grep -oE '[0-9]+ scenarios? \([0-9]+ passed\)' "$SD/tck.log" | tail -1 || true)
-  read -r n_sc n_ok < <(sed -E 's/^([0-9]+) scenarios? \(([0-9]+) passed\)$/\1 \2/' <<< "${summary:-0 scenarios (0 passed)}")
-  if [[ $(tail -1 "$STAGES" | cut -f2) == PASS && ( $n_sc -eq 0 || $n_sc -ne $n_ok ) ]]; then
-    record tck FAIL "TCK exited 0 but reported '${summary:-no scenario summary}' (needs N scenarios (N passed), N > 0)"
+  if [[ $(tail -1 "$STAGES" | cut -f2) == PASS ]]; then
+    python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
+sys.exit(U.tck_summary(open(sys.argv[2],encoding="utf-8").read()) is None)' "$BIN" "$SD/tck.log" \
+      || record tck FAIL "expected exactly one all-passing scenario summary and no failed or skipped outcomes"
   fi
-elif [[ $PROFILE == shell-only || $PROFILE == dual-workspace ]]; then
+elif [[ $PROFILE == qm-only || $PROFILE == dual-workspace ]]; then
   record tck MISSING "profile $PROFILE requires the fail-closed Gherkin TCK command (tck_command)"
-else record tck NOT_APPLICABLE "profile $PROFILE exposes no shell API for the Gherkin TCK"; fi
+else record tck NOT_APPLICABLE "profile $PROFILE exposes no qm API for the Gherkin TCK"; fi
 
 # What is still in the scratch tree when the binding starts: evidence that the dead build trees are gone.
 ( cd "$SCRATCH" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort ) > "$SD/scratch_at_binding.txt"
@@ -401,21 +433,24 @@ else record tck NOT_APPLICABLE "profile $PROFILE exposes no shell API for the Gh
 # snapshot; one crate and one pinned spec across proofs / oracle / ELF; the audited Cargo.lock files are
 # this repository's; and the trusted deps that oracle and ELF compiled are exactly the staged copies
 run_stage binding python3 -IB - "$SD" "$BIN" "$M" "$VENDOR" "$STAGED_RECORD" "$STAGED_SHA" \
-  "$STAGES" "$R" "$SNAP" "$PROFILE" "${WSS[*]:-}" <<'PY'
+  "$STAGES" "$R" "$SNAP" "$PROFILE" "${WSS[*]:-}" "$MSG_SHA" "$MSG_RECEIPT" <<'PY'
 import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[2])
 import uvh_common as U
 sd, m = Path(sys.argv[1]), U.load_json(sys.argv[3])
 root, snap, profile, wss = Path(sys.argv[8]), sys.argv[9], sys.argv[10], sys.argv[11].split()
-status = {}  # stage -> status of its last row
+msg_sha, msg_receipt = sys.argv[12:14]
+status = {}
 for line in open(sys.argv[7], encoding="utf-8"):
     row = line.rstrip("\n").split("\t")
-    if len(row) > 1:
+    if len(row) > 1 and status.get(row[0]) not in ("FAIL", "MISSING"):
         status[row[0]] = row[1]
 TOOLS = {"workspace_boundary": "check-workspace-boundary", "proofs": "check-proofs", "oracle": "check-oracle",
-         "target_elf": "check-target-elf", "git_guard": "check-git-guard"}
+         "target_elf": "check-target-elf", "git_guard": "check-git-guard", "git_message": "check-git-guard"}
 rec, rprobs = {}, []
+if msg_sha and status.get("git_message") != "PASS":
+    rprobs.append("git_message: required message was not checked")
 for k, tool in TOOLS.items():  # FAIL / MISSING / NOT_APPLICABLE rows are judged by the required-stage table
     if status.get(k) != "PASS":
         continue
@@ -424,12 +459,16 @@ for k, tool in TOOLS.items():  # FAIL / MISSING / NOT_APPLICABLE rows are judged
     except (OSError, ValueError, RecursionError) as exc:
         rprobs.append(f"{k}: the stage passed but its receipt is missing or unreadable: {exc}")
         continue
-    if not (isinstance(r, dict) and r.get("tool") == tool and r.get("verdict") == "PASS"
+    if not (isinstance(r, dict) and r.get("schema") == "up-verify-harness-receipt-v2"
+            and r.get("readiness") == U.READINESS and not r.get("diagnostic_only") and r.get("tool") == tool and r.get("verdict") == "PASS"
             and r.get("PRODUCT_QUALIFICATION_PASS") is False
-            and (k == "git_guard" or (r.get("harness_sha256") == U.harness_digest() and isinstance(r.get("inputs"), dict)
+            and (tool == "check-git-guard" or (r.get("harness_sha256") == U.harness_digest() and isinstance(r.get("inputs"), dict)
                                       and isinstance(r.get("checks"), list)))):
         rprobs.append(f"{k}: not a PASS receipt of {tool} from this harness")
         continue
+    if k == "git_message" and (r.get("summary") != "messages=1 receipts=0" or not msg_sha
+                               or U.sha256_file(sd / "git_message.json") != msg_receipt):
+        rprobs.append("git_message: message guard summary or digest mismatch")
     rec[k] = r
 if status.get("workspace_boundary") != "PASS":
     rprobs.append("workspace_boundary: no PASS row")
@@ -479,18 +518,21 @@ SRC_AFTER=$(digest "$REPO")
 # 8. receipt: required-stage table per profile; published only after it is complete and NO-GO-checked
 CAND=$(new_receipt)
 python3 -IB - "$STAGES" "$CAND" "$M" "$SNAP" "$BIN" "$PROFILE" "$STAGED" "$NDEPS" "${WSS[*]:-}" "$ROLE" \
-  "$BINDING_SLICE" <<'PY'
+  "$BINDING_SLICE" "$BINARY" "$MSG_SHA" <<'PY'
 import json, sys
 sys.path.insert(0, sys.argv[5])
 import uvh_common as U
 stages = [dict(zip(("stage", "status", "detail"), l.rstrip("\n").split("\t", 2))) for l in open(sys.argv[1]) if l.strip()]
 profile, staged, ndeps, wss = sys.argv[6], sys.argv[7] == "1", int(sys.argv[8]), sys.argv[9].split()
 role, binding_slice = sys.argv[10], sys.argv[11] == "1"
+binary, msg_sha = sys.argv[12] == "1", sys.argv[13]
 last = {}
 for s in stages:  # a later record of the same stage (e.g. the TCK scenario count) overrides
     last[s["stage"]] = s if s["status"] != "PASS" or s["stage"] not in last else last[s["stage"]]
 MIRI = ("x86_64", "i686", "s390x", "powerpc")
 need = ["source.snapshot", "git_guard", "workspace_boundary", "source.unchanged"] + (["offline_deps"] if ndeps else [])
+if msg_sha:
+    need.append("git_message")
 if last.get("miri_sysroot", {}).get("status") == "PASS":
     need.append("miri_sysroot_unwritten")
 na_ok = {"git_guard"} if staged else set()
@@ -500,13 +542,17 @@ if profile != "bootstrap-only":
         need += [f"{ws}.{x}" for x in ("fmt", "clippy", "test", "doctest", "doctest_count", "msrv_1_88")]
         need += [f"{ws}.miri.{t}" for t in MIRI]
     need += ["safety-core.forbid_unsafe_rustc"] if "safety-core" in wss else []
-    need += ["shell.up-rust.forbid_unsafe_rustc"] if role == "up-rust" and "shell" in wss else []
-    na_ok |= {"shell.msrv_1_88", *(f"shell.miri.{t}" for t in MIRI), "shell.doctest", "shell.doctest_count"}
+    need += ["qm.up-rust.forbid_unsafe_rustc"] if role == "up-rust" and "qm" in wss else []
+    na_ok |= {"qm.msrv_1_88", *(f"qm.miri.{t}" for t in MIRI)}
+    if binary:
+        na_ok |= {"qm.doctest", "qm.doctest_count"}
     na_ok |= {"proofs", "oracle"} if "safety-core" not in wss or (profile == "audited-binding" and binding_slice) else set()
     na_ok |= {"target_elf"} if not {"safety-core", "safety-bindings"} & set(wss) else set()
-    na_ok |= {"tck"} if profile not in ("shell-only", "dual-workspace") else set()
+    na_ok |= {"tck"} if profile not in ("qm-only", "dual-workspace") else set()
 problems = [f"{n}: required stage absent" for n in need if n not in last]
 for n, s in last.items():
+    if n.startswith(("shell.", "diagnostics.")):
+        problems.append(f"{n}: forbidden stage")
     st = s["status"]
     if st in ("FAIL", "MISSING") or st not in ("PASS", "NOT_APPLICABLE", "WARN"):
         problems.append(f"{n}: {st}")
@@ -517,8 +563,8 @@ for n, s in last.items():
 ok = not problems
 host = ok and profile != "bootstrap-only"
 verdict = "PASS" if host else ("SETUP_ONLY_PASS" if ok else "FAIL")
-d = {"schema": "up-verify-harness-slice-receipt-v3", "profile": profile,
-     "input_mode": "staged-tree" if staged else "git-checkout", "manifest_sha256": U.sha256_file(sys.argv[3]),
+d = {"schema": "up-verify-harness-slice-receipt-v3", "profile": profile, "repo_role": role,
+     "message_sha256": msg_sha or None, "input_mode": "staged-tree" if staged else "git-checkout", "manifest_sha256": U.sha256_file(sys.argv[3]),
      "repo_tree_sha256": sys.argv[4], "harness_sha256": U.harness_digest(), "required_stages": need,
      "stages": list(last.values()), "problems": problems, "failed_or_missing": [p.split(":")[0] for p in problems],
      "verdict": verdict, "HOST_VERIFICATION_PASS": host, "PRODUCT_QUALIFICATION_PASS": False,

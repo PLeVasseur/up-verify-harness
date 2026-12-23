@@ -17,8 +17,8 @@ Trusted safety dependencies are accepted only from their reviewed `git+<url>?rev
 
 Profiles (--profile):
   pure-core        safety-core/ only (Edition 2021, no_std, forbid(unsafe_code), zero external deps)
-  dual-workspace   safety-core/ + shell/ (Edition 2024) [+ safety-bindings/]
-  shell-only       shell/ only (QM repositories: transports, tck, streamer shells)
+  dual-workspace   safety-core/ + qm/ (Edition 2024) [+ safety-bindings/]
+  qm-only       qm/ only (QM repositories: transports, tck, streamer)
   audited-binding  safety-bindings/ [+ safety-core/]: audited unsafe, separately locked
   bootstrap-only   metadata-only repository state: no Cargo manifest anywhere
 Every present workspace has its own Cargo.lock; there is never a top-level Cargo workspace. A safety
@@ -43,11 +43,11 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import uvh_common as U  # noqa: E402
 
-WORKSPACES = {"safety-core": "2021", "safety-bindings": "2021", "shell": "2024"}
+WORKSPACES = {"safety-core": "2021", "safety-bindings": "2021", "qm": "2024"}
 PROFILE_WS = {  # profile -> (required, optional)
     "pure-core": ({"safety-core"}, set()),
-    "dual-workspace": ({"safety-core", "shell"}, {"safety-bindings"}),
-    "shell-only": ({"shell"}, set()),
+    "dual-workspace": ({"safety-core", "qm"}, {"safety-bindings"}),
+    "qm-only": ({"qm"}, set()),
     "audited-binding": ({"safety-bindings"}, {"safety-core"}),
     "bootstrap-only": (set(), set()),
 }
@@ -137,7 +137,7 @@ def cargo_configs(root: Path) -> list[str]:
     """Every `.cargo/config` or `.cargo/config.toml` that Cargo would read for a safety workspace: one at
     the repository root, and one at any depth of safety-core/ or safety-bindings/ (a `.cargo` symlink
     counts). Cargo prefers such a file to $CARGO_HOME, so it could replace the verified vendor source,
-    the target directory, the rustc wrapper or the flags of every check. shell/ may keep its own."""
+    the target directory, the rustc wrapper or the flags of every check. qm/ may keep its own."""
     out = [root / ".cargo"]
     for w in SAFETY_WS:
         for cur, dirs, files in os.walk(root / w, followlinks=False):
@@ -155,10 +155,18 @@ def lint_level(member_toml: dict, ws_toml: dict, table: str, name: str):
     return val.get("level") if isinstance(val, dict) else val
 
 
-def metadata(cargo: str, ws: Path, log: Path, cargo_home=None):
+def metadata(cargo: str, ws: Path, log: Path, stable, cargo_home=None):
     config = ["--config", Path(cargo_home) / "config.toml"] if cargo_home else []  # above any config file
+    if cargo == "cargo":
+        cargo = stable["cargo_path"]
+    elif ws.name == "qm" and cargo != stable["cargo_path"]:
+        return None, ["QM metadata requires the verified Cargo executable"]
+    env = U.base_env(RUSTUP_TOOLCHAIN=stable["channel"], RUSTC=stable["rustc_path"],
+                     RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
+    if cargo_home:
+        env["CARGO_HOME"] = str(cargo_home)
     rc, out = U.run([cargo, *config, "metadata", "--format-version", "1", "--locked", "--offline"],
-                    cwd=ws, env=U.base_env(**({"CARGO_HOME": cargo_home} if cargo_home else {})), log=log)
+                    cwd=ws, env=env, log=log)
     if rc:
         return None, out.strip().splitlines()[-1:] if out.strip() else ["cargo metadata failed"]
     start = out.find("{")
@@ -210,6 +218,18 @@ def main() -> int:
             rc.not_applicable(cid, "bootstrap-only: no Cargo workspace exists")
         return rc.finish(required_checks=checks)
 
+    if "qm" in present:
+        readme = root / "README.md"
+        rc.check("qm.readme_gloss", readme.is_file() and U.QM_GLOSS in readme.read_text(encoding="utf-8"),
+                 "QM-04 requires the canonical one-line README Layout gloss")
+    checks.append("toolchain.stable")
+    try:
+        stable = U.stable_tools()
+    except (OSError, ValueError, KeyError) as error:
+        rc.check("toolchain.stable", False, str(error))
+        return rc.finish(required_checks=checks)
+    rc.check("toolchain.stable", True, str(stable))
+    rc.data["stable"] = stable
     metas, wt = {}, {}
     for w in sorted(present):
         ws = root / w
@@ -217,11 +237,16 @@ def main() -> int:
                  f"{w}/Cargo.lock must exist as its own file")
         wt[w] = tomllib.loads((ws / "Cargo.toml").read_text(encoding="utf-8"))
         rc.check(f"{w}.is_workspace_root", "workspace" in wt[w], f"{w}/Cargo.toml must declare [workspace]")
-        meta, err = metadata(a.cargo, ws, log, a.safety_cargo_home if w in SAFETY_WS else None)
+        meta, err = metadata(a.cargo, ws, log, stable, a.safety_cargo_home if w in SAFETY_WS else None)
         if not rc.check(f"{w}.cargo_metadata_locked_offline", meta is not None, "; ".join(err or [])):
             continue
         rc.check(f"{w}.workspace_root", Path(meta["workspace_root"]).resolve() == ws.resolve(),
                  meta["workspace_root"])
+        if w == "qm":
+            kinds = {k for pkg in meta["packages"] if pkg["id"] in meta["workspace_members"]
+                     for t in pkg["targets"] for k in t["kind"]}
+            rc.data["qm_binary_only"] = "bin" in kinds and not kinds.intersection(
+                {"lib", "rlib", "proc-macro", "dylib", "cdylib", "staticlib"})
         metas[w] = meta
 
     up_core_ids, all_names, declared = set(), {}, {}
@@ -231,7 +256,7 @@ def main() -> int:
         pkgs = {p["id"]: p for p in meta["packages"]}
         want_ed = WORKSPACES[w]
         rc.check(f"{w}.has_members", bool(members), f"{len(members)} member crate(s)")
-        if w in SAFETY_WS:  # shell/ may carry fixture manifests; a safety workspace may not
+        if w in SAFETY_WS:  # qm/ may carry fixture manifests; a safety workspace may not
             known = {ws / "Cargo.toml"} | {Path(pkgs[i]["manifest_path"]).resolve() for i in members}
             unlisted = [m.as_posix() for m in manifests if m.parts[0] == w and (root / m).resolve() not in known]
             rc.check(f"{w}.no_unlisted_manifests", not unlisted,
@@ -267,15 +292,27 @@ def main() -> int:
             eds = sorted({t["edition"] for t in pkg["targets"]})
             rc.check(f"{w}.{name}.edition", eds == [want_ed], f"targets edition {eds}, required {want_ed}")
             kinds = sorted({k for t in pkg["targets"] for k in t["kind"]})
-            facade = w == "shell" and mpath == (root / "shell/crates/up-rust/Cargo.toml").resolve()
-            if w != "shell" or facade:
+            facade = w == "qm" and mpath == (root / "qm/crates/up-rust/Cargo.toml").resolve()
+            if w != "qm" or facade:
                 rc.check(f"{w}.{name}.no_build_script_or_proc_macro",
                          not {"custom-build", "proc-macro"} & set(kinds), f"target kinds {kinds}")
-            if w != "shell":
+            if w != "qm":
                 rc.check(f"{w}.{name}.no_bin_target", "bin" not in kinds, f"target kinds {kinds}")
-                rc.check(f"{w}.{name}.rust_version", pkg.get("rust_version") == "1.88",
-                         f"rust-version={pkg.get('rust_version')!r} (MSRV is compiled by verify_slice.sh)")
+            rc.check(f"{w}.{name}.rust_version", pkg.get("rust_version") == "1.88",
+                         f"rust-version={pkg.get('rust_version')!r} (required 1.88)")
             for dep in pkg["dependencies"]:
+                if name == "up-tck" and dep["name"] in ("up-subscription-core", "up-subscription"):
+                    features = pkg["features"]
+                    users = {k for k, values in features.items() if any(
+                        x.split("/")[0].removeprefix("dep:").rstrip("?") in ("subscription", "up-subscription")
+                        for x in values)}
+                    rc.check("qm.up-tck.subscription", dep["name"] == "up-subscription"
+                             and dep["optional"] and not dep["uses_default_features"] and not dep["kind"]
+                             and not dep["target"] and not dep["features"] and not dep["rename"]
+                             and users == {"subscription"} and features.get("subscription") ==
+                             ["dep:up-subscription", "up-subscription/test-util"], "O1 fixture-only edge")
+                if name.startswith("up-subscription") and dep["name"] == "up-tck":
+                    rc.check(f"{w}.{name}.direction", False, "O1 forbids reverse dependencies")
                 dpath = Path(dep["path"]).resolve() if dep.get("path") else None
                 if w == "safety-core" and dpath and not dpath.is_relative_to(ws):
                     rc.check(f"{w}.{name}.direction", False, f"safety-core -> outside edge {dep['name']} ({dpath})")
@@ -283,16 +320,16 @@ def main() -> int:
                                                              dpath.is_relative_to((root / "safety-core").resolve())):
                     rc.check(f"{w}.{name}.direction", False,
                              f"safety-bindings path dependency {dep['name']} outside safety-bindings/ and safety-core/ ({dpath})")
-                if w == "shell" and dpath and not dpath.is_relative_to(root):
-                    rc.check(f"shell.{name}.direction", False,
-                             f"shell path dependency {dep['name']} outside the repository ({dpath})")
-                if w == "shell" and dpath and dpath.is_relative_to(root / "safety-core"):
-                    rc.check(f"shell.{name}.core_dep.{dep['name']}.no_default_features",
+                if w == "qm" and dpath and not dpath.is_relative_to(root):
+                    rc.check(f"qm.{name}.direction", False,
+                             f"qm path dependency {dep['name']} outside the repository ({dpath})")
+                if w == "qm" and dpath and dpath.is_relative_to(root / "safety-core"):
+                    rc.check(f"qm.{name}.core_dep.{dep['name']}.no_default_features",
                              dep.get("uses_default_features") is False,
-                             "shell -> safety-core path dependency must set default-features = false")
+                             "qm -> safety-core path dependency must set default-features = false")
             libs = [t for t in pkg["targets"] if {"lib", "rlib"} & set(t["kind"])]
             lib = Path(libs[0]["src_path"]) if libs else None
-            if w != "shell" or facade:
+            if w != "qm" or facade:
                 rc.check(f"{w}.{name}.lib_target",
                          len(libs) == 1 and Path(libs[0]["src_path"]).resolve() == mpath.parent / "src" / "lib.rs"
                          and libs[0]["name"].replace("-", "_") == name.replace("-", "_"),
@@ -318,12 +355,15 @@ def main() -> int:
                          "deny(unsafe_op_in_unsafe_fn)" in attrs or "forbid(unsafe_op_in_unsafe_fn)" in attrs
                          or lint_level(mt, wt[w], "rust", "unsafe_op_in_unsafe_fn") in ("deny", "forbid"),
                          "audited bindings deny unsafe_op_in_unsafe_fn")
-            elif w == "shell" and name == "up-rust":
-                rc.check("shell.up-rust.forbid_unsafe_code", forbid_unsafe,
-                         "the QM facade shell/crates/up-rust must forbid unsafe_code (-F unsafe_code)")
+            elif w == "qm":
+                roots = [Path(t["src_path"]) for t in pkg["targets"]]
+                safe = lint_level(mt, wt[w], "rust", "unsafe_code") == "forbid" or (
+                    roots and all(r.is_file() and "forbid(unsafe_code)" in inner_attrs(r) for r in roots))
+                rc.check(f"qm.{name}.forbid_unsafe_code", bool(safe), "all QM targets must forbid unsafe_code")
+            if w == "qm" and name == "up-rust":
                 core = (root / "safety-core" / "crates" / "up-core").resolve()
                 edges = [d for d in pkg["dependencies"] if d["name"] == "up-core" and d.get("kind") is None]
-                rc.check("shell.up-rust.direct_up_core_edge",
+                rc.check("qm.up-rust.direct_up_core_edge",
                          len(edges) == 1 and bool(edges[0].get("path")) and Path(edges[0]["path"]).resolve() == core
                          and edges[0].get("uses_default_features") is False and not edges[0].get("optional")
                          and edges[0].get("target") is None,
@@ -359,12 +399,17 @@ def main() -> int:
         wires = sorted(by_id[i] for i in closure if wireish(by_id[i]))
         rc.check(f"{w}.up-core.no_wire_dependency", not wires, f"up-core dependency closure contains {wires}")
 
-    if a.repo_role == "up-rust" and "shell" in metas:
-        facade_toml = str((root / "shell/crates/up-rust/Cargo.toml").resolve())
-        rc.check("shell.up-rust.present",
-                 any(p["id"] in metas["shell"]["workspace_members"] and p["name"] == "up-rust"
-                     and str(Path(p["manifest_path"]).resolve()) == facade_toml for p in metas["shell"]["packages"]),
-                 f"a shell/ in up-rust must hold the facade member up-rust at {facade_toml}")
+    if a.repo_role == "up-rust" and "qm" in metas:
+        core = root / "safety-core/crates/up-core/Cargo.toml"
+        rc.check("safety-core.up-core.canonical_member",
+                 any(p["name"] == "up-core" and Path(p["manifest_path"]) == core
+                     and p["id"] in metas["safety-core"]["workspace_members"]
+                     for p in metas.get("safety-core", {}).get("packages", [])), str(core))
+        facade_toml = str((root / "qm/crates/up-rust/Cargo.toml").resolve())
+        rc.check("qm.up-rust.present",
+                 any(p["id"] in metas["qm"]["workspace_members"] and p["name"] == "up-rust"
+                     and str(Path(p["manifest_path"]).resolve()) == facade_toml for p in metas["qm"]["packages"]),
+                 f"a qm/ in up-rust must hold the facade member up-rust at {facade_toml}")
     if a.repo_role == "up-rust":
         pb = sorted({n for n in all_names if wireish(n)} | {f"{k}->{d}" for k, ds in declared.items() for d in ds if wireish(d)})
         rc.check("up-rust.zero_wire_and_protobuf_crates", not pb,
