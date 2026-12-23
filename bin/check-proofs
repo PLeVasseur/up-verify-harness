@@ -668,9 +668,11 @@ def main() -> int:
             probs = [f"{d} changed during the Lean stage" for d, was in state.items() if fingerprint(d) != was]
             probs += [f"{x} appeared in the project" for x in (".lake/packages", U.PACKAGE_OVERRIDES) if os.path.lexists(pdir / x)]
             probs += [f"symlink in the work directory: {x}" for x in U.tree_symlinks(lw)[:3]]
-            rc.check("lean.package_store_unwritten" if state else "lean.no_package_copy", not probs, "; ".join(probs) if probs else
-                     "same type, mode, size, mtime and ctime of every store entry; no package copy, symlink or override file in the project",
-                     fingerprints={d: f for d, (_, f) in state.items()})
+            detail = "no package copy, symlink or override file in the project"
+            if state:
+                detail = "unchanged store fingerprints; " + detail
+            rc.check("lean.package_store_unwritten" if state else "lean.no_package_copy", not probs,
+                     "; ".join(probs) if probs else detail, fingerprints={str(d): f for d, (_, f) in state.items()})
     return rc.finish(partial=bool(only))
 
 

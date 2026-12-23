@@ -75,7 +75,7 @@ def package_problems(store: Path) -> list:
         probs += U.lake_redirects(probe, trusted=[store / BACKEND, store / PACKAGES], pinned_git=True, store=found)
         if not probs:
             probs += U.lake_dir_problems(U.package_overrides(probe, found))
-    names = {p["name"] for p in pkgs}
+    names = {p["name"] for p in pkgs if isinstance(p.get("name"), str)}
     probs += [f"{d.name}: not in the store's lake-manifest.json" for d in sorted((store / PACKAGES).iterdir()) if d.name not in names]
     return probs if pkgs else [*probs, "lean-template/lake-manifest.json lists no Git package"]
 
@@ -164,7 +164,7 @@ def main() -> int:
     for x in probs:
         print(f"UVH FAIL: {store}: {x}", file=sys.stderr)
     print(f"PREPARE-RO-CACHE {'FAIL' if probs else 'PASS'} store={store} "
-          f"record_sha256={U.sha256_file(store / 'RO_STORE.json') if (store / 'RO_STORE.json').is_file() else None}")
+          f"record_sha256={U.sha256_file(store / 'RO_STORE.json') if not probs else None}")
     return 1 if probs else 0
 
 

@@ -484,9 +484,11 @@ def riscv_tail_target(r, prev, by_name, sname, where, call=False):
     hi -= (1 << 20) if hi & 0x80000 else 0
     computed = (prev["addr"] + (hi << 12) + int(m.group(1), 0)) & 0xFFFFFFFF
     hits = [s for s in starts if s[1] == computed]
-    if sname in where and where[sname][0] <= computed < where[sname][1]:
-        hits = [s for s in hits if s[0] == sname]
-    return hits[0] if len(hits) == 1 and (call or len(starts) == 1) else None
+    if len(hits) != 1 or (not call and len(starts) != 1):
+        return None
+    if hits[0][0] != sname and sname in where and where[sname][0] <= computed < where[sname][1]:
+        return None
+    return hits[0]
 
 
 def call_graph(arch, sections, funcs):
