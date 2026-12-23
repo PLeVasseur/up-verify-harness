@@ -12,6 +12,7 @@
 #                       UVH_TOOLCHAIN   up-rust-proven/.toolchain-cache (Charon/Aeneas)
 #                       UVH_SPEC        read-only up-spec-lean4 checkout at registry/SPEC_PIN.json
 #                       UVH_RO_STORE    read-only toolchain store made by bin/prepare-ro-cache (never written)
+#                       UVH_ARCHIVE     optional new absolute .tar.gz path for control receipts and logs
 #                       UVH_FORK_REPO   local up-rust checkout on proven-from-scratch (read-only; cloned)
 # Run pinned: taskset -c 8,9 env LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2 tests/run_negative_controls.sh
 set -uo pipefail
@@ -20,6 +21,8 @@ B=$H/bin
 SCRATCH=$(mktemp -d "${TMPDIR:-/var/tmp}/uvh-nc.XXXXXXXX")
 trap 'chmod -R u+w "$SCRATCH"; rm -rf "$SCRATCH"' EXIT  # some fixtures are read-only trees
 export PYTHONDONTWRITEBYTECODE=1 TMPDIR=$SCRATCH
+# Nested verify_slice.sh runs must keep the suite's two-core assignment.
+PAIR=$(python3 -IB -c 'import os; cores = sorted(os.sched_getaffinity(0)); print(",".join(map(str, cores)) if len(cores) == 2 else "8,9")')
 RUSTC=$(rustup run stable rustc --print sysroot)/bin/rustc
 SPEC=${UVH_SPEC:-/nonexistent}
 PIN=$(python3 -IB -c "import json; print(json.load(open('$H/registry/SPEC_PIN.json'))['authoritative']['commit'])")
@@ -1472,7 +1475,7 @@ m.update({} if sys.argv[1] == "__none__" else {"tck_command": sys.argv[1]})
 json.dump({k: v for k, v in m.items() if v is not None}, open("vs/verification/slices/s.json", "w"))' "$@"
 }
 vslice() { local n=$1; shift; mkdir -p "vo-$n"; echo "user notes" > "vo-$n/USER_NOTES.txt"
-  run "$n" "$B/verify_slice.sh" --repo-root vs --slice-manifest verification/slices/s.json --out "vo-$n" "$@"; }
+  run "$n" "$B/verify_slice.sh" --cores "$PAIR" --repo-root vs --slice-manifest verification/slices/s.json --out "vo-$n" "$@"; }
 vreceipt() {  # vreceipt <label> <name> <rc pass|fail> <python predicate over receipt d>
   local rc; rc=$(cat "$2.rc")
   if [[ ( $3 == pass && $rc == 0 ) || ( $3 == fail && $rc != 0 ) ]] && [[ -f vo-$2/USER_NOTES.txt ]] && python3 -IB -c \
@@ -2489,7 +2492,7 @@ verdict "R7-V4 the offline Cargo config of trusted safety deps is not visible fr
 
 vrepo() {  # vrepo <repo> <name> <manifest JSON>: verify_slice.sh on another staged tree
   mkdir -p "$1/verification/slices" "vo-$2" && echo "user notes" > "vo-$2/USER_NOTES.txt" && echo "$3" > "$1/verification/slices/s.json"
-  run "$2" "$B/verify_slice.sh" --repo-root "$1" --slice-manifest verification/slices/s.json --out "vo-$2" --staged-tree
+  run "$2" "$B/verify_slice.sh" --cores "$PAIR" --repo-root "$1" --slice-manifest verification/slices/s.json --out "vo-$2" --staged-tree
 }
 SHELLM='{"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-tck", "profile": "shell-only", "tck_command": "echo '"'1 scenarios (1 passed)'"'"}'
 stage() { python3 -IB -c 'import json, sys; d = {s["stage"]: s for s in json.load(open(sys.argv[1]))["stages"]}.get(sys.argv[2], {}); print(d.get("status"), d.get("detail"))' "vo-$1/SLICE_RECEIPT.json" "$2"; }
@@ -2642,7 +2645,7 @@ verdict "V101-W1 a committed .cargo/config or .cargo/config.toml at the reposito
 # A committed config that redirects the pinned dependency to a forged crate: refused, and Cargo still
 # compiles the staged vendor copy, because the harness's config is passed with --config.
 mkdir -p vc/safety-core/.cargo vc/safety-core/crates/toy-safe/src evil && cp -a "$UC" evil/up-core && echo '{"files":{},"package":null}' > evil/up-core/.cargo-checksum.json
-sed -i 's/{ 0 }/{ 99 }/' evil/up-core/src/lib.rs && printf "$EVILCFG" > vc/safety-core/.cargo/config.toml && cp ws/safety-core/Cargo.toml vc/safety-core/ && sed -i 's/up-core/toy-safe/' vc/safety-core/Cargo.toml
+echo 'compile_error!("V101 forged dependency selected");' >> evil/up-core/src/lib.rs && printf "$EVILCFG" > vc/safety-core/.cargo/config.toml && cp ws/safety-core/Cargo.toml vc/safety-core/ && sed -i 's/up-core/toy-safe/' vc/safety-core/Cargo.toml
 printf "[package]\nname = \"toy-safe\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.88\"\n[dependencies]\nup-core = { git = \"https://github.com/PLeVasseur/up-rust\", rev = \"$TD_REV\" }\n[lints.rust]\nunsafe_code = \"forbid\"\n$LINTS" > vc/safety-core/crates/toy-safe/Cargo.toml
 printf '//! Toy safety crate with a trusted dependency.\n#![no_std]\n#![forbid(unsafe_code)]\n\n/// The dependency level.\npub fn level(x: u64) -> u8 {\n    up_core::level(x)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_the_pinned_dependency() {\n        assert_eq!(super::level(0), 0);\n    }\n}\n' > vc/safety-core/crates/toy-safe/src/lib.rs
 printf 'version = 4\n\n[[package]]\nname = "toy-safe"\nversion = "0.1.0"\ndependencies = [\n "up-core",\n]\n\n[[package]]\nname = "up-core"\nversion = "0.1.0"\nsource = "git+https://github.com/PLeVasseur/up-rust?rev=%s#%s"\n' "$TD_REV" "$TD_REV" > vc/safety-core/Cargo.lock
@@ -2650,16 +2653,27 @@ VCM=$(python3 -IB -c 'import json, sys; print(json.dumps({"schema": "up-verify-h
 vrepo8() {  # vrepo8 <repo> <name> <manifest> [args...]
   mkdir -p "$1/verification/slices" "vo-$2" && echo "$3" > "$1/verification/slices/s.json"
   local r=$1 n=$2; shift 3
-  run "$n" "$B/verify_slice.sh" --repo-root "$r" --slice-manifest verification/slices/s.json --out "vo-$n" --staged-tree "$@"
+  run "$n" "$B/verify_slice.sh" --cores "$PAIR" --repo-root "$r" --slice-manifest verification/slices/s.json --out "vo-$n" --staged-tree "$@"
 }
+# A runtime assertion alone would let Clippy pass on the wrong dependency. Exercise both
+# command lines with separate target directories so no earlier build can mask a bad selection.
+clippy_probe() {
+  ( cd vc/safety-core || exit 1
+    export CARGO_HOME="$SCRATCH/tdcargo" CARGO_TARGET_DIR="$SCRATCH/probe-$1"
+    if [[ $1 == before ]]; then cargo --config "$CARGO_HOME/config.toml" clippy --workspace --all-targets --locked --offline -- -D warnings
+    else cargo clippy --config "$CARGO_HOME/config.toml" --workspace --all-targets --locked --offline -- -D warnings; fi )
+}
+run r2-before clippy_probe before; wantlog r2-before fail "V101 forged dependency selected"
+run r2-after clippy_probe after; wantlog r2-after pass
+verdict "V101-R2-C1 real Clippy compiles the forged dependency with --config before the subcommand and the pinned dependency after it"
 vrepo8 vc v8-cfg "$VCM" --deps-root "$SCRATCH/td" --toolchain-cache "$STORE"
 [[ $(stage v8-cfg workspace_boundary) == FAIL* ]] && grep -q 'FAIL.*layout.no_cargo_config_override' vo-v8-cfg/stages/workspace_boundary.log || flunk "boundary: $(stage v8-cfg workspace_boundary)"
 rm -r vc/safety-core/.cargo && vrepo8 vc v8-cfgok "$VCM" --deps-root "$SCRATCH/td" --toolchain-cache "$STORE"
 [[ $(stage v8-cfgok workspace_boundary) == PASS* ]] || flunk "twin boundary: $(stage v8-cfgok workspace_boundary)"
-for s in clippy test msrv_1_88 miri.x86_64 miri.powerpc; do
+for s in clippy test doctest forbid_unsafe_rustc msrv_1_88 miri.x86_64 miri.i686 miri.s390x miri.powerpc; do
   for r in v8-cfg v8-cfgok; do [[ $(stage $r safety-core.$s) == PASS* ]] || flunk "$r $s: $(stage $r safety-core.$s | cut -c1-200)"; done
 done
-verdict "V101-V1 verify_slice.sh refuses a committed config that redirects a trusted dependency to a forged crate, and every Cargo and Miri stage still compiles the verified vendor copy (--config outranks it)"
+verdict "V101-V1 verify_slice.sh refuses a committed config that redirects a trusted dependency to a forged crate, and Clippy, test, doctest, unsafe check, MSRV and four Miri targets still build with the pinned dependency"
 
 for q in '"false"' '"true"' 1 0 null '[]'; do
   slice "echo '1 scenarios (1 passed)'" "{\"elf\": {\"crate_dir\": \"shell/crates/toy-shell\", \"targets\": [\"t\"]}}"
@@ -2751,7 +2765,14 @@ verdict "V101-P3 --copy-packages still stages a private copy, from a read-only o
 run ro8-ok python3 -IB "$B/prepare-ro-cache" verify --store "$STORE"; wantlog ro8-ok pass
 mkdir -p st8/lean-template/.lake st8/tc/aeneas/backends/lean/.lake st8/miri-sysroot && cp -a m8/pk st8/lean-template/.lake/packages && cp q8/lake-manifest.json st8/lean-template/
 echo 'import Lake' > st8/tc/aeneas/backends/lean/lakefile.lean
-D8=$(printf 'a%.0s' {1..64}); echo "{\"schema\": \"up-verify-harness-ro-store-v1\", \"content_sha256\": {\"lean-template/.lake/packages\": \"$D8\", \"tc/aeneas\": \"$D8\", \"miri-sysroot\": \"$D8\"}}" > st8/RO_STORE.json
+py "$MREV" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+parts = ("lean-template/.lake/packages", "tc/aeneas", "miri-sysroot")
+json.dump({"schema": "up-verify-harness-ro-store-v1", "content_sha256": {p: "a" * 64 for p in parts},
+           "lean_packages": {"minidep": sys.argv[2]}, "miri": U.toolchain_pins()["miri"]}, open("st8/RO_STORE.json", "w"))
+PY
 run ro8-rw python3 -IB "$B/prepare-ro-cache" verify --store st8; wantlog ro8-rw fail "is writable"
 chmod -R a-w st8; run ro8-min python3 -IB "$B/prepare-ro-cache" verify --store st8; wantlog ro8-min pass
 run ro8-dig python3 -IB "$B/prepare-ro-cache" verify --store st8 --digests; wantlog ro8-dig fail "no longer has its recorded content digest"
@@ -2822,6 +2843,271 @@ python3 -IB -c 'import json, sys; sys.exit(json.load(open("vo-v8-mrw/SLICE_RECEI
 vrepo8 v8 v8-mcp "$BINDM" --toolchain-cache "$SCRATCH/w8" --copy-packages; want7ok v8-mcp
 verdict "V101-S3 a writable Miri sysroot fails the slice and is never written; --copy-packages builds a private one in the scratch tree and passes"
 
+# --- v1.0.1 Round 2 ---
+# Check the three focusing bullets through both clients of the lexer and Lean itself.
+for tactic in sorry admit native_decide; do
+  bullet="theorem bullet : True ∧ True := by\n  constructor\n  . trivial\n  .$tactic\n"
+  printf '%b' "$bullet" | (cd a1 && lean --stdin) > "r2-$tactic.lean.log" 2>&1 || flunk "invalid Lean fixture: $tactic"
+  evp "r2-$tactic" "$EVH$bullet"; want "r2-$tactic" 'lean.hand_written_hygiene' FAIL "is banned"
+  cp -a or/lean "or/lean-$tactic" && printf '\n%b' "$bullet" >> "or/lean-$tactic/Main.lean"
+  oracle "r2-o-$tactic" "{\"lean_project\": \"lean-$tactic\"}"; want "r2-o-$tactic" 'spec.pinned_origin' FAIL "statement-level ban"
+done
+want pr8-lxok 'lean.hand_written_hygiene' PASS; want o-good '.*' PASS
+verdict "V101-R2-L1 Lean accepts .sorry, .admit and .native_decide bullets and both hygiene and oracle reject them"
+
+cat > r2-constructors.lean <<'LEAN'
+inductive Kind where
+  | plain
+  | opaque
+def isOpaque : Kind -> Bool | .opaque => true | .plain => false
+inductive Other where
+  | axiom
+  deriving Repr
+namespace N
+inductive K where
+  | opaque
+end N
+LEAN
+(cd a1 && lean --stdin) < r2-constructors.lean > r2-constructors.lean.log 2>&1 || flunk "invalid constructor fixture"
+evp r2-ctor "$EVH$(cat r2-constructors.lean)"; want r2-ctor 'lean.hand_written_hygiene' PASS
+py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+for word in ("opaque", "axiom"):
+    for follow in ("def k := 1", "  deriving Repr", "end K"):
+        assert not U.lean_statement_hits(f"inductive K where\n | {word} -- tail\n{follow}\n")
+    assert U.lean_statement_hits(f"def y := |x| {word} secret : Nat")
+    assert U.lean_statement_hits(f"def y := |x| {word}\nsecret : Nat")
+for tactic in ("sorry", "admit", "native_decide"):
+    assert U.lean_statement_hits("." + tactic)
+    assert U.lean_statement_hits("by ." + tactic)
+    assert not U.lean_statement_hits(f"(p).{tactic} Gen.p.{tactic}")
+PY
+verdict "V101-R2-L2 trailing axiom and opaque constructors before def, deriving and end pass alongside field projections, while declarations after absolute-value bars fail"
+
+# Conflicting names at a common offset cannot point to the unrelated local h.
+py <<'PY'
+import runpy, sys
+from pathlib import Path
+elf = runpy.run_path(sys.argv[1] + "/check-target-elf")
+a, b, c = ".text.a", ".text.b", ".text.c"
+spans = {a: (0, 12), b: (0, 12), c: (0, 12)}
+def dest(ops, starts):
+    return elf["dests"]({"ops": ops, "reloc": False}, a, {"g": starts}, spans)
+for names in ([], [(b, 5)], [(b, 5), (c, 5)], [(a, 6)]):
+    assert (a, 5) not in dest("0x5 <g>", names)
+assert dest("0x5 <g>", [(a, 5), (b, 5)]) == [(a, 5)]
+assert dest("0x5 <g+0x2>", [(a, 3), (a, 8)]) == [(a, 5)]
+assert dest("0x5", []) == [(a, 5)]
+for call in (False, True):
+    prev = dict(mn="auipc", addr=0, end=4, ops="t1, 0x0", reloc=False)
+    row = dict(addr=4, ops=("ra, " if call else "") + "8(t1) <g>", reloc=False)
+    tail = elf["riscv_tail_target"]
+    assert tail(row, prev, {"g": [(b, 8)]}, a, spans, call) is None
+    assert tail(row, prev, {"g": [(a, 8), (b, 8)]}, a, spans, call) is None
+    assert tail(row, prev, {"g": [(a, 8)]}, a, spans, call) == (a, 8)
+    assert tail(row, prev, {"g": [(b, 8)]}, a, {**spans, a: (0, 8)}, call) == (b, 8)
+PY
+verdict "V101-R2-E1 annotated targets and AUIPC with jr or jalr must agree with the caller's section span and operand"
+
+for k in duplicate unknown; do
+  sed -e 's/<k>/<g>/g' -e 's/ <g>:/ <h>:/' s2-ok.dis > "r2-$k.dis"
+  sed -e 's/ g$/ h/' -e 's/ k$/ g/' s2-ok.sym > "r2-$k.sym"
+  if [[ $k == duplicate ]]; then
+    sed -n '/^Disassembly of section .text.b:/,$p' s2-ok.dis | sed 's/\.text\.b/.text.c/g;s/<k>/<g>/g' >> "r2-$k.dis"
+    sed -n '/\.text\.b/p' s2-ok.sym | sed 's/\.text\.b/.text.c/g;s/ k$/ g/' >> "r2-$k.sym"
+  else sed -i 's/0x5 <g>/0x5 <extern_other>/' "r2-$k.dis"; fi
+  listing "r2-$k" --arch x86_64 --listing "r2-$k.dis" --symbols "r2-$k.sym" --stack-root f --stack-sizes sz8
+  want "r2-$k" 'scan_listing' PASS; want "r2-$k" 'stack_bound' FAIL "f (indirect or unresolved transfer)"
+done
+cat > r2-rv.dis <<'RV'
+x.o: file format elf32-littleriscv
+Disassembly of section .text.a:
+
+00000000 <f>:
+       0: 00000317    	auipc	t1, 0x0
+       4: 00830067    	jr	8(t1) <g>
+
+00000008 <h>:
+       8: 00050067    	jr	a0
+
+Disassembly of section .text.b:
+
+00000008 <g>:
+       8: 00008067    	ret
+RV
+printf '00000000 l     F .text.a\t00000008 f\n00000008 l     F .text.a\t00000004 h\n00000008 l     F .text.b\t00000004 g\n' > r2-rv.sym
+listing r2-rv --arch riscv --listing r2-rv.dis --symbols r2-rv.sym --stack-root f --stack-sizes sz8
+want r2-rv 'scan_listing' PASS; want r2-rv 'stack_bound' FAIL "f (indirect or unresolved transfer)"
+want e8-ok 'stack_bound' PASS "worst=24"; want e-rv-tail 'stack_bound' PASS "worst=64"
+verdict "V101-R2-E2 scan-listing refuses duplicate and unknown annotated calls and a RISC-V tail that aliases a local offset"
+
+# Path-only manifest with a writable Aeneas directory. The binding failure must
+# precede Lake and both read-only checks, even with zero named Git dependencies.
+cp -a a1 r2-unbound && rm -rf r2-unbound/.lake
+sed -i '1i moreLeanArgs = ["-Dfoo=1"]' r2-unbound/lakefile.toml
+printf '{"version":"1.3.0","packages":[{"type":"path","name":"aeneas","dir":"../tc/aeneas/backends/lean","configFile":"lakefile.lean"}]}\n' > r2-unbound/lake-manifest.json
+mkdir -p r2-backend/backends/lean && echo 'import Lake' > r2-backend/backends/lean/lakefile.lean
+AENEAS_DIR="$SCRATCH/r2-backend" proofs r2-unbound-test lt/crates/lt r2-unbound ob-good.json a02,lean
+want r2-unbound-test 'a02.lake_cannot_redirect_upprotocol' FAIL "moreLeanArgs"; nolake r2-unbound-test
+! grep -qE '"id": "(lean\.(read_only_package_store|package_store_unwritten)|lake\.)' r2-unbound-test.json || flunk "vacuous store check after A02 failure"
+mp r2-missing q8 missing; want r2-missing 'lean.read_only_package_store' FAIL "--lean-packages"; nolake r2-missing
+mp r2-missing-cp q8 missing --copy-packages; want r2-missing-cp 'lean.stage_packages' FAIL "--lean-packages"; nolake r2-missing-cp
+notrace r2-unbound-test r2-missing r2-missing-cp
+want pr8-ok 'lean.read_only_package_store' PASS
+verdict "V101-R2-P1 failed A02 on a path-only manifest starts no Lake and reports no vacuous store PASS, missing packages yield FAIL receipts"
+
+# Git root differs from the Lake package directory. Move the package but keep
+# .git/ at the top, and require a real pinned Lake build from the nested path.
+mstore nested
+( cd m8/nested/minidep && mkdir -p libs/mini && mv .lake .gitignore lakefile.toml lean-toolchain MiniDep.lean libs/mini/ &&
+  git add -A && git -c user.name=toy -c user.email=toy@example.invalid commit -q -m nested ) || flunk "nested fixture"
+NREV=$(git -C m8/nested/minidep rev-parse HEAD)
+mproj q8-nested "$NREV"
+sed -i 's|"subDir": null|"subDir": "libs/mini"|' q8-nested/lake-manifest.json
+sed -i '/^git =/a subDir = "libs/mini"' q8-nested/lakefile.toml
+ro nested; mp r2-nested q8-nested nested
+want r2-nested '.+' PASS; want r2-nested 'lake.build_wfail' PASS
+grep -q 'minidep/libs/mini"' r2-nested.json || flunk "missing nested override"
+[[ $(cat r2-nested.rc) == 3 ]] || flunk "nested package did not pass"
+cp -a q8-nested q8-wrong && sed -i "s/$NREV/$MREV/g" q8-wrong/lake-manifest.json
+mp r2-wrong q8-wrong nested; want r2-wrong 'a02.lake_cannot_redirect_upprotocol' FAIL "is not the pinned checkout"; nolake r2-wrong
+py <<'PY'
+import json, shutil, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+d = Path("r2-sub")
+shutil.copytree("q8-nested", d, ignore=shutil.ignore_patterns(".lake"))
+root = Path("m8/nested")
+store = U.package_store(d, packages=root)
+mf = d / "lake-manifest.json"
+doc = json.loads(mf.read_text())
+check = lambda: U.lake_redirects(d, trusted=[root], pinned_git=True, store=store)
+assert not check(), check()
+for path in ("../other", "libs/../outside", "/tmp/x", 42):
+    doc["packages"][0]["subDir"] = path
+    mf.write_text(json.dumps(doc))
+    assert any("subDir" in p for p in check())
+    try:
+        U.package_overrides(d, store)
+    except ValueError as e:
+        assert "subDir" in str(e)
+    else:
+        raise AssertionError(path)
+shutil.copyfile("q8-nested/lake-manifest.json", mf)
+toml = d / "lakefile.toml"
+toml.write_text(toml.read_text().replace("libs/mini", "../escape"))
+assert any("subDir" in p for p in check())
+PY
+verdict "V101-R2-P2 Lake reads a nested Git subDir while A02 checks the checkout revision and rejects absolute and parent paths before overriding"
+
+# Fabricate small invalid stores without modifying the shared toolchain.
+cp -a st8 r2-store && chmod -R u+w r2-store
+cp q8/lake-manifest.json r2-store/lean-template/
+chmod -R a-w r2-store
+run r2-store-ok "$B/prepare-ro-cache" verify --store r2-store; wantlog r2-store-ok pass
+for part in miri-sysroot tc/aeneas; do
+  cp -a r2-store r2-links && chmod u+w "r2-links/$part" && ln -s "$SCRATCH" "r2-links/$part/bad" && chmod a-w "r2-links/$part"
+  run "r2-link-${part##*/}" "$B/prepare-ro-cache" verify --store r2-links
+  wantlog "r2-link-${part##*/}" fail "disallowed symlink"
+  chmod -R u+w r2-links && rm -rf r2-links
+done
+py <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+d = Path("r2-file-links")
+d.mkdir()
+for name in ("a", "b"):
+    (d / name).touch(mode=0o444)
+(d / "dir").mkdir(mode=0o555)
+def test(target, ok):
+    d.chmod(0o755)
+    link = d / "link"
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+    d.chmod(0o555)
+    assert U.read_only_tree(d)[0], target
+    bad, fp = U.read_only_tree(d, allow_internal_file_symlinks=True)
+    assert bool(bad) != ok, (target, bad)
+    return fp
+assert test("a", True) != test("b", True)
+for target in ("dir", "missing", str((d / "a").resolve()), "../m8/good/minidep/MiniDep.lean"):
+    test(target, False)
+(d / "a").chmod(0o644)
+test("a", False)
+PY
+verdict "V101-R2-R1 stores forbid Miri and Aeneas symlinks and allow only internal relative read-only file links in Lean packages"
+
+for part in lean_packages miri lake; do
+  cp -a r2-store r2-tamper && chmod -R u+w r2-tamper
+  if [[ $part == lake ]]; then
+    rmdir r2-tamper/tc/aeneas/backends/lean/.lake; why="no .lake/ directory"
+  else
+    python3 -IB -c 'import json, sys; f="r2-tamper/RO_STORE.json"; r=json.load(open(f)); r[sys.argv[1]]={}; json.dump(r,open(f,"w"))' "$part"
+    why="RO_STORE.json $part"
+  fi
+  chmod -R a-w r2-tamper
+  run "r2-$part" "$B/prepare-ro-cache" verify --store r2-tamper; wantlog "r2-$part" fail "$why"
+  chmod -R u+w r2-tamper && rm -rf r2-tamper
+done
+wantlog r2-store-ok pass
+verdict "V101-R2-R2 normal store verification checks both pin sets and the backend .lake directory even without --digests"
+
+slice "echo '1 scenarios (1 passed)'"
+ln -s r2-store r2-cache-link
+vslice r2-cache --staged-tree --toolchain-cache "$SCRATCH/r2-cache-link"
+wantlog r2-cache fail "--toolchain-cache must be a directory reached without a symlink"
+vslice r2-dotdot --staged-tree --toolchain-cache "$SCRATCH/r2-cache-link/../r2-store"
+wantlog r2-dotdot fail "--toolchain-cache must be a directory reached without a symlink"
+TMPDIR="$SCRATCH/absent" vslice r2-tmp --staged-tree
+wantlog r2-tmp fail "is not an accessible directory"
+py <<'PY'
+import json
+from pathlib import Path
+for n, why in (("cache", "symlink"), ("dotdot", "symlink"), ("tmp", "TMPDIR")):
+    out = Path("vo-r2-" + n)
+    r = json.loads((out / "SLICE_RECEIPT.json").read_text())
+    assert Path("r2-" + n + ".rc").read_text().strip() == "2" and not (out / "stages/stages.tsv").exists()
+    assert r["verdict"] == "FAIL" and why in r["reason"] and not r["HOST_VERIFICATION_PASS"]
+PY
+want7ok v8-env
+verdict "V101-R2-S1 symlinked cache arguments and missing TMPDIR produce explicit preflight failure receipts"
+
+cp -a vs r2-locked && chmod -R a-w r2-locked && mkdir r2-tmpdir
+run r2-clean env TMPDIR="$SCRATCH/r2-tmpdir" "$B/verify_slice.sh" --cores "$PAIR" --repo-root r2-locked --slice-manifest verification/slices/missing.json --out vo-r2-clean --staged-tree
+wantlog r2-clean fail "slice manifest verification/slices/missing.json not found"
+[[ -z $(ls -A r2-tmpdir) && ! -w r2-locked/shell/Cargo.toml ]] || flunk "scratch leak or source chmod"
+! grep -q 'Permission denied' r2-clean.log || flunk "cleanup permission denied"
+want7ok v8-env
+verdict "V101-R2-S2 an early exit removes a locked scratch copy and leaves the staged source read-only"
+
+# Exercise the exact before/after check on a disposable tree, then check the
+# recorded pair from the real Miri run. The real shared sysroot is never mutated.
+sed -n '/^check_sysroot() {$/,/^}$/p' "$B/verify_slice.sh" > sysroot-test.sh
+(
+  source sysroot-test.sh
+  BIN=$B MIRI_SYSROOT_DIR=$SCRATCH/r2-sysroot
+  mkdir "$MIRI_SYSROOT_DIR" && touch "$MIRI_SYSROOT_DIR/file" && chmod -R a-w "$MIRI_SYSROOT_DIR"
+  before=$(check_sysroot) || exit 1
+  check_sysroot "${before##*=}" || exit 1
+  touch "$MIRI_SYSROOT_DIR/file"
+  if check_sysroot "${before##*=}"; then exit 1; fi
+) > r2-fp.log 2>&1 && grep -q 'MIRI_SYSROOT changed during use' r2-fp.log || flunk "changed fingerprint not detected"
+[[ $(stage v8-env miri_sysroot_unwritten) == "$(stage v8-env miri_sysroot)" ]] || flunk "actual before and after fingerprints"
+want7ok v8-env
+verdict "V101-R2-S3 Miri fingerprints match on the read-only store and the comparison fails on a changed entry"
+
+grep -Fq "cargo miri setup --config '\$SCRATCH/miri-home/config.toml' --offline --target" "$B/verify_slice.sh" || flunk "missing --config on private Miri setup"
+for t in x86_64 i686 s390x powerpc; do
+  [[ $(stage v8-mcp "safety-bindings.miri.$t") == PASS* ]] || flunk "private setup or test failed on $t"
+done
+want7ok v8-mcp
+verdict "V101-R2-S4 private cargo miri setup receives the same explicit config as test and all four targets run"
+
 # --- documentation (0048) ---
 for p in 'Lean-[f]aithful' 'plain comment is [e]xempt' 'deletes every [t]arget' 'proven frame [p]ointer' 'is proven a [f]rame'; do
   ! grep -rnE "$p" "$B" "$H/README.md" "$H/docs" "$H/templates" "$H/tests" | cut -c1-200 | grep . || flunk "stale claim: $p"
@@ -2848,6 +3134,13 @@ does not check commit-message width and Conventional Commit style
 No kernel sweep of the oracle executable
 TXT
 verdict "R7-X1 no stale claim is left in the harness text, and README discloses all 16 Model 2 non-goals"
+if [[ -n ${UVH_ARCHIVE:-} ]]; then
+  # Keep case evidence, never the crates, toolchains or build trees.
+  [[ $UVH_ARCHIVE == /* && ! -e $UVH_ARCHIVE && ! -L $UVH_ARCHIVE ]] &&
+    { find . -maxdepth 1 -type f \( -name '*.log' -o -name '*.rc' -o -name '*.json' \) -print0
+      find vo-* -type f \( -name '*.log' -o -name '*.json' -o -name 'stages.tsv' \) -print0
+    } | sort -z | tar --null -czf "$UVH_ARCHIVE" -T - || bad "cannot save control receipts to $UVH_ARCHIVE"
+fi
 echo
 echo "NEGATIVE_CONTROLS passed=$PASS failed=$FAILN PRODUCTION=NO-GO SILICON_QUALIFICATION=NO-GO ASIL-B=NO-GO"
 [[ $FAILN -eq 0 ]]
