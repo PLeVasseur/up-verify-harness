@@ -1006,6 +1006,46 @@ def lean_tokens(text: str):
     return (toks, None) if not braces else (toks, (n, "unterminated interpolated string"))
 
 
+def _constructor_names(text, toks):
+    """Token indices in the rawIdent slot of inductive constructors (Lean.Parser.Command.ctor).
+    A bar in a term or a tactic does not introduce a name. Track the declaration header, optional
+    separator, constructor names, balanced binders and result types. Stop at the next command."""
+    names = set()
+    for start, (_, keyword) in enumerate(toks):
+        if keyword not in ("inductive", "coinductive") or start + 1 >= len(toks):
+            continue
+        if not _WORD.fullmatch(toks[start + 1][1]):
+            continue
+        i, header, depth, in_type = start + 2, True, 0, False
+        while i < len(toks):
+            at, token = toks[i]
+            i += 1
+            if token in ("(", "[", "{", "⦃"):
+                depth += 1
+            elif depth:
+                depth -= token in (")", "]", "}", "⦄")
+            elif token == "|":
+                if i < len(toks) and toks[i][1] in ("private", "protected"):
+                    i += 1
+                if i == len(toks) or not _WORD.fullmatch(toks[i][1]) or "\n" in text[at:toks[i][0]]:
+                    break
+                names.add(i)
+                i, header, in_type = i + 1, False, False
+            elif header and token == "where":
+                header, in_type = False, False
+            elif header and token == "." and i < len(toks) and toks[i][1] == "{":
+                continue  # explicit universe parameters
+            elif token == ":":
+                if header and i < len(toks) and toks[i][1] == "=":
+                    i, header, in_type = i + 1, False, False
+                else:
+                    in_type = True
+            elif not in_type or token in ("#", "def", "theorem", "example", "abbrev", "instance", "end",
+                                          "inductive", "deriving", "with", "by", "match", "notation", "="):
+                break
+    return names
+
+
 def lean_statement_hits(text: str) -> list:
     """Statement-level bans in a hand-written Lean source, as ["<line>: <code> (<reason>)"] ([]: none), on
     the tokens of lean_tokens(), so no comment or string hides or fakes one: a STATEMENT_BANS word at
@@ -1014,6 +1054,7 @@ def lean_statement_hits(text: str) -> list:
     name: after a backquote, in a projection or in a constructor such as `| opaque (r : R)`.
     A standalone ASCII dot can focus a tactic even without a space after it."""
     toks, problem = lean_tokens(text)
+    constructors = _constructor_names(text, toks)
     lines, hits = text.split("\n"), {}
 
     def hit(at: int, why: str) -> None:
@@ -1029,16 +1070,12 @@ def lean_statement_hits(text: str) -> list:
             if before.endswith("`") or (before.endswith(".") and before != ".." and
                     (tok not in ("sorry", "admit", "native_decide") or before.startswith((")", "]", "}", "»")))):
                 continue
-            if tok in ("axiom", "opaque") and k and toks[k - 1][1] == "|":
-                bar = toks[k - 1][0]
-                leading = not text[text.rfind("\n", 0, bar) + 1:bar].strip()
-                if (k + 1 == len(toks) or not _WORD.match(toks[k + 1][1])
-                        or (leading and "\n" in text[at:toks[k + 1][0]])):
-                    continue
+            if k in constructors:
+                continue
             hit(at, f"`{tok}` is banned")
         elif word(k) == "debug.skipKernelTC":
             hit(at, "`debug.skipKernelTC` is banned")
-        elif tok == "import" and word(k + 1 + (word(k + 1) == "all")) == "Lean":
+        elif tok == "import" and word(k + 1 + (word(k + 1) == "all")).split(".", 1)[0] == "Lean":
             hit(at, "`import Lean` is banned")
         elif tok == "#" and re.match(r"eval|guard", word(k + 1)):
             hit(at, f"`#{word(k + 1)}` is banned")

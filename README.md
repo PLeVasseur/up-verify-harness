@@ -91,8 +91,10 @@ symlink.
   sources; `.olean` provenance rests on the `#eval` ban and the hygiene bans (`initialize`,
   `run_cmd`, `elab`, `macro`, ...).
 * **NG-02.** Metaprogramming outside the token bans is left to Council review of the hand-written
-  modules: `local` or `scoped` `macro` / `elab`, `open ... in elab`, `import Lean.*`, and elaborators
-  or `simproc`s registered only through an attribute on an ordinary declaration.
+  modules: `local` or `scoped` `macro` / `elab`, `open ... in elab`, and elaborators or `simproc`s
+  registered only through an attribute on an ordinary declaration. Ordinary and qualified imports
+  under the `Lean` namespace, including `import Lean` and `import Lean.*`, are rejected by the hygiene
+  lexer.
   `leanchecker --fresh`, the kernel sweep and the re-hash still judge the proofs such code produces.
   The lexer reads `{...}` as code in the strings of `s!`, `m!`, `f!`, `v!`, `panic!`, `println!`, `throwError`,
   `dbg_trace` and `logInfo` / `logWarning` / `logError`; a string given to another macro that interpolates is one literal to it.
