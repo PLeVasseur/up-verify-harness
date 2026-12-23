@@ -389,6 +389,15 @@ def _owns(lib: dict, mod: str) -> bool:
     return False
 
 
+def _package_subdir(value) -> Path:
+    """A Git package can live below its checkout, never above or outside it."""
+    if value is None:
+        return Path()
+    if not isinstance(value, str) or has_control(value) or Path(value).is_absolute() or ".." in Path(value).parts:
+        raise ValueError(f"invalid Lake subDir {value!r}: expected a contained relative path")
+    return Path(value)
+
+
 def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> list[str]:
     """A02 Lake binding, shared by check-proofs and check-oracle: every way a Lake build of `pdir`
     could compile UPProtocol* (or, given `gen`, the generated `<gen>.Funs` / `<gen>.Types`) from
@@ -427,7 +436,6 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
     pdir = Path(pdir)
     root = pdir.resolve()
     trusted = [Path(t).resolve() for t in trusted]
-    place = lambda p: (store or {}).get(os.path.abspath(p))  # noqa: E731
     if (pdir / "lakefile.lean").exists() or not (pdir / "lakefile.toml").is_file():
         return ["only a lakefile.toml (no lakefile.lean) is accepted, so the UPProtocol origin is reviewable"]
     cfg = lake_toml(pdir)
@@ -485,6 +493,30 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
     out += [f"lake-manifest.json package is not a named table: {p!r}"
             for p in mdoc.get("packages", []) if not isinstance(p.get("name"), str)]
     by_name = {p["name"]: p for p in mpkgs}
+    if len(by_name) != len(mpkgs):
+        return out + ["duplicate package name in lake-manifest.json"]
+    # Match only the manifest's exact subdirectory. A sibling or a slice path into
+    # another package does not inherit its trust. Git identity belongs to the checkout.
+    subdirs, checkouts = {}, {}
+    locations = dict(store or {})
+    for name, pkg in by_name.items():
+        if pkg.get("type") == "path":
+            continue
+        if not name or name in (".", "..") or Path(name).name != name or has_control(name):
+            return out + [f"invalid Lake package name {name!r}"]
+        try:
+            sub = subdirs[name] = _package_subdir(pkg.get("subDir"))
+        except ValueError as exc:
+            return out + [str(exc)]
+        staged = pkgs / name
+        checkout = locations.get(os.path.abspath(staged), staged.resolve())
+        if checkout.parent in trusted and checkout.name == name:
+            checkouts[name] = checkout
+            if store is not None and os.path.abspath(staged) in locations:
+                locations[os.path.abspath(staged / sub)] = checkout / sub
+
+    def place(p):
+        return locations.get(os.path.abspath(p))
 
     def toolchain(rd: Path, name: str):
         """The manifest entry (or {}) when rd is exactly a harness-staged toolchain package, else None."""
@@ -492,23 +524,26 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
             entry = next((p for p in mpkgs if p.get("type") == "path"
                           and (place(d := pdir / str(p.get("dir", ""))) or d).resolve() == rd), None)
             return None if entry is not None and entry["name"] != name else (entry or {})
-        if rd.parent in trusted and rd.name == name and name in by_name and by_name[name].get("type") != "path":
+        if name in checkouts and rd == checkouts[name] / subdirs[name]:
             return by_name[name]
         return None
 
     todo = []  # (label, directory, name)
     for req in _entries(cfg.get("require", [])):
-        todo += _require_dirs(pdir, pkgs, req, "root", out)
+        todo += _require_dirs(pdir, pkgs, req, "root", out, subdirs)
     for pkg in mpkgs:
-        d = pdir / str(pkg.get("dir", "")) if pkg.get("type") == "path" else pkgs / pkg["name"] / str(pkg.get("subDir") or "")
+        d = pdir / str(pkg.get("dir", "")) if pkg.get("type") == "path" else pkgs / pkg["name"] / subdirs[pkg["name"]]
         todo.append((f"manifest package {pkg['name']}", d, pkg["name"]))
     if pkgs.is_dir():
-        todo += [(f"staged package {d.name}", d, d.name) for d in sorted(pkgs.iterdir())]
+        todo += [(f"staged package {d.name}", d / subdirs.get(d.name, ""), d.name) for d in sorted(pkgs.iterdir())]
     seen = set()
     while todo:
         label, d, name = todo.pop(0)
         via = place(d)
         d = via or d
+        if via is not None and raw_path_has_symlink(d) is not None:
+            out.append(f"{label}: package directory crosses a symlink: {d}")
+            continue
         if not d.is_dir():
             out.append(f"{label}: dependency directory {d} is not staged (an unavailable dependency could be "
                        f"fetched at build time)")
@@ -529,11 +564,12 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
                 out.append(f"{label} ({d}): lake-manifest.json configFile={cf!r} manifestFile={mf!r}; "
                            f"Lake loads exactly that file, so only {list(ok_cf)} (present in the package) and "
                            f"lake-manifest.json are accepted")
-        hits, links = _walk_dep(rd, protected if tc is None else ("UPProtocol",))
+        checkout = checkouts.get(name, rd) if tc is not None else rd
+        hits, links = _walk_dep(checkout, protected if tc is None else ("UPProtocol",))
         if spec := [h for h in hits if h.split("/")[-1].split(".")[0] == "UPProtocol"]:
             out.append(f"{label} ({d}) ships UPProtocol sources or artifacts: {spec[:4]}")
         if tc is not None:  # harness-staged pinned toolchain package: lakefile.lean allowed, identity checked
-            out += _toolchain_problems(label, d, rd, tc, gen, links, pinned_git)
+            out += _toolchain_problems(label, d, rd, tc, gen, links, pinned_git, checkout)
             continue
         if gens := [h for h in hits if gen and h.split("/")[-1].split(".")[0] == gen]:
             out.append(f"{label} ({d}) ships {gen} sources or artifacts: {gens[:4]} (the generated modules must "
@@ -553,7 +589,7 @@ def lake_redirects(pdir, trusted=(), gen=None, pinned_git=False, store=None) -> 
             if isinstance(e, dict) and "srcDir" in e and not (rd / str(e["srcDir"])).resolve().is_relative_to(rd):
                 out.append(f"{label} ({d}): srcDir={e['srcDir']!r} escapes the dependency")
         for req in _entries(dcfg.get("require", [])):
-            todo += _require_dirs(rd, pkgs, req, label, out)
+            todo += _require_dirs(rd, pkgs, req, label, out, subdirs)
     return out
 
 
@@ -579,10 +615,13 @@ def package_overrides(pdir, store: dict) -> list:
     pdir, out = Path(pdir), []
     for p in load_lake_manifest(pdir / "lake-manifest.json")[0].get("packages", []):
         path = p.get("type") == "path"
+        sub = Path() if path else _package_subdir(p.get("subDir"))
         via = store.get(os.path.abspath(pdir / (str(p.get("dir", "")) if path else f"{_PACKAGES}/{p.get('name')}")))
         if via:
+            if raw_path_has_symlink(via / sub) is not None:
+                raise ValueError(f"Lake package subDir crosses a symlink: {via / sub}")
             out.append({"type": "path", "name": p["name"], "scope": p.get("scope", ""), "copy": False,
-                        "dir": str(via / ("" if path else str(p.get("subDir") or ""))),
+                        "dir": str(via / sub),
                         "configFile": p.get("configFile", "lakefile"), "inherited": p.get("inherited", False),
                         "manifestFile": p.get("manifestFile", "lake-manifest.json")})
     return out
@@ -632,12 +671,13 @@ def lake_dir_problems(overrides) -> list:
             and not (Path(o["dir"]) / ".lake").is_dir()]
 
 
-def _toolchain_problems(label, d, rd: Path, entry: dict, gen, links, pinned_git) -> list:
+def _toolchain_problems(label, d, rd: Path, entry: dict, gen, links, pinned_git, checkout=None) -> list:
     """Identity and shape of one harness-staged toolchain package (see lake_redirects)."""
     out = []
     if gen and any((rd / x).exists() or (rd / ".lake/build/lib/lean" / x).exists()
                    for x in (gen, f"{gen}.lean", f"{gen}.olean", f"{gen}.ilean")):
         out.append(f"{label} ({d}) ships a top-level {gen} module or artifact")
+    rd = checkout or rd  # Git identity and link containment cover the entire checkout, even with subDir.
     tracked = None
     if pinned_git and entry.get("type") == "git":
         if not (rd / ".git").exists():  # never let git search a parent repository
@@ -663,7 +703,7 @@ def _toolchain_problems(label, d, rd: Path, entry: dict, gen, links, pinned_git)
     return out
 
 
-def _require_dirs(base: Path, pkgs: Path, req, owner: str, out: list) -> list:
+def _require_dirs(base: Path, pkgs: Path, req, owner: str, out: list, subdirs: dict) -> list:
     """Directory a parsed `require` entry resolves to: a `path`/`source = {type = "path", dir}`
     package relative to the requiring package, else the fetched copy in the root packagesDir."""
     if not isinstance(req, dict) or not isinstance(req.get("name"), str):
@@ -674,8 +714,17 @@ def _require_dirs(base: Path, pkgs: Path, req, owner: str, out: list) -> list:
         return [(f"{owner} requires {req['name']} (path)", base / req["path"], req["name"])]
     if src.get("type") == "path" and isinstance(src.get("dir"), str):
         return [(f"{owner} requires {req['name']} (source path)", base / src["dir"], req["name"])]
-    sub = req.get("subDir") or src.get("subDir") or ""
-    return [(f"{owner} requires {req['name']} (fetched)", pkgs / req["name"] / str(sub), req["name"])]
+    name = req["name"]
+    try:
+        declared = [_package_subdir(x["subDir"]) for x in (req, src) if "subDir" in x]
+    except ValueError as exc:
+        out.append(f"{owner} requires {name}: {exc}")
+        return []
+    sub = subdirs.get(name, declared[0] if declared else Path())
+    if any(s != sub for s in declared):
+        out.append(f"{owner} requires {name}: subDir differs from the manifest")
+        return []
+    return [(f"{owner} requires {name} (fetched)", pkgs / name / sub, name)]
 
 
 _HEADER_WORDS = ("import", "module", "prelude", "public", "private", "meta")

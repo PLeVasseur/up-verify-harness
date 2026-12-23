@@ -564,43 +564,55 @@ def main() -> int:
                         f"no {U.PACKAGE_OVERRIDES} in the proofs tree"):
             return rc.finish(partial=bool(only))
         backend = Path(a.aeneas_dir) / "backends" / "lean" if tc and (tc / "backends" / "lean").is_dir() else None
-        packages = Path(a.lean_packages) if a.lean_packages else None
+        packages = Path(a.lean_packages) if a.lean_packages is not None else None
+        if packages is not None and (not a.lean_packages or U.raw_path_has_symlink(packages) is not None or not packages.is_dir()):
+            rc.check("lean.stage_packages" if a.copy_packages else "lean.read_only_package_store", False,
+                     f"--lean-packages {packages} is not a directory reached without a symlink")
+            return rc.finish(partial=bool(only))
         if a.copy_packages:  # `cp -a` of a read-only store keeps its modes: make the copy deletable again
             for src, dst in ((backend, lw / "tc" / "aeneas" / "backends" / "lean"), (packages, pdir / ".lake" / "packages")):
                 if src:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     r, out = U.run(["cp", "-a", src.resolve(), dst], log=log)
                     r2, out2 = U.run(["chmod", "-R", "u+w", dst], log=log)
-                    rc.check("lean.stage_packages", r == 0 and r2 == 0, (out + out2).strip()[-200:] or str(dst))
+                    if not rc.check("lean.stage_packages", r == 0 and r2 == 0, (out + out2).strip()[-200:] or str(dst)):
+                        return rc.finish(partial=bool(only))
             store, trusted = None, [lw / "tc" / "aeneas" / "backends" / "lean" if tc else None, pdir / ".lake" / "packages" if packages else None]
         else:
-            store, trusted = U.package_store(pdir, backend, packages), [backend, packages]
+            try:
+                store, trusted = U.package_store(pdir, backend, packages), [backend, packages]
+            except OSError as exc:
+                rc.check("lean.read_only_package_store", False, str(exc))
+                return rc.finish(partial=bool(only))
         why = U.lean_pin_problem(pdir)
         if not rc.check("toolchain.lean_pin", not why, why or "lean-toolchain equals the pinned toolchain"):
             return rc.finish(partial=bool(only))  # never let elan select or fetch another Lean
-        rc.data["toolchain"]["lake"] = U.tool_record("lake", manager="elan", cwd=pdir)
         # Trusted: exactly the packages of the pinned toolchain cache (the Aeneas Lean backend, and each
         # prebuilt package under its manifest name, verified as the Git checkout at its manifest rev),
         # read in place or copied by this run. Every other dependency is a slice input.
         redirects = U.lake_redirects(pdir, trusted=[p for p in trusted if p], gen=a.generated_dir, pinned_git=True, store=store)
-        bound = rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects))
-        overrides = U.package_overrides(pdir, store) if store is not None and bound else []
+        if not rc.check("a02.lake_cannot_redirect_upprotocol", not redirects, "; ".join(redirects)):
+            return rc.finish(partial=bool(only))
+        try:
+            overrides = U.package_overrides(pdir, store) if store is not None else []
+        except (ValueError, OSError) as exc:
+            rc.check("lean.read_only_package_store", False, str(exc))
+            return rc.finish(partial=bool(only))
         shared = [d for d in (backend, packages) if d and any(Path(o["dir"]).is_relative_to(d.resolve()) for o in overrides)]
-        state = {str(d): U.read_only_tree(d) for d in shared}
 
-        def store_ok() -> bool:
-            why = [p for ps, _ in state.values() for p in ps]
-            why += [f"{o['name']}: no .lake/ directory, which Lake creates for a lakefile.lean package" for o in overrides
-                    if o["configFile"] != "lakefile.toml" and (Path(o["dir"]) / "lakefile.lean").is_file() and not (Path(o["dir"]) / ".lake").is_dir()]
-            return rc.check("lean.read_only_package_store", not why, "; ".join(why[:4]) + " (create a store with bin/prepare-ro-cache "
-                            "or pass --copy-packages)" if why else f"{len(overrides)} package(s) read in place from {sorted(state)}")
+        def fingerprint(d):
+            return U.read_only_tree(d, allow_internal_file_symlinks=d == packages)
 
         rc.data["inputs"]["lean_packages"] = {"mode": "copy" if a.copy_packages else "read-only-store", "overrides": overrides}
-        if store is not None:
-            # Lake compares no revision of an overridden package, so it runs only behind both checks.
-            named = [p for p in U.load_lake_manifest(pdir / "lake-manifest.json")[0].get("packages", []) if p.get("type") != "path"]
-            if (named and not bound) or not store_ok():
+        state = {d: fingerprint(d) for d in shared}
+        if overrides:
+            why = [p for ps, _ in state.values() for p in ps] + U.lake_dir_problems(overrides)
+            if not state:
+                why.append("no shared directory covers the package overrides")
+            if not rc.check("lean.read_only_package_store", not why, "; ".join(why[:4]) + " (create a store with bin/prepare-ro-cache "
+                            "or pass --copy-packages)" if why else f"{len(overrides)} package(s) read in place from {sorted(map(str, state))}"):
                 return rc.finish(partial=bool(only))
+        rc.data["toolchain"]["lake"] = U.tool_record("lake", manager="elan", cwd=pdir)
         lake = ["lake"]
         if store is not None:
             over = work / "lake-packages.json"  # outside the project, so no hash or slice file changes
@@ -653,10 +665,10 @@ def main() -> int:
                  f"{len(post['files'])} spec/generated files and the proofs tree unchanged after lake build, leanchecker and "
                  f"the sweep" if not probs else "; ".join(probs[:6]), pre_build=pre, post_build=post)
         if store is not None:
-            probs = [f"{d} changed during the Lean stage" for d, (_, was) in state.items() if U.read_only_tree(d)[1] != was]
+            probs = [f"{d} changed during the Lean stage" for d, was in state.items() if fingerprint(d) != was]
             probs += [f"{x} appeared in the project" for x in (".lake/packages", U.PACKAGE_OVERRIDES) if os.path.lexists(pdir / x)]
             probs += [f"symlink in the work directory: {x}" for x in U.tree_symlinks(lw)[:3]]
-            rc.check("lean.package_store_unwritten", not probs, "; ".join(probs) if probs else
+            rc.check("lean.package_store_unwritten" if state else "lean.no_package_copy", not probs, "; ".join(probs) if probs else
                      "same type, mode, size, mtime and ctime of every store entry; no package copy, symlink or override file in the project",
                      fingerprints={d: f for d, (_, f) in state.items()})
     return rc.finish(partial=bool(only))
