@@ -11,9 +11,9 @@ ASIL-B = NO-GO.**
 
 ## API shape
 
-- [ ] Names read like upstream `up-rust` (`UUri::matches`, `UStatus::ok` in the shell). A rename is
+- [ ] Names read like upstream `up-rust` (`UUri::matches`, `UStatus::ok` in QM). A rename is
       justified only by the Tier-3 Aeneas guard (`ok`, `fail`, `div`, … in extracted code) or a real
-      ambiguity, and the shell facade restores the idiomatic name.
+      ambiguity, and the QM facade restores the idiomatic name.
 - [ ] No positional-boolean or 6+-argument constructors; related inputs travel in a typed carrier.
 - [ ] Standard derives (`Clone`, `Copy`, `PartialEq`, `Eq`, `Debug` where `no_std` allows) are present
       unless the item has a written reason not to.

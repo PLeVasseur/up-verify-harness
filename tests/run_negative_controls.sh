@@ -29,7 +29,7 @@ RUSTC=$(rustup run stable rustc --print sysroot)/bin/rustc
 SPEC=${UVH_SPEC:-/nonexistent}
 PIN=$(python3 -IB -c "import json; print(json.load(open('$H/registry/SPEC_PIN.json'))['authoritative']['commit'])")
 PASS=0 FAILN=0
-ok() { PASS=$((PASS + 1)); echo "ok   $*"; }
+ok() { local label="$*"; PASS=$((PASS + 1)); echo "ok   ${label//"$SCRATCH"/<scratch>}"; }
 bad() { FAILN=$((FAILN + 1)); echo "FAIL $*"; }
 # run <name> <cmd...>: output in <name>.log, exit status in <name>.rc
 run() { local n=$1; shift; rm -f "$n.json" "$n.log" "$n.rc"; "$@" > "$n.log" 2>&1; echo $? > "$n.rc"; }
@@ -164,29 +164,31 @@ RS
 wsb wb4 --repo-root wslit --profile pure-core
 expect "R2-W1 forbid(unsafe_code) only in a string literal / comment / module is rejected" wb4 'safety-core.up-core.forbid_unsafe_code' FAIL
 expect "      ... and so is #![no_std] only in a raw string or doc comment" wb4 'safety-core.up-core.no_std' FAIL
-mkdual() {  # mkdual <repo>: dual-workspace up-rust with a proper facade edge
+qm_readme() { printf '%s\n' '`qm/` is the non-safety-critical Rust Edition 2024 `std` workspace with its own `Cargo.lock` and no formal extraction. QM denotes ISO 26262 Quality Management scope and makes no certification claim.' > "$1/README.md"; }
+mkdual() {
+  mkdir -p "$1" && qm_readme "$1"  # mkdual <repo>: dual-workspace up-rust with a proper facade edge
   mkcore "$1" 2021
-  mkdir -p "$1/shell/crates/up-rust/src"
-  printf '[workspace]\nmembers = ["crates/up-rust"]\nresolver = "3"\n' > "$1/shell/Cargo.toml"
-  printf '[package]\nname = "up-rust"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\nup-core = { path = "../../../safety-core/crates/up-core", default-features = false }\n' > "$1/shell/crates/up-rust/Cargo.toml"
-  printf '//! Facade.\n#![forbid(unsafe_code)]\n/// Re-export.\npub use up_core::observe;\n' > "$1/shell/crates/up-rust/src/lib.rs"
+  mkdir -p "$1/qm/crates/up-rust/src"
+  printf '[workspace]\nmembers = ["crates/up-rust"]\nresolver = "3"\n' > "$1/qm/Cargo.toml"
+  printf '[package]\nname = "up-rust"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.88"\n[dependencies]\nup-core = { path = "../../../safety-core/crates/up-core", default-features = false }\n' > "$1/qm/crates/up-rust/Cargo.toml"
+  printf '//! Facade.\n#![forbid(unsafe_code)]\n/// Re-export.\npub use up_core::observe;\n' > "$1/qm/crates/up-rust/src/lib.rs"
 }
-mkdual dual && (cd dual/shell && cargo generate-lockfile --offline -q)
+mkdual dual && (cd dual/qm && cargo generate-lockfile --offline -q)
 wsb wb5 --repo-root dual --profile dual-workspace --repo-role up-rust
 expect "   dual-workspace up-rust with one up-core and a default-features=false facade edge passes" wb5 '.*' PASS
 mkdual dual2
-mkdir -p dual2/shell/vendor/up-core/src && printf '[package]\nname = "up-core"\nversion = "0.2.0"\nedition = "2021"\n' > dual2/shell/vendor/up-core/Cargo.toml
-echo '#![no_std]' > dual2/shell/vendor/up-core/src/lib.rs
-sed -i 's|path = "../../../safety-core/crates/up-core"|path = "../../vendor/up-core"|' dual2/shell/crates/up-rust/Cargo.toml
-(cd dual2/shell && cargo generate-lockfile --offline -q)
+mkdir -p dual2/qm/vendor/up-core/src && printf '[package]\nname = "up-core"\nversion = "0.2.0"\nedition = "2021"\n' > dual2/qm/vendor/up-core/Cargo.toml
+echo '#![no_std]' > dual2/qm/vendor/up-core/src/lib.rs
+sed -i 's|path = "../../../safety-core/crates/up-core"|path = "../../vendor/up-core"|' dual2/qm/crates/up-rust/Cargo.toml
+(cd dual2/qm && cargo generate-lockfile --offline -q)
 wsb wb6 --repo-root dual2 --profile dual-workspace --repo-role up-rust
 expect "R2-W2 two up-core identities (0.1.0 safety-core + 0.2.0 elsewhere) are rejected" wb6 'up-core.single_resolved_identity' FAIL "2 distinct"
-expect "      ... and the facade edge must reach safety-core/crates/up-core" wb6 'shell.up-rust.direct_up_core_edge' FAIL
+expect "      ... and the facade edge must reach safety-core/crates/up-core" wb6 'qm.up-rust.direct_up_core_edge' FAIL
 mkdual dual3
-mkdir -p dual3/shell/crates/up-wire-x/src && printf '[package]\nname = "up-wire-x"\nversion = "0.1.0"\nedition = "2024"\n' > dual3/shell/crates/up-wire-x/Cargo.toml
-echo '//! wire' > dual3/shell/crates/up-wire-x/src/lib.rs
-printf 'up-wire-x = { path = "../up-wire-x", optional = true }\n' >> dual3/shell/crates/up-rust/Cargo.toml
-(cd dual3/shell && cargo generate-lockfile --offline -q)
+mkdir -p dual3/qm/crates/up-wire-x/src && printf '[package]\nname = "up-wire-x"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.88"\n[lints.rust]\nunsafe_code = "forbid"\n' > dual3/qm/crates/up-wire-x/Cargo.toml
+echo '//! wire' > dual3/qm/crates/up-wire-x/src/lib.rs
+printf 'up-wire-x = { path = "../up-wire-x", optional = true }\n' >> dual3/qm/crates/up-rust/Cargo.toml
+(cd dual3/qm && cargo generate-lockfile --offline -q)
 wsb wb7 --repo-root dual3 --profile dual-workspace --repo-role up-rust
 expect "R2-W3 an optional (non-default) wire dependency declared by up-rust is rejected" wb7 'up-rust.zero_wire_and_protobuf_crates' FAIL "up-rust->up-wire-x"
 mkdir -p outside/src bind/safety-bindings/crates/b/src
@@ -1464,13 +1466,13 @@ sys.exit(0 if okay else 1)
 PY
 
 echo "## verify_slice.sh"
-mkdir -p vs/shell/crates/toy-shell/src vs/verification/slices
-printf '[workspace]\nmembers = ["crates/toy-shell"]\nresolver = "3"\n' > vs/shell/Cargo.toml
-printf '[package]\nname = "toy-shell"\nversion = "0.1.0"\nedition = "2024"\n' > vs/shell/crates/toy-shell/Cargo.toml
-printf '//! Toy QM shell crate.\n\n/// Adds one.\npub fn bump(x: u32) -> u32 {\n    x.wrapping_add(1)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn bump_adds_one() {\n        assert_eq!(super::bump(1), 2);\n    }\n}\n' > vs/shell/crates/toy-shell/src/lib.rs
-(cd vs/shell && cargo generate-lockfile --offline -q)
+mkdir -p vs/qm/crates/toy-qm/src vs/verification/slices
+printf '[workspace]\nmembers = ["crates/toy-qm"]\nresolver = "3"\n' > vs/qm/Cargo.toml
+printf '[package]\nname = "toy-qm"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.88"\n[lints.rust]\nunsafe_code = "forbid"\n' > vs/qm/crates/toy-qm/Cargo.toml
+printf '//! Toy QM crate.\n\n/// Adds one.\npub fn bump(x: u32) -> u32 {\n    x.wrapping_add(1)\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn bump_adds_one() {\n        assert_eq!(super::bump(1), 2);\n    }\n}\n' > vs/qm/crates/toy-qm/src/lib.rs
+qm_readme vs; (cd vs/qm && cargo generate-lockfile --offline -q)
 slice() {  # slice <tck_command or __none__> [extra manifest JSON]
-  python3 -IB -c 'import json,sys; m={"schema":"up-verify-harness-slice-v2","slice_id":"toy-shell","repo_role":"up-tck","profile":"shell-only"}
+  python3 -IB -c 'import json,sys; m={"schema":"up-verify-harness-slice-v2","slice_id":"toy-qm","repo_role":"up-tck","profile":"qm-only"}
 m.update(json.loads(sys.argv[2])) if len(sys.argv) > 2 else None
 m.update({} if sys.argv[1] == "__none__" else {"tck_command": sys.argv[1]})
 json.dump({k: v for k, v in m.items() if v is not None}, open("vs/verification/slices/s.json", "w"))' "$@"
@@ -1485,7 +1487,7 @@ vreceipt() {  # vreceipt <label> <name> <rc pass|fail> <python predicate over re
 }
 slice "echo '1 scenarios (1 passed)'"
 vslice v-ok --staged-tree
-vreceipt "   shell-only staged slice with a counted 1/1 TCK earns HOST_VERIFICATION_PASS; user file kept" v-ok pass \
+vreceipt "   qm-only staged slice with a counted 1/1 TCK earns HOST_VERIFICATION_PASS; user file kept" v-ok pass \
   "d['HOST_VERIFICATION_PASS'] is True and d['input_mode'] == 'staged-tree' and d['PRODUCT_QUALIFICATION_PASS'] is False"
 slice __none__
 vslice v-notck --staged-tree
@@ -1524,8 +1526,8 @@ grep -q 'DEPS_BINDING PASS 1 trusted dep(s)' vo-v-dep/stages/binding.log \
   && ok "R5-V1 verify_slice.sh binding checks the staged trusted dep digests (DEPS_BINDING PASS for the declared dep)" \
   || bad "R5-V1 DEPS_BINDING line missing from the binding stage"
 # R6 (S2-R5-B2): a slice step that changes the staged vendor copy after staging (here the TCK command,
-# which runs inside the scratch repository next to ../vendor) fails the binding, consumers or not.
-slice "printf '// changed after staging\n' >> ../vendor/up-core/src/lib.rs; echo '1 scenarios (1 passed)'" "$TDJSON"
+# which runs inside the scratch repository next to ../safety-cargo/vendor) fails the binding, consumers or not.
+slice "printf '// changed after staging\n' >> ../safety-cargo/vendor/up-core/src/lib.rs; echo '1 scenarios (1 passed)'" "$TDJSON"
 vslice v-dep-mut --staged-tree --deps-root "$SCRATCH/td"
 vreceipt "R6-V1 verify_slice.sh: a vendor copy changed after staging fails the binding against the post-checksum staging digest" v-dep-mut fail \
   "'binding: FAIL' in d['problems']"
@@ -1534,12 +1536,12 @@ grep -q 'changed after it was verified' vo-v-dep-mut/stages/binding.log && grep 
   || bad "R6-V1 binding reason / STAGED_RECORD_SHA256"
 # R6 (S2-R5-N2): only Cargo build directories (a target/ beside a Cargo.toml) are pruned from the scratch
 # copy; a Rust module directory src/target/ is copied, compiled and hashed.
-mkdir -p vs/shell/crates/toy-shell/src/target vs/shell/target/debug
-printf '/// One.\npub fn one() -> u32 {\n    1\n}\n' > vs/shell/crates/toy-shell/src/target/mod.rs
-sed -i '1a pub mod target;' vs/shell/crates/toy-shell/src/lib.rs && echo stale > vs/shell/target/debug/junk
+mkdir -p vs/qm/crates/toy-qm/src/target vs/qm/target/debug
+printf '/// One.\npub fn one() -> u32 {\n    1\n}\n' > vs/qm/crates/toy-qm/src/target/mod.rs
+sed -i '1a pub mod target;' vs/qm/crates/toy-qm/src/lib.rs && echo stale > vs/qm/target/debug/junk
 slice "echo '1 scenarios (1 passed)'"
 vslice v-srctarget --staged-tree
-vreceipt "R6-V2 verify_slice.sh keeps a nested Rust src/target/ module (only the Cargo build dir shell/target/ is pruned)" v-srctarget pass \
+vreceipt "R6-V2 verify_slice.sh keeps a nested Rust src/target/ module (only the Cargo build dir qm/target/ is pruned)" v-srctarget pass \
   "d['HOST_VERIFICATION_PASS'] is True"
 python3 -IB - "$B" <<'PY' && ok "R6-V3 snapshot digest and pruning: src/target and a Lean target/ dir are hashed and kept, Cargo build dirs are not (3 variants + 1 twin)" || bad "R6-V3 cargo build dir rules"
 import shutil, sys, tempfile
@@ -1920,13 +1922,13 @@ want wb7-fg 'safety-core.member.up-core' FAIL "may not carry the name of a trust
 want wb9 '.*' PASS
 verdict "R7-W3 a downstream repository that ships its own local up-core member is refused; taking up-core from its pinned source passes"
 
-mkdir -p dcy/shell/crates/decoy/src && cp -a ws/safety-core dcy/ && printf '[workspace]\nmembers = ["crates/decoy"]\nresolver = "3"\n' > dcy/shell/Cargo.toml
-printf '[package]\nname = "decoy"\nversion = "0.1.0"\nedition = "2024"\n' > dcy/shell/crates/decoy/Cargo.toml && echo '//! d' > dcy/shell/crates/decoy/src/lib.rs
-(cd dcy/shell && cargo generate-lockfile --offline -q)
+mkdir -p dcy/qm/crates/decoy/src && cp -a ws/safety-core dcy/ && printf '[workspace]\nmembers = ["crates/decoy"]\nresolver = "3"\n' > dcy/qm/Cargo.toml
+printf '[package]\nname = "decoy"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.88"\n[lints.rust]\nunsafe_code = "forbid"\n' > dcy/qm/crates/decoy/Cargo.toml && echo '//! d' > dcy/qm/crates/decoy/src/lib.rs
+qm_readme dcy; (cd dcy/qm && cargo generate-lockfile --offline -q)
 wsb wb7-dcy --repo-root dcy --profile dual-workspace --repo-role up-rust
-want wb7-dcy 'shell.up-rust.present' FAIL
-want wb5 'shell.up-rust.present' PASS
-verdict "R7-W4 an up-rust shell/ without the facade crates/up-rust is refused (the real facade passes)"
+want wb7-dcy 'qm.up-rust.present' FAIL
+want wb5 'qm.up-rust.present' PASS
+verdict "R7-W4 an up-rust qm/ without the facade crates/up-rust is refused (the real facade passes)"
 
 mkcore upc7 2021 && cp -a dn dn7 && mkdir -p sneaky/src && printf '[package]\nname = "sneaky"\nversion = "0.1.0"\nedition = "2021"\n' > sneaky/Cargo.toml && echo '#![no_std]' > sneaky/src/lib.rs
 printf '[dependencies]\nsneaky = { path = "%s/sneaky" }\n' "$SCRATCH" >> upc7/safety-core/crates/up-core/Cargo.toml
@@ -1936,17 +1938,17 @@ want wb7-nm 'up-core.zero_declared_dependencies' FAIL "sneaky"
 want wb9 'up-core.zero_declared_dependencies' PASS
 verdict "R7-W5 a non-member up-core that declares a dependency fails zero_declared_dependencies (no vacuous PASS)"
 
-shelldep() {  # shelldep <repo> <package>: up-rust optionally depends on a local crate named <package>
-  mkdual "$1" && mkdir -p "$1/shell/crates/x/src" && printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\n' "$2" > "$1/shell/crates/x/Cargo.toml"
-  echo '//! x' > "$1/shell/crates/x/src/lib.rs"; printf '%s = { path = "../x", optional = true }\n' "$2" >> "$1/shell/crates/up-rust/Cargo.toml"
+qmdep() {  # qmdep <repo> <package>: up-rust optionally depends on a local crate named <package>
+  mkdual "$1" && mkdir -p "$1/qm/crates/x/src" && printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.88"\n[lints.rust]\nunsafe_code = "forbid"\n' "$2" > "$1/qm/crates/x/Cargo.toml"
+  echo '//! x' > "$1/qm/crates/x/src/lib.rs"; printf '%s = { path = "../x", optional = true }\n' "$2" >> "$1/qm/crates/up-rust/Cargo.toml"
 }
-shelldep dw1 Prost; shelldep dw2 UP-WIRE-PROTOBUF; mkdual dw3; mkdual dw4; mkdual dw5
-sed -i 's/^\[dependencies\]/[target.'"'"'cfg(target_os = "never")'"'"'.dependencies]/' dw3/shell/crates/up-rust/Cargo.toml && echo '//! no edge' > dw3/shell/crates/up-rust/src/lib.rs
-echo 'fn main() {}' > dw4/shell/crates/up-rust/build.rs
-printf 'outside = { path = "%s/outside" }\n' "$SCRATCH" >> dw5/shell/crates/up-rust/Cargo.toml
-for c in "dw1|up-rust.zero_wire_and_protobuf_crates" "dw2|up-rust.zero_wire_and_protobuf_crates" "dw3|shell.up-rust.direct_up_core_edge" \
-         "dw4|shell.up-rust.no_build_script_or_proc_macro" "dw5|shell.up-rust.direction"; do
-  r=${c%%|*}; (cd "$r/shell" && cargo generate-lockfile --offline -q)
+qmdep dw1 Prost; qmdep dw2 UP-WIRE-PROTOBUF; mkdual dw3; mkdual dw4; mkdual dw5
+sed -i 's/^\[dependencies\]/[target.'"'"'cfg(target_os = "never")'"'"'.dependencies]/' dw3/qm/crates/up-rust/Cargo.toml && echo '//! no edge' > dw3/qm/crates/up-rust/src/lib.rs
+echo 'fn main() {}' > dw4/qm/crates/up-rust/build.rs
+printf 'outside = { path = "%s/outside" }\n' "$SCRATCH" >> dw5/qm/crates/up-rust/Cargo.toml
+for c in "dw1|up-rust.zero_wire_and_protobuf_crates" "dw2|up-rust.zero_wire_and_protobuf_crates" "dw3|qm.up-rust.direct_up_core_edge" \
+         "dw4|qm.up-rust.no_build_script_or_proc_macro" "dw5|qm.up-rust.direction"; do
+  r=${c%%|*}; (cd "$r/qm" && cargo generate-lockfile --offline -q)
   wsb "wb7-$r" --repo-root "$r" --profile dual-workspace --repo-role up-rust
   want "wb7-$r" "${c#*|}" FAIL
 done
@@ -2443,16 +2445,19 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import uvh_common as U
 B, root, code, scratch = sys.argv[1], Path(sys.argv[2]).resolve(), sys.argv[3], Path(sys.argv[4])
-C, SNAP = "safety-core/crates/c", "a" * 64
+C, SNAP = "safety-core/crates/c", U.snapshot_sha256(root)
 man = scratch / "b7.json"
 man.write_text(json.dumps({"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-rust", "profile": "pure-core",
                            **{k: {"crate_dir": C, **({"targets": ["t"]} if k == "elf" else {})} for k in ("proofs", "oracle", "elf")}}))
 crate, lock = U.tree_sha256(root / C), root / "safety-core/Cargo.lock"
-base = {"harness_sha256": U.harness_digest(), "verdict": "PASS", "PRODUCT_QUALIFICATION_PASS": False, "checks": []}
+base = {"schema": "up-verify-harness-receipt-v2", "readiness": U.READINESS, "harness_sha256": U.harness_digest(),
+        "verdict": "PASS", "PRODUCT_QUALIFICATION_PASS": False, "checks": [{"id": "fixture", "status": "PASS"}]}
 rec = {k: {**base, "tool": t, "inputs": {"crate_tree_sha256": crate, "spec_pin": U.spec_pin(), "deps": []}}
        for k, t in (("proofs", "check-proofs"), ("oracle", "check-oracle"), ("target_elf", "check-target-elf"))}
 rec["proofs"]["inputs"]["cargo_locks"] = [{"path": str(lock), "sha256": U.sha256_file(lock)}]
-rec["workspace_boundary"] = {**base, "tool": "check-workspace-boundary", "inputs": {"repo_tree_sha256": SNAP}}
+rec["workspace_boundary"] = {**base, "tool": "check-workspace-boundary", "inputs": {"repo_tree_sha256": SNAP,
+    "profile": "pure-core", "repo_role": "up-rust"}, "workspaces": ["safety-core"],
+    "diagnostics": [], "production_projection_sha256": SNAP}
 def run(recs, rows=None):
     sd = scratch / "b7sd"
     shutil.rmtree(sd, ignore_errors=True); sd.mkdir()
@@ -2460,7 +2465,8 @@ def run(recs, rows=None):
         (sd / f"{k}.json").write_text(json.dumps(r))
     st = sd / "stages.tsv"
     st.write_text("".join(f"{k}\tPASS\tx\n" for k in (rec if rows is None else rows)))
-    p = subprocess.run([sys.executable, "-IB", code, str(sd), B, str(man), "", "", "", str(st), str(root), SNAP, "pure-core", "safety-core"], capture_output=True, text=True)
+    p = subprocess.run([sys.executable, "-IB", code, str(sd), B, str(man), "", "", "", str(st), str(root), SNAP, "pure-core", "safety-core",
+                        SNAP, str(root), "", "", U.sha256_file(sd / "workspace_boundary.json") if "workspace_boundary" in recs else ""], capture_output=True, text=True)
     return p.returncode
 def edit(k, f):
     r = copy.deepcopy(rec); f(r[k]); return r
@@ -2469,14 +2475,27 @@ neg = {"no receipts": run({}), **{f"only {k}": run({k: rec[k]}) for k in ("oracl
        "crate digest null": run({k: ({**v, "inputs": {**v["inputs"], "crate_tree_sha256": None}} if k != "workspace_boundary" else v) for k, v in rec.items()}),
        "wrong snapshot": run(edit("workspace_boundary", lambda r: r["inputs"].update(repo_tree_sha256="b" * 64))),
        "wrong locks": run(edit("proofs", lambda r: r["inputs"].update(cargo_locks=[]))),
-       "no boundary row": run(rec, ["proofs", "oracle", "target_elf"])}
+       "no boundary row": run(rec, ["proofs", "oracle", "target_elf"]),
+       "wrong schema": run(edit("workspace_boundary", lambda r: r.update(schema="up-diagnostic-lane-receipt-v1"))),
+       "diagnostic only": run(edit("workspace_boundary", lambda r: r.update(diagnostic_only=True))),
+       "extra lane": run(edit("workspace_boundary", lambda r: r.update(diagnostics=["unbound"]))),
+       "wrong projection": run(edit("workspace_boundary", lambda r: r.update(production_projection_sha256="b"*64))),
+       "old row": run(edit("workspace_boundary", lambda r: r.update(checks=[{"id":"shell.test"}]))),
+       "wrong profile": run(edit("workspace_boundary", lambda r: r["inputs"].update(profile="qm-only"))),
+       "wrong workspace": run(edit("workspace_boundary", lambda r: r.update(workspaces=["qm"]))),
+       "wrong harness": run(edit("workspace_boundary", lambda r: r.update(harness_sha256="f"*64))),
+       "wrong pin": run(edit("proofs", lambda r: r["inputs"].update(spec_pin="different"))),
+       "extra proof dep": run(edit("proofs", lambda r: r["inputs"].update(deps=[{}])))}
 bad = {k: v for k, v in neg.items() if v != 1}
+for key in rec:
+    if run(edit(key, lambda r: r.update(checks=r["checks"] * 2))) != 1:
+        bad[key] = "duplicate check accepted"
 if run(rec) != 0:
     bad["twin"] = "rejected"
 print("    ", bad) if bad else None
 sys.exit(bool(bad))
 PY
-verdict "R7-V2 the slice binding needs a PASS receipt of the right tool for every passed stage, bound to this snapshot, crate and Cargo.lock list (10 variants + 1 twin)"
+verdict "R7-V2 the slice binding needs a PASS receipt of the right tool for every passed stage, bound to this snapshot, crate and Cargo.lock list (20 variants + 1 twin)"
 
 slice "rm -f '$SCRATCH/vo-v7-del/stages/workspace_boundary.json'; echo '1 scenarios (1 passed)'"
 vslice v7-del --staged-tree
@@ -2484,26 +2503,26 @@ python3 -IB -c 'import json, sys; sys.exit("binding: FAIL" not in json.load(open
 want7ok v-ok
 verdict "R7-V3 a slice step that deletes a tool receipt fails the verify_slice.sh binding"
 
-slice 'd=$PWD/shell/crates/toy-shell; while :; do [ ! -e "$d/.cargo/config.toml" ] || { echo "hijacked by $d"; exit 1; }; [ "$d" != / ] || break; d=$(dirname "$d"); done; echo "1 scenarios (1 passed)"' "$TDJSON"
+slice 'd=$PWD/qm/crates/toy-qm; while :; do [ ! -e "$d/.cargo/config.toml" ] || { echo "hijacked by $d"; exit 1; }; [ "$d" != / ] || break; d=$(dirname "$d"); done; echo "1 scenarios (1 passed)"' "$TDJSON"
 vslice v7-cfg --staged-tree --deps-root "$SCRATCH/td"
 want7ok v7-cfg
 python3 -IB -c 'import json, sys; a = json.load(open("vo-v7-cfg/SLICE_RECEIPT.json")); b = json.load(open("vo-v7-cfg/stages/workspace_boundary.json"))
 sys.exit(a["repo_tree_sha256"] != b["inputs"]["repo_tree_sha256"])' || flunk "the audited tree is not the snapshot"
-verdict "R7-V4 the offline Cargo config of trusted safety deps is not visible from shell/, and check-workspace-boundary audits exactly the snapshot"
+verdict "R7-V4 the offline Cargo config of trusted safety deps is not visible from qm/, and check-workspace-boundary audits exactly the snapshot"
 
 vrepo() {  # vrepo <repo> <name> <manifest JSON>: verify_slice.sh on another staged tree
   mkdir -p "$1/verification/slices" "vo-$2" && echo "user notes" > "vo-$2/USER_NOTES.txt" && echo "$3" > "$1/verification/slices/s.json"
   run "$2" "$B/verify_slice.sh" --cores "$PAIR" --repo-root "$1" --slice-manifest verification/slices/s.json --out "vo-$2" --staged-tree
 }
-SHELLM='{"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-tck", "profile": "shell-only", "tck_command": "echo '"'1 scenarios (1 passed)'"'"}'
+QMM='{"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-tck", "profile": "qm-only", "tck_command": "echo '"'1 scenarios (1 passed)'"'"}'
 stage() { python3 -IB -c 'import json, sys; d = {s["stage"]: s for s in json.load(open(sys.argv[1]))["stages"]}.get(sys.argv[2], {}); print(d.get("status"), d.get("detail"))' "vo-$1/SLICE_RECEIPT.json" "$2"; }
-mkdir -p vz/shell/crates/z/src && printf '[workspace]\nmembers = ["crates/z"]\nresolver = "3"\n' > vz/shell/Cargo.toml && printf '[package]\nname = "z"\nversion = "0.1.0"\nedition = "2024"\n' > vz/shell/crates/z/Cargo.toml
-printf '//! No test at all.\n' > vz/shell/crates/z/src/lib.rs && (cd vz/shell && cargo generate-lockfile --offline -q)
-printf 'fn main() {\n    println!("cargo::warning=test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");\n}\n' > vz/shell/crates/z/build.rs
-vrepo vz v7-zero "$SHELLM"
-grep -q 'test result: ok. 1 passed' vo-v7-zero/stages/shell.test.log || flunk "fixture: the build script's line is not in the log"
-[[ $(stage v7-zero shell.test) == "FAIL 0 tests ran"* ]] || flunk "shell.test: $(stage v7-zero shell.test)"
-[[ $(stage v-ok shell.test) == "PASS 1 tests passed"* ]] || flunk "twin: $(stage v-ok shell.test)"
+mkdir -p vz/qm/crates/z/src && printf '[workspace]\nmembers = ["crates/z"]\nresolver = "3"\n' > vz/qm/Cargo.toml && printf '[package]\nname = "z"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.88"\n[lints.rust]\nunsafe_code = "forbid"\n' > vz/qm/crates/z/Cargo.toml
+printf '//! No test at all.\n' > vz/qm/crates/z/src/lib.rs && qm_readme vz; (cd vz/qm && cargo generate-lockfile --offline -q)
+printf 'fn main() {\n    println!("cargo::warning=test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");\n}\n' > vz/qm/crates/z/build.rs
+vrepo vz v7-zero "$QMM"
+grep -q 'test result: ok. 1 passed' vo-v7-zero/stages/qm.test.log || flunk "fixture: the build script's line is not in the log"
+[[ $(stage v7-zero qm.test) == "FAIL 0 tests ran"* ]] || flunk "qm.test: $(stage v7-zero qm.test)"
+[[ $(stage v-ok qm.test) == "PASS 1 tests passed"* ]] || flunk "twin: $(stage v-ok qm.test)"
 verdict "R7-V5 a \`test result\` line printed by a build script is not counted: a crate with no test fails with 0 tests ran"
 
 cat > table7.sh <<'SH'
@@ -2516,7 +2535,7 @@ table7() {
       for s in fmt clippy test doctest doctest_count msrv_1_88 miri.x86_64 miri.i686 miri.s390x miri.powerpc; do printf '%s.%s\tPASS\tx\n' "$ws" "$s"; done
     done
     printf 'safety-core.forbid_unsafe_rustc\tPASS\tx\n'; for t in "$@"; do printf '%s\t%s\tx\n' "${t%%=*}" "${t#*=}"; done; } > table7.tsv
-  python3 -IB table7.py table7.tsv table7.json b7.json "$(printf 'a%.0s' {1..64})" "$B" "$p" 1 0 "$w" "$r" "$b" > table7.log 2>&1 || true
+  python3 -IB table7.py table7.tsv table7.json b7.json "$(printf 'a%.0s' {1..64})" "$B" "$p" 1 0 "$w" "$r" "$b" "$(printf a%.0s {1..64})" 0 "" > table7.log 2>&1 || true
   python3 -IB -c 'import json; d = json.load(open("table7.json")); print(d["HOST_VERIFICATION_PASS"], d["problems"])'; rm -f table7.json
 }
 SH
@@ -2540,18 +2559,18 @@ want7ok v7-bind
 [[ $(stage v7-bind proofs) == "NOT_APPLICABLE audited-binding slice targets safety-bindings"* ]] || flunk "proofs: $(stage v7-bind proofs)"
 verdict "R7-V7 an audited-binding slice with a safety-core/ beside safety-bindings/ earns HOST_VERIFICATION_PASS end to end, with proofs and oracle NOT_APPLICABLE"
 
-mkdir -p vm/shell/crates/m/src && printf '[workspace]\nmembers = ["crates/m"]\nresolver = "3"\n' > vm/shell/Cargo.toml && printf '[package]\nname = "m"\nversion = "0.1.0"\nedition = "2024"\n' > vm/shell/crates/m/Cargo.toml
-printf '//! Binary-only shell.\n\nfn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {\n        super::main();\n    }\n}\n' > vm/shell/crates/m/src/main.rs && (cd vm/shell && cargo generate-lockfile --offline -q)
-vrepo vm v7-bin "$SHELLM"
+mkdir -p vm/qm/crates/m/src && printf '[workspace]\nmembers = ["crates/m"]\nresolver = "3"\n' > vm/qm/Cargo.toml && printf '[package]\nname = "m"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.88"\n[lints.rust]\nunsafe_code = "forbid"\n' > vm/qm/crates/m/Cargo.toml
+printf '//! Binary-only QM.\n\nfn main() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {\n        super::main();\n    }\n}\n' > vm/qm/crates/m/src/main.rs && qm_readme vm; (cd vm/qm && cargo generate-lockfile --offline -q)
+vrepo vm v7-bin "$QMM"
 want7ok v7-bin
-[[ $(stage v7-bin shell.doctest) == NOT_APPLICABLE* && $(stage v-ok shell.doctest) == PASS* ]] || flunk "doctest: $(stage v7-bin shell.doctest) / $(stage v-ok shell.doctest)"
-verdict "R7-V8 a binary-only shell workspace earns HOST_VERIFICATION_PASS with shell.doctest NOT_APPLICABLE; a shell with a library still runs its doc tests"
+[[ $(stage v7-bin qm.doctest) == NOT_APPLICABLE* && $(stage v-ok qm.doctest) == PASS* ]] || flunk "doctest: $(stage v7-bin qm.doctest) / $(stage v-ok qm.doctest)"
+verdict "R7-V8 a binary-only qm workspace earns HOST_VERIFICATION_PASS with qm.doctest NOT_APPLICABLE; a qm with a library still runs its doc tests"
 
-DW="shell.msrv_1_88=NOT_APPLICABLE"
-[[ $(table7 dual-workspace up-rust 0 "safety-core shell" $DW) == "False"*"shell.up-rust.forbid_unsafe_rustc: required stage absent"* ]] || flunk "missing facade compile: $(table7 dual-workspace up-rust 0 'safety-core shell' $DW)"
-[[ $(table7 dual-workspace up-rust 0 "safety-core shell" $DW shell.up-rust.forbid_unsafe_rustc=PASS) == True* ]] || flunk "twin with the facade compile"
-[[ $(table7 dual-workspace up-streamer-rust 0 "safety-core shell" $DW) == True* ]] || flunk "another role needs no up-rust facade"
-verdict "R7-V9 shell.up-rust.forbid_unsafe_rustc is a required stage of an up-rust slice with a shell/"
+DW="qm.msrv_1_88=NOT_APPLICABLE"
+[[ $(table7 dual-workspace up-rust 0 "safety-core qm" $DW) == "False"*"qm.up-rust.forbid_unsafe_rustc: required stage absent"* ]] || flunk "missing facade compile: $(table7 dual-workspace up-rust 0 'safety-core qm' $DW)"
+[[ $(table7 dual-workspace up-rust 0 "safety-core qm" $DW qm.up-rust.forbid_unsafe_rustc=PASS) == True* ]] || flunk "twin with the facade compile"
+[[ $(table7 dual-workspace up-streamer-rust 0 "safety-core qm" $DW) == True* ]] || flunk "another role needs no up-rust facade"
+verdict "R7-V9 qm.up-rust.forbid_unsafe_rustc is a required stage of an up-rust slice with a qm/"
 
 # --- v1.0.1 ---
 echo "## v1.0.1"
@@ -2639,9 +2658,9 @@ for c in safety-core/.cargo/config.toml safety-core/.cargo/config safety-core/cr
 done
 cp -a vb wc6 && mkdir -p wc6/safety-bindings/.cargo && printf "$EVILCFG" > wc6/safety-bindings/.cargo/config.toml
 wsb wb8-6 --repo-root wc6 --profile audited-binding; want wb8-6 'layout.no_cargo_config_override' FAIL "safety-bindings/.cargo/config.toml"
-cp -a vs wc7 && mkdir -p wc7/shell/.cargo && printf '[alias]\nt = "test"\n' > wc7/shell/.cargo/config.toml
-wsb wb8-7 --repo-root wc7 --profile shell-only; wantlog wb8-7 pass "CHECK-WORKSPACE-BOUNDARY PASS"; want wb8-7 'shell.up-core.no_wire_dependency' NOT_APPLICABLE; want wb8-7 'layout.no_cargo_config_override' PASS
-verdict "V101-W1 a committed .cargo/config or .cargo/config.toml at the repository root or anywhere in safety-core/ or safety-bindings/ is refused (6 variants); shell/ may keep its own"
+cp -a vs wc7 && mkdir -p wc7/qm/.cargo && printf '[alias]\nt = "test"\n' > wc7/qm/.cargo/config.toml
+wsb wb8-7 --repo-root wc7 --profile qm-only; wantlog wb8-7 pass "CHECK-WORKSPACE-BOUNDARY PASS"; want wb8-7 'qm.up-core.no_wire_dependency' NOT_APPLICABLE; want wb8-7 'layout.no_cargo_config_override' PASS
+verdict "V101-W1 a committed .cargo/config or .cargo/config.toml at the repository root or anywhere in safety-core/ or safety-bindings/ is refused (6 variants); qm/ may keep its own"
 
 # A committed config that redirects the pinned dependency to a forged crate: refused, and Cargo still
 # compiles the staged vendor copy, because the harness's config is passed with --config.
@@ -2677,7 +2696,7 @@ done
 verdict "V101-V1 verify_slice.sh refuses a committed config that redirects a trusted dependency to a forged crate, and Clippy, test, doctest, unsafe check, MSRV and four Miri targets still build with the pinned dependency"
 
 for q in '"false"' '"true"' 1 0 null '[]'; do
-  slice "echo '1 scenarios (1 passed)'" "{\"elf\": {\"crate_dir\": \"shell/crates/toy-shell\", \"targets\": [\"t\"]}}"
+  slice "echo '1 scenarios (1 passed)'" "{\"elf\": {\"crate_dir\": \"qm/crates/toy-qm\", \"targets\": [\"t\"]}}"
   sed -i "s/\"targets\"/\"qemu\": $q, \"targets\"/" vs/verification/slices/s.json && rm -rf vo-v8-q && vslice v8-q --staged-tree
   wantlog v8-q fail "elf.qemu must be true or false"
   [[ ! -s vo-v8-q/stages/stages.tsv ]] || flunk "a stage ran with elf.qemu = $q"
@@ -2689,7 +2708,7 @@ sys.path.insert(0, sys.argv[1])
 import uvh_common as U
 for q in ({}, {"qemu": True}, {"qemu": False}):
     p = Path(sys.argv[2]) / "q8.json"
-    p.write_text(json.dumps({"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-tck", "profile": "shell-only", "elf": {"targets": ["t"], **q}}))
+    p.write_text(json.dumps({"schema": "up-verify-harness-slice-v2", "slice_id": "s", "repo_role": "up-tck", "profile": "qm-only", "elf": {"targets": ["t"], **q}}))
     U.load_slice_manifest(p)
 PY
 verdict "V101-V2 a non-boolean elf.qemu (\"false\", \"true\", 1, 0, null, []) aborts before any stage instead of skipping the QEMU smoke run; true, false and an absent key pass"
@@ -2831,11 +2850,11 @@ vrepo8 v8 v8-env "$BINDM" --toolchain-cache "$STORE"
 want7ok v8-env
 [[ $(stage v8-env miri_sysroot) == "PASS read-only MIRI_SYSROOT $STORE/miri-sysroot"* ]] || flunk "miri_sysroot: $(stage v8-env miri_sysroot | cut -c1-200)"
 [[ $(tr '\n' ' ' < vo-v8-env/stages/scratch_at_binding.txt) == "repo tmp " ]] || flunk "left at the binding: $(tr '\n' ' ' < vo-v8-env/stages/scratch_at_binding.txt)"
-[[ $(tr '\n' ' ' < vo-v8-cfgok/stages/scratch_at_binding.txt) == "repo safety-cargo tmp vendor " ]] || flunk "left with a trusted dep: $(tr '\n' ' ' < vo-v8-cfgok/stages/scratch_at_binding.txt)"
-slice 'test -d shell/target/debug && test "$CARGO_PROFILE_DEV_DEBUG$CARGO_INCREMENTAL" = 00 && for d in ../forbid-* ../msrv-* ../miri-* ../proofs ../oracle ../elf; do test ! -e "$d" || exit 1; done && echo "1 scenarios (1 passed)"'
+[[ $(tr '\n' ' ' < vo-v8-cfgok/stages/scratch_at_binding.txt) == "repo safety-cargo tmp " ]] || flunk "left with a trusted dep: $(tr '\n' ' ' < vo-v8-cfgok/stages/scratch_at_binding.txt)"
+slice 'test -d qm/target/debug && test "$CARGO_PROFILE_DEV_DEBUG$CARGO_INCREMENTAL" = 00 && for d in ../forbid-* ../msrv-* ../miri-* ../proofs ../oracle ../elf; do test ! -e "$d" || exit 1; done && echo "1 scenarios (1 passed)"'
 vslice v8-tck --staged-tree; want7ok v8-tck
 grep -q 'BINDING PASS' vo-v8-env/stages/binding.log || flunk "binding"
-verdict "V101-S2 verify_slice.sh deletes the dead build trees at each stage boundary and still binds: only the sources, vendor copies and shell/target are left; dev and test builds carry no debug info or incremental state, Miri and RUSTFLAGS are untouched, and Miri uses the read-only store sysroot"
+verdict "V101-S2 verify_slice.sh deletes the dead build trees at each stage boundary and still binds: only the sources, vendor copies and qm/target are left; dev and test builds carry no debug info or incremental state, Miri and RUSTFLAGS are untouched, and Miri uses the read-only store sysroot"
 
 mkdir -p w8/miri-sysroot && vrepo8 v8 v8-mrw "$BINDM" --toolchain-cache "$SCRATCH/w8"
 [[ $(stage v8-mrw miri_sysroot) == "FAIL "*"is writable"* && $(stage v8-mrw safety-bindings.miri.x86_64) == PASS* ]] || flunk "writable sysroot: $(stage v8-mrw miri_sysroot | cut -c1-200)"
@@ -3081,7 +3100,7 @@ verdict "V101-R2-S1 symlinked cache arguments and missing TMPDIR produce explici
 cp -a vs r2-locked && chmod -R a-w r2-locked && mkdir r2-tmpdir
 run r2-clean env TMPDIR="$SCRATCH/r2-tmpdir" "$B/verify_slice.sh" --cores "$PAIR" --repo-root r2-locked --slice-manifest verification/slices/missing.json --out vo-r2-clean --staged-tree
 wantlog r2-clean fail "slice manifest verification/slices/missing.json not found"
-[[ -z $(ls -A r2-tmpdir) && ! -w r2-locked/shell/Cargo.toml ]] || flunk "scratch leak or source chmod"
+[[ -z $(ls -A r2-tmpdir) && ! -w r2-locked/qm/Cargo.toml ]] || flunk "scratch leak or source chmod"
 ! grep -q 'Permission denied' r2-clean.log || flunk "cleanup permission denied"
 want7ok v8-env
 verdict "V101-R2-S2 an early exit removes a locked scratch copy and leaves the staged source read-only"
@@ -3462,7 +3481,7 @@ want r4-empty-p 'lean.hand_written_hygiene' FAIL "no Lean files"
 echo '{"obligations":[],"witness_module":"Missing"}' > r4-wit.json
 proofs r4-wit-p lt/crates/lt hy2 r4-wit.json hygiene
 want r4-wit-p 'lean.hand_written_hygiene' FAIL "missing declared root Missing"
-want wb8-7 'shell.up-core.no_wire_dependency' NOT_APPLICABLE
+want wb8-7 'qm.up-core.no_wire_dependency' NOT_APPLICABLE
 py <<'PY'
 import contextlib, io, sys
 from pathlib import Path
@@ -3512,6 +3531,702 @@ grep -q 'panic_const_add_overflow' r4-nm.log && flunk "smoke counter overflow pa
 grep -qF 'pass = pass.saturating_add(1)' "$B/check-target-elf" && grep -qF 'fail = fail.saturating_add(1)' "$B/check-target-elf" || flunk "counters"
 verdict "V101-R4-E2 generated smoke ELF uses saturating success and failure counters with no addition overflow panic"
 
+# v1.1.0. Keep the positive snapshot and vary one input at a time.
+for style in --profile=shell-only '--profile shell-only'; do
+  wsb q-old --repo-root vs $style
+  wantlog q-old fail 'invalid choice'
+  [[ $(cat q-old.rc) == 2 ]] || flunk "wrong CLI exit"
+done
+slice "echo '1 scenario (1 passed)'" '{"profile":"shell-only"}'
+vslice q-old-run --staged-tree
+wantlog q-old-run fail 'profile must be one of'
+[[ $(cat q-old-run.rc) == 2 && ! -s vo-q-old-run/stages/stages.tsv ]] || flunk "ran legacy stages"
+py <<'PY'
+import runpy, sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+assert set(U.PROFILES) == set(runpy.run_path(sys.argv[1]+"/check-workspace-boundary")["PROFILE_WS"]) == {
+    "pure-core", "dual-workspace", "qm-only", "audited-binding", "bootstrap-only"}
+PY
+want7ok v-ok
+verdict "V110-Q1 five profiles, both retired CLI spellings and legacy slice rejected"
+
+slice "echo '1 scenario (1 passed)'"
+cp -a vs q-layout
+touch q-layout/qm/crates/toy-qm/src/shell.rs
+wsb q-layout-ok --repo-root q-layout --profile qm-only; wantlog q-layout-ok pass
+for op in 'touch shell' 'mkdir shell' 'ln -s qm shell' 'ln -s missing shell' 'mv qm shell'; do
+  cp -a q-layout q-old-dir && (cd q-old-dir && $op) || flunk "legacy layout"
+  wsb q-old-dir-check --repo-root q-old-dir --profile qm-only
+  wantlog q-old-dir-check fail layout.legacy_workspace
+  rm -rf q-old-dir
+done
+for path in qm qm/Cargo.toml qm/Cargo.lock; do
+  cp -a q-layout q-link && mv "q-link/$path" "q-link/$path.real" && ln -s "${path##*/}.real" "q-link/$path"
+  wsb q-link-check --repo-root q-link --profile qm-only; wantlog q-link-check fail 'UVH FAIL: layout.'
+  rm -rf q-link
+done
+verdict "V110-Q2 real workspace, manifest and lock required, shell.rs remains source"
+
+wsb q-foreign --repo-root dual --profile qm-only; want q-foreign 'profile.no_foreign_workspaces' FAIL
+wsb q-incomplete --repo-root ws --profile dual-workspace; want q-incomplete 'profile.required_workspaces' FAIL
+wsb q-pure --repo-root dual --profile pure-core; want q-pure 'profile.no_foreign_workspaces' FAIL
+cp -a vs q-lock && rm q-lock/qm/Cargo.lock
+wsb q-lock-wb --repo-root q-lock --profile qm-only; want q-lock-wb 'qm.separate_lockfile' FAIL
+for spec in '2024|2021|edition' '1.88|1.87|rust_version' 'forbid|allow|forbid_unsafe_code'; do
+  IFS='|' read -r old new key <<< "$spec"
+  cp -a vs "q-$key" && sed -i "s/$old/$new/" "q-$key/qm/crates/toy-qm/Cargo.toml"
+  wsb "q-wb-$key" --repo-root "q-$key" --profile qm-only; want "q-wb-$key" "qm.toy-qm.$key" FAIL
+done
+cp -a vs q-gloss && rm q-gloss/README.md
+wsb q-no-gloss --repo-root q-gloss --profile qm-only; want q-no-gloss qm.readme_gloss FAIL
+py <<'PY'
+from unittest.mock import patch
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+good = U.stable_tools()
+for tool in ("rustc", "cargo", "clippy-driver"):
+    run = U.run
+    def changed(cmd):
+        if str(cmd[0]).endswith("/" + tool):
+            return 0, "unexpected compiler identity"
+        return run(cmd)
+    with patch.object(U, "run", changed):
+        try:
+            U.stable_tools()
+        except ValueError:
+            continue
+        raise AssertionError(tool)
+PY
+want wb5 qm.up-rust.rust_version PASS
+verdict "V110-Q3 layout, QM-04, lock, edition, MSRV and stable installation"
+
+cp -a dual q-unsafe && sed -i '/forbid(unsafe_code)/d' q-unsafe/qm/crates/up-rust/src/lib.rs
+wsb q-unsafe-wb --repo-root q-unsafe --profile dual-workspace --repo-role up-rust
+want q-unsafe-wb qm.up-rust.forbid_unsafe_code FAIL
+cp -a dual q-default && sed -i 's/default-features = false/default-features = true/' q-default/qm/crates/up-rust/Cargo.toml
+wsb q-default-wb --repo-root q-default --profile dual-workspace --repo-role up-rust
+want q-default-wb qm.up-rust.direct_up_core_edge FAIL
+want wb5 'qm.up-rust.direct_up_core_edge' PASS
+cp -a vs q-test && mkdir -p q-test/qm/crates/toy-qm/tests
+printf '#[test]\nfn raw() {\n    unsafe { core::ptr::read_volatile(&1); }\n}\n' > q-test/qm/crates/toy-qm/tests/raw.rs
+vrepo8 q-test q-test-run "$QMM"
+[[ $(stage q-test-run qm.clippy) == FAIL* ]] && grep -q 'usage of an .*unsafe.* block' vo-q-test-run/stages/qm.clippy.log || flunk "unsafe test did not hit compiler lint"
+[[ $(stage v-ok qm.clippy) == PASS* ]] || flunk "compiler twin"
+# O1 applies only to an optional test-runner fixture, including when feature defaults change.
+cp -a vs q-o1 && cp -a q-o1/qm/crates/toy-qm q-o1/qm/crates/companion
+sed -i 's/toy-qm/up-tck/' q-o1/qm/crates/toy-qm/Cargo.toml
+sed -i 's/toy-qm/up-subscription/' q-o1/qm/crates/companion/Cargo.toml
+printf '\n[features]\ntest-util = []\n' >> q-o1/qm/crates/companion/Cargo.toml
+cat >> q-o1/qm/crates/toy-qm/Cargo.toml <<'TOML'
+[dependencies]
+up-subscription = { path = "../companion", optional = true, default-features = false }
+[features]
+subscription = ["dep:up-subscription", "up-subscription/test-util"]
+TOML
+(cd q-o1/qm && cargo generate-lockfile --offline) > q-o1-lock.log 2>&1 || flunk "O1 lock"
+wsb q-o1-ok --repo-root q-o1 --profile qm-only --repo-role up-tck; want q-o1-ok 'qm.up-tck.subscription' PASS
+echo 'default = ["subscription"]' >> q-o1/qm/crates/toy-qm/Cargo.toml
+wsb q-o1-no --repo-root q-o1 --profile qm-only --repo-role up-tck; want q-o1-no 'qm.up-tck.subscription' FAIL
+cp -a vb q-bind
+cat > raw.rs <<'RS'
+
+/// # Safety
+/// The caller must supply a readable pointer.
+pub unsafe fn raw(p: *const u8) -> u8 {
+    p.read()
+}
+RS
+sed -i '2r raw.rs' q-bind/safety-bindings/crates/up-bind/src/lib.rs
+(cd q-bind/safety-bindings && cargo clippy --workspace --all-targets --locked --offline -- -D warnings -D unsafe_op_in_unsafe_fn) \
+  > q-bind.log 2>&1 && flunk "unsafe binding"
+grep -q 'call to unsafe function' q-bind.log && grep -q -- '-D unsafe-op-in-unsafe-fn' q-bind.log || flunk "binding lint diagnostic"
+sed -i 's/^    p.read()$/    unsafe { p.read() }/' q-bind/safety-bindings/crates/up-bind/src/lib.rs
+(cd q-bind/safety-bindings && cargo clippy --workspace --all-targets --locked --offline -- -D warnings -D unsafe_op_in_unsafe_fn) \
+  > q-bind-twin.log 2>&1 || flunk "explicit unsafe block"
+verdict "V110-Q4 facade policy and all-target compiler enforcement including integration tests"
+
+py <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+good = "2 scenarios (2 passed)"
+for bad in ("", "0 scenarios (0 passed)", "2 scenarios (1 passed)", "02 scenarios (2 passed)",
+            "1 scenario (1 passed) suffix", "1 scenario failed\n", good+"\n"+good,
+            "1 scenario (1 failed)\n"+good, "1 scenarios (x)\n"+good,
+            *("2 steps (1 passed, 1 "+outcome+")\n"+good for outcome in ("failed","skipped","undefined","pending"))):
+    assert U.tck_summary(bad) is None, bad
+assert U.tck_summary("test result: ok. 1 passed; 0 failed\n2 steps passed\n"+good) == good
+assert U.tck_summary(" 1 scenario (1 passed)\t") == "1 scenario (1 passed)"
+rows = ("  PASS status.feature:26 [Status codes and the owned UStatus] A failed status carries its code and message (6 steps)\n"
+        "  PASS transport.feature:153 [Three sibling transport capabilities behind one TransportHandle] A failed write is not published and can be retried (5 steps)\n")
+assert U.tck_summary(rows + "11 steps passed\n" + good) == good
+assert U.tck_summary(rows.replace("PASS ", "FAIL ", 1) + good) is None
+assert U.tck_summary(rows + "11 steps (1 failed)\n" + good) is None
+r = json.load(open("vo-v-ok/SLICE_RECEIPT.json"))
+rows = {c["stage"]: c["status"] for c in r["stages"]}
+assert all(rows["qm."+k] == "NOT_APPLICABLE" for k in ("msrv_1_88","miri.x86_64","miri.i686","miri.s390x","miri.powerpc"))
+assert rows["qm.doctest"] == "PASS" and rows["qm.doctest_count"] == "WARN"
+PY
+for cmd in "echo '1 scenario (1 passed)'; exit 1" "echo '1 scenario (1 failed)'; echo '1 scenario (1 passed)'" ":"; do
+  slice "$cmd"; vslice q-tck --staged-tree
+  [[ $(stage q-tck tck) == FAIL* ]] || flunk "TCK accepted $cmd"
+done
+[[ $(table7 dual-workspace up-streamer-rust 0 "safety-core qm" tck=NOT_APPLICABLE) == False* ]] || flunk "dual TCK"
+verdict "V110-Q5 TCK requires one positive all-pass count, clean outcomes and zero exit"
+
+slice "echo '1 scenario (1 passed)'"
+vslice q-msg --staged-tree --commit-msg-file m-ok; want7ok q-msg
+slice "rm -f '$SCRATCH/vo-q-gone/stages/git_message.json'; echo '1 scenario (1 passed)'"
+vslice q-gone --staged-tree --commit-msg-file m-ok
+[[ $(stage q-gone binding) == FAIL* ]] && grep -q 'git_message:.*missing' vo-q-gone/stages/binding.log || flunk "missing guard"
+[[ $(table7 dual-workspace up-streamer-rust 0 "safety-core qm" shell.test=PASS) == False* ]] || flunk "stale stage"
+slice "echo '1 scenario (1 passed)'"
+verdict "V110-Q6 staged message custody and stale stage names"
+
+# A real alternative compiler, selected by Cargo despite the rustup channel.
+alternate=$(rustup which --toolchain 1.88.0 rustc) || flunk "MSRV installation"
+slice 'command -v cargo; "$RUSTC" -Vv; find qm/target/debug -name "toy_qm-*" -type f -executable -exec readelf -p .comment {} +; echo "1 scenario (1 passed)"'
+cp -a vs q-pin && mkdir -p q-pin/qm/.cargo
+printf '[build]\nrustc = "%s"\n' "$alternate" > q-pin/qm/.cargo/config.toml
+(cd q-pin/qm && cargo test --workspace --all-targets --locked --offline &&
+  find target/debug -name "toy_qm-*" -type f -executable -exec readelf -p .comment {} + | grep -F 'rustc version 1.88.0 ') \
+  > q-pin-before.log 2>&1 || flunk "unbound Cargo did not select the alternative compiler"
+rm -rf q-pin/qm/target
+for name in q-pin q-alias; do
+  vslice_manifest=$(cat q-pin/verification/slices/s.json)
+  vrepo8 q-pin "$name" "$vslice_manifest"; want7ok "$name"
+  py "$name" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+sd = Path("vo-" + sys.argv[2]) / "stages"
+stable = U.load_json(sd / "workspace_boundary.json")["stable"]
+assert stable == U.stable_tools()
+cargo, *lines = (sd / "tck.log").read_text().splitlines()
+versions = [v.split("rustc version ")[1] for v in lines if "rustc version " in v]
+assert len(versions) == 1 and versions[0].startswith(stable["release"] + " (" + stable["rustc"][:9]), versions
+assert cargo == stable["cargo_path"] and "commit-hash: " + stable["rustc"] in lines
+PY
+  printf '[alias]\nt = "test"\n' > q-pin/qm/.cargo/config.toml
+done
+verdict "V110-Q7 pinned Cargo and rustc override an installed alternate compiler and accept an alias"
+
+cat > q-runner.rs <<'RS'
+#[test]
+fn success() { println!("4 scenarios (4 passed)"); }
+#[test]
+#[ignore]
+fn inventory() {
+    println!("4 scenarios (4 passed)");
+    assert_eq!(4, 5);
+}
+RS
+"$RUSTC" --edition 2024 --test q-runner.rs -o q-runner || flunk "TCK runner fixture"
+runner="'$SCRATCH/q-runner' --ignored"
+for name in direct logged pipeline wrapper; do
+  case "$name" in
+    direct) cmd=$runner ;;
+    logged) cmd="$runner 2>&1 | tee \"\$TMPDIR/tck.log\"" ;;
+    pipeline) cmd="(echo '4 scenarios (4 passed)'; exit 17) | tee \"\$TMPDIR/tck.log\"; true" ;;
+    wrapper) cmd="$runner || true" ;;
+  esac
+  slice "$cmd"; vslice "q-$name" --staged-tree
+  [[ $(cat "q-$name.rc") == 1 && $(stage "q-$name" tck) == FAIL* ]] || flunk "accepted $name"
+  grep -Fq '4 scenarios (4 passed)' "vo-q-$name/stages/tck.log" || flunk "missing summary $name"
+  grep -q '"HOST_VERIFICATION_PASS": false' "vo-q-$name/SLICE_RECEIPT.json" || flunk "host credit $name"
+done
+[[ $(stage q-logged tck) == "FAIL exit=101"* && $(stage q-pipeline tck) == "FAIL exit=17"* ]] || flunk "lost runner exit"
+[[ $(stage q-wrapper tck) == "FAIL expected exactly"* ]] || flunk "missed Rust failure report"
+slice "'$SCRATCH/q-runner' --nocapture 2>&1 | tee \"\$TMPDIR/tck.log\""
+vslice q-logged-ok --staged-tree; want7ok q-logged-ok
+slice "echo '1 scenario (1 passed)'"
+py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+for bad in ("SKIP fixture", "test inventory ... FAILED", "test result: FAILED. 0 passed; 1 failed"):
+    assert U.tck_summary("4 scenarios (4 passed)\n" + bad) is None
+PY
+verdict "V110-Q8 direct and logged TCK failures, wrapper failure report and logged success"
+
+# A linked image from real stable libcore, with a deliberately opaque, live conversion.
+mkdir -p utf/src
+printf '[package]\nname="utf"\nversion="0.1.0"\nedition="2021"\n' > utf/Cargo.toml
+cat > utf/src/lib.rs <<'RS'
+#![no_std]
+#![forbid(unsafe_code)]
+#[inline(never)]
+pub fn valid(data: &[u8]) -> bool { core::str::from_utf8(data).is_ok() }
+RS
+cat > utf-probe.rs <<'RS'
+use core::hint::black_box;
+#[no_mangle]
+#[inline(never)]
+pub fn uvh_text(data: &[u8]) -> bool { utf::valid(data) }
+pub fn uvh_audit_entry() { black_box(uvh_text(black_box(b"live"))); }
+RS
+audit e110 --crate-dir utf --probe utf-probe.rs --target thumbv7em-none-eabihf --target riscv32imac-unknown-none-elf \
+  --target armv8r-none-eabihf --target x86_64-unknown-linux-gnu --stack-budget 4096
+wantlog e110 pass 'CHECK-TARGET-ELF PASS'
+cat > utf-check.py <<'PY'
+import copy, json, runpy, shutil, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+E = runpy.run_path(sys.argv[1]+"/check-target-elf")
+name, case = E["UTF8"], int(sys.argv[2])
+report = U.load_json("e110.json")
+assert report["verdict"] == "PASS" and set(report["targets"]) == {*E["UTF8_PINS"], "x86_64-unknown-linux-gnu"}
+for target, (mode, *_) in E["UTF8_PINS"].items():
+    result = report["targets"][target]
+    item, = result["utf8_leaf_evidence"]
+    arch, elf = result["arch"], Path(result["image"])
+    frame = 64 if mode == "rv32" else 36
+    assert item["frame_bytes"] == frame and not result["stack_unknown"] and not result["cycles"]
+    assert item["source"] == "linked_audit" and U.sha256_file(elf) == result["image_sha256"]
+    def read(path):
+        issues = []
+        actual, sections, funcs = E["scan_file"](path, True, None, {}, issues)
+        assert arch == actual and not issues, issues
+        return sections, funcs, E["read_stack_sizes"](path, None)
+    s, f, sizes = read(elf)
+    sec, start, size = item["section"], item["start"], item["size"]
+    rows = [r for r in s[sec]["rows"] if start <= r["addr"] < start + size]
+    assert name not in sizes and len(rows) == item["rows"]
+    def test(rs=rows, fn=name, syms=(), t=target, sz=None):
+        return E["stack_analysis"](arch, {sec: {"rows": rs, "labels": {start: fn}}},
+            {sec: [(start, size, fn), *syms]}, sz or {}, fn, target=t)
+    def refusal(*args, **kw):
+        _, cycles, unknown, derived = test(*args, **kw)
+        assert (cycles or unknown) and name not in derived, (cycles, unknown, derived)
+    def modify(**values):
+        a = copy.deepcopy(rows)
+        a[len(a)//2].update(values)
+        return a
+    if case == 1:
+        for fake in ("other::from_utf8", "core::str::from_utf8", name+"_mut", name+".cold"):
+            refusal(fn=fake)
+        assert test() == (frame, [], [], {name: frame})
+        assert test(sz={name: 96}) == (96, [], [], {})
+        assert test(sz={name: 0}) == (0, [], [], {})
+        bounds, cycles, missing = E["stack_bound"]({"entry": {name}}, {}, {"entry": 16}, ["entry"],
+                                                   {name: frame}, {"entry": [1], name: rows})
+        assert not cycles and not missing and bounds["entry"] == 16 + frame
+    elif case == 2:
+        for sym in ((start, size, "memcpy"), (start, size, "alias"), (start+4, 12, "inner"), (start+size, 4, name)):
+            refusal(syms=[sym])
+        refusal(rows[1:]); refusal(rows[:-1])
+    elif case == 3:
+        for ins in (("bl","blne.w","blx") if arch == "arm" else ("jal","c.jal")):
+            refusal(modify(mn=ins, ops=f"0x{start:x} <{name}>"))
+        refusal(modify(mn="b" if arch == "arm" else "j", ops="0xdead <other>"))
+    elif case == 4:
+        for ins in (("blx", "bxne", "tbb", "tbh") if arch == "arm" else ("jr", "jalr", "c.jalr")):
+            refusal(modify(mn=ins, ops="r3" if arch == "arm" else "t0"))
+        refusal(modify(reloc=True))
+        refusal(modify(mn="b" if arch == "arm" else "j", ops=f"0x{start+1:x} <{name}+0x2>"))
+    elif case == 5:
+        trap = {"arm":"e7f000f0", "thumb":"de00", "rv32":"9002"}[mode]
+        assert E["byte_class"](arch, [trap])
+        refusal(modify(words=[trap], mn="nop")); refusal(modify(mn=".word"))
+    elif case == 6:
+        off, old, new = {"arm": (0x25c,"e8bd8ff0","e8bd8fe0"), "thumb": (0x226,"bdf0","bde0"),
+                         "rv32": (0x216,"6121","0001")}[mode]
+        before, after = bytes.fromhex(old)[::-1], bytes.fromhex(new)[::-1]
+        p, original = item["file_offset"]+off, elf.read_bytes()
+        assert original[p:p+len(before)] == before
+        mutant = elf.with_name("changed.elf")
+        shutil.copyfile(elf.with_suffix(".map"), mutant.with_suffix(".map"))
+        mutant.write_bytes(original[:p]+after+original[p+len(before):])
+        assert mutant.stat().st_size == len(original) and U.sha256_file(mutant) != U.sha256_file(elf)
+        evidence = {}
+        _, _, unknown, derived = E["stack_analysis"](arch, *read(mutant), "_start", target=target, image=mutant,
+                                                     rustc="rustc", evidence=evidence)
+        reason = evidence["utf8_leaf_evidence"][0]["reason"]
+        assert name not in derived and unknown and reason.startswith(("bad ARM", "bad C.ADDI16SP")), reason
+        print(target, U.sha256_file(mutant), reason)
+        mutant.write_bytes(original)
+        assert not E["stack_analysis"](arch, *read(mutant), "_start", target=target, image=mutant, rustc="rustc")[2]
+    elif case == 7:
+        depth = E["checked_depth"]
+        assert depth({0:[1],1:[1,2],2:[]}, {0:4,2:-4}, {2}) == 4
+        for graph in ({0:[1],1:[0,2],2:[]}, {0:[1,2],1:[2],2:[]}, {0:[1],1:[1],2:[]},
+                      {0:[1],1:[3],2:[]}, {0:[2],1:[2],2:[]}, {0:[1,2],1:[1],2:[]}):
+            try:
+                depth(graph, {0:4,1:4,2:-4}, {2})
+            except ValueError:
+                continue
+            raise AssertionError(graph)
+    elif case == 8:
+        refusal(t=None); refusal(t="armv7r-none-eabihf")
+        sizes.pop("_start")
+        assert any("_start (no .stack_sizes" in x for x in E["stack_analysis"](arch, s, f, sizes, "_start", target=target)[2])
+    elif case == 9:
+        graph = {r["id"]: r["outgoing"] for r in result["reachable_functions"]}
+        def path(node, dest):
+            return node == dest or any(path(n, dest) for n in graph[node])
+        assert path("_start", "uvh_text") and path("uvh_text", name)
+        graph["uvh_text"] = []
+        assert not path("uvh_text", name)
+        assert result["probe_sha256"] == U.sha256_file("utf-probe.rs")
+        host = report["targets"]["x86_64-unknown-linux-gnu"]
+        syms = E["checked_output"](E["NM"], "-C", host["image"])
+        assert host["host_fat_lto"] and "rust_eh_personality" not in syms and "uvh_text" in syms
+    print(target, case, "PASS")
+PY
+n=0
+for check in 'identity and record precedence' 'aliases, overlap and extent' 'direct and tail transfers' \
+  'indirect and unresolved transfers' 'trap encodings and directives' 'real linked second restore mutations' \
+  'control-flow joins and exits' 'target fence and missing nonleaf' 'live witness path and host EH audit'; do
+  n=$((n+1))
+  run "e110-$n" python3 -IB utf-check.py "$B" "$n"
+  wantlog "e110-$n" pass
+  verdict "V110-E$n $check"
+done
+
+# Charon must actually see the same vendored Git crate used by production Cargo.
+mkdir p110
+run p110-stage python3 -IB "$B/stage_offline_deps.py" stage --slice-manifest tdr/verification/slices/t.json \
+  --repo-root tdr --deps-root td --vendor-dir "$SCRATCH/p110/vendor" --cargo-home "$SCRATCH/p110" --record p110.json
+wantlog p110-stage pass
+P110=(--dep "up_core=$SCRATCH/p110/vendor/up-core/src/lib.rs")
+proofs p110-none vc/safety-core/crates/toy-safe a1 none.json llbc "${P110[@]}"
+want p110-none 'charon.offline_metadata' FAIL 'together'
+cp -a vc p110-crate
+sed -i 's/pub fn level/pub fn compute/;s/super::level/super::compute/' p110-crate/safety-core/crates/toy-safe/src/lib.rs
+proofs p110-lock p110-crate/safety-core/crates/toy-safe a1 none.json llbc "${P110[@]}" --safety-cargo-home "$SCRATCH/p110"
+want p110-lock 'charon.lock_and_vendor_unchanged' FAIL
+sed -i '1i# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.' p110-crate/safety-core/Cargo.lock
+proofs p110-ok p110-crate/safety-core/crates/toy-safe a1 none.json llbc "${P110[@]}" --safety-cargo-home "$SCRATCH/p110"
+want p110-ok 'charon.(offline_metadata|lock_and_vendor_unchanged|extract)' PASS
+sed -i 's/trusted-local-vendor/bad/g' p110/config.toml
+proofs p110-mut p110-crate/safety-core/crates/toy-safe a1 none.json llbc "${P110[@]}" --safety-cargo-home "$SCRATCH/p110"
+want p110-mut 'charon.offline_metadata' FAIL
+want o-spec 'spec.pinned_origin' FAIL
+want pr8-ro 'a02.staged_spec_blob_identity' PASS
+verdict "V110-P1 pinned offline Charon, replacement refusal and spec blob binding"
+
+# Each case builds a fresh static lane. Its invalid Rust is never a Cargo input.
+cat > lane-check.py <<'PY'
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+case, n = int(sys.argv[2]), 0
+root = Path("dg").resolve()
+base = root / U.DIAGNOSTICS
+lane = base / "lane-a"
+manifest, lock = lane / "Cargo.toml", lane / "Cargo.lock"
+pkg = '[package]\nname="probe-a"\nversion="0.1.0"\npublish=false\n'
+ws = '[workspace]\n'
+lint = '[lints.rust]\nunsafe_code="forbid"\n'
+subject = '[dev-dependencies]\ntoy-qm={path="../../../qm/crates/toy-qm"}\n'
+doc = ws + pkg + lint + subject
+own = 'version=4\n[[package]]\nname="probe-a"\nversion="0.1.0"\n'
+def fresh(template="vs", content=doc):
+    if root.exists():
+        shutil.rmtree(root)
+    shutil.copytree(template, root)
+    (lane/"src").mkdir(parents=True)
+    (lane/"src/lib.rs").write_text("compile_error!(\"lane was built\");")
+    manifest.write_text(content)
+    lock.write_text(own)
+def check(reason="", profile="qm-only", role="up-tck"):
+    global n
+    n += 1
+    label = f"d110-{case}-{n:02}"
+    output = Path(label+".json")
+    run = subprocess.run([sys.executable, "-IB", sys.argv[1]+"/check-workspace-boundary", "--repo-root", root,
+                          "--profile", profile, "--repo-role", role, "--receipt", output],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    Path(label+".log").write_text(run.stdout)
+    Path(label+".rc").write_text(str(run.returncode))
+    if reason:
+        assert run.returncode == 1 and reason in run.stdout and "Traceback" not in run.stdout, (label, reason, run.stdout[-500:])
+        if output.exists():
+            assert any(reason in cid for cid in U.load_json(output)["failed_checks"]), (label, reason)
+    else:
+        assert run.returncode == 0 and U.load_json(output)["diagnostics"] == U.lane_inventory(root), label
+        ids = [c["id"] for c in U.load_json(output)["checks"]]
+        assert ids and len(set(ids)) == len(ids), (label, ids)
+    print(label, reason or "PASS")
+fresh()
+check()
+if case == 1:
+    for path in ("verification/Cargo.toml","verification/diagnostics/Cargo.toml","verification/diagnostics-extra/x/Cargo.toml",
+                 "verification/diagnostics2/a/Cargo.toml","verification_extra/diagnostics/x/Cargo.toml","diagnostics/x/Cargo.toml"):
+        fresh()
+        p = root/path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+        check("layout.no_undeclared_cargo_manifests")
+    for name in ("Cargo.lock","stray.txt"):
+        fresh(); (base/name).touch(); check("diagnostics.layout")
+    for slug in (".hidden", "-bad", "_bad", "Upper", "lane.dot"):
+        fresh(); lane.rename(base/slug); check("diagnostics.lane_name")
+    fresh(); manifest.unlink(); check("manifest_present")
+    fresh(); shutil.rmtree(root/"qm"); check("diagnostics.bootstrap_only_forbidden", "bootstrap-only")
+    for template, profile, dep in (("ws","pure-core","safety-core/crates/up-core"),
+                                   ("dual","dual-workspace","qm/crates/up-rust"),
+                                   ("vb","audited-binding","safety-bindings/crates/up-bind")):
+        fresh(template, ws + pkg + lint + '[dev-dependencies]\n' + Path(dep).name + '={path="../../../'+dep+'"}\n')
+        check("", profile, "up-rust")
+        shutil.rmtree(base)
+        (base.parent/"diagnostics.json").write_text("{}")
+        check("", profile, "up-rust")
+    fresh()
+    shutil.rmtree(base)
+    (base.parent/"diagnostics.json").write_text("{}")
+    (root/"qm/crates/toy-qm/tests").mkdir()
+    (root/"qm/crates/toy-qm/tests/xs4_poll_drop.rs").touch()
+    check()
+    shutil.rmtree(root/"qm")
+    check("", "bootstrap-only")
+elif case == 2:
+    for p in (base.parent, base, lane, manifest, lock, lane/"src/lib.rs", lane/"target"):
+        fresh()
+        other = p.with_suffix(".real")
+        if p.exists():
+            p.rename(other)
+        p.symlink_to(other); check("diagnostics.symlink")
+    for p, reason in ((manifest,"manifest_regular_single_link"), (lock,"separate_lockfile")):
+        fresh(); os.link(p, lane/"alias"); check(reason)
+    for bad in (None, "not toml", own.replace("probe-a","other")):
+        fresh(); lock.unlink()
+        if bad:
+            lock.write_text(bad)
+        check("separate_lockfile")
+    for bad in ("", "publish=true", "publish=[]", 'publish="false"'):
+        fresh(content=doc.replace("publish=false",bad)); check("publish_false")
+    for path in ("nested/Cargo.toml","vendor/dep/Cargo.toml","crates/sub/Cargo.toml","target/Cargo.lock"):
+        fresh(); (lane/path).parent.mkdir(parents=True); (lane/path).touch()
+        check("no_nested_lockfiles" if path.endswith("lock") else "no_nested_manifests")
+    for path in (".git", ".lake"):
+        fresh(); (lane/path).mkdir(); check("no_vcs_or_lake_dir")
+    fresh(content=doc.replace("forbid","allow")); check("forbid_unsafe_code")
+    fresh(content=doc+'[lib]\npath="../../../qm/crates/toy-qm/src/lib.rs"'); check("contained_targets")
+    fresh(content="["); check("valid_toml")
+    fresh()
+    (lane/"src/target").mkdir()
+    before = U.snapshot_sha256(root)
+    (lane/"src/target/mod.rs").write_text("pub fn f() {}")
+    assert U.snapshot_sha256(root) != before
+    check()
+    (lane/"target").mkdir()
+    (lane/"target/result").touch()
+    check()
+elif case == 3:
+    for replace in ("", ws+'members=["sub"]\n', ws+'default-members=["."]\n',
+                    ws+"[workspace.dependencies]\n",ws+"[workspace.package]\n",ws+"[workspace.lints]\n"):
+        fresh(content=doc.replace(ws,replace)); check("standalone_workspace")
+    for key in ('workspace="../../../qm"', 'edition.workspace=true'):
+        fresh(content=doc.replace(pkg,pkg+key+"\n")); check("standalone_workspace")
+    for key in ("patch.crates-io","replace"):
+        fresh(content=doc+f"[{key}]\n"); check("no_overrides")
+    for key in ('paths=[".."]','[patch.crates-io]', '[build]\nrustc-wrapper="x"', '[build]\ntarget-dir=".."',
+                '[source.x]\ndirectory="../prod"','[alias]\nt="test"'):
+        fresh(); (lane/".cargo").mkdir(); (lane/".cargo/config.toml").write_text(key)
+        check("" if key.startswith("[alias]") else "cargo_config_isolated")
+    for path in ("lane-a", "*"):
+        fresh(); (root/"qm/Cargo.toml").write_text('[workspace]\nmembers=["../verification/diagnostics/'+path+'"]')
+        check("workspace_members_contained")
+    for resolver in ("2", "3"):
+        fresh(content=doc.replace(ws,ws+'resolver="'+resolver+'"\n')); check()
+elif case == 4:
+    for role, template, profile, member in (
+            ("up-rust", "ws", "pure-core", "safety-core/crates/up-core"),
+            ("up-rust", "vb", "audited-binding", "safety-bindings/crates/up-bind"),
+            ("up-tck", "vs", "qm-only", "qm/crates/toy-qm")):
+        for kind in ("dependencies", "build-dependencies", "dev-dependencies", "target.'cfg(unix)'.dependencies", "patch.crates-io"):
+            fresh(template,ws+pkg+lint)
+            with (root/member/"Cargo.toml").open("a") as f:
+                f.write(f'\n[{kind}]\nd={{package="probe-a",path="../../../verification/diagnostics/lane-a",optional=true}}\n')
+            check("no_diagnostic_dependency", profile, role)
+    for op in ('#[path = @]', '#[cfg_attr(all(),path=@)]', 'include!(@)', 'include_str!(@)', 'include_bytes!(@)'):
+        fresh()
+        with (root/"qm/crates/toy-qm/src/lib.rs").open("a") as f:
+            f.write(op.replace("@",'r#"../../../../verification/diagnostics/lane-a/src/lib.rs"#'))
+        check("no_diagnostic_source_escape")
+    fresh()
+    with (root/"qm/crates/toy-qm/src/lib.rs").open("a") as f:
+        f.write('// include!("../../../../verification/diagnostics/lane-a/src/lib.rs")\n')
+    check()
+elif case == 5:
+    fresh()
+    other = base/"lane-b"
+    shutil.copytree(lane, other)
+    for file in ("Cargo.toml","Cargo.lock"):
+        p = other/file
+        p.write_text(p.read_text().replace("probe-a","probe-b"))
+    check()
+    manifest.write_text(doc+'sibling={path="../lane-b",package="probe-b"}\n'); check("one_way_subject_deps")
+    fresh(content=doc+'probe-a={path="."}\n'); check("one_way_subject_deps")
+    fresh(); lock.write_text(own+'[[package]]\nname="invented"\nversion="1"\n'); check("lockfile_isolation")
+    fresh()
+    with (root/"qm/Cargo.lock").open("a") as f:
+        f.write('[[package]]\nname="probe-a"\nversion="0.1.0"\n')
+    check("lockfile_no_diagnostics")
+elif case == 6:
+    for path in ("../../../../outside", "../../../../dg/qm/crates/toy-qm", "../../../qm",
+                 "../../../../up-binding-core-rust", str(root/"qm/crates/toy-qm"), "../../../missing/../qm/crates/toy-qm"):
+        fresh(content=doc.replace("../../../qm/crates/toy-qm",path)); check("one_way_subject_deps")
+    fresh(content=doc.replace("toy-qm=","alias=")); check("one_way_subject_deps")
+    revision = 'rev="'+"a"*40+'"'
+    for url, field in (("https://example.org/d",""),("https://example.org/d",'branch="dev"'),
+                       ("https://example.org/d",'tag="v1"'),("file:///local",revision),
+                       ("https://github.com/PLeVasseur/up-gateway-rust",revision),
+                       ("https://github.com/PLeVasseur/up-gateway-rust.git?ref=x",revision),
+                       ("https://github.com/PLeVasseur/up-binding-core-rust/#x",revision),("https://example.org/d",revision)):
+        fresh(content=doc+'d={git="'+url+'"'+(","+field if field else "")+'}\n')
+        check("" if url.startswith("https://example") and field == revision else "no_unpinned_git_deps")
+    fresh("dual",ws+pkg+lint+'[dev-dependencies]\nup-rust={path="../../../qm/crates/up-rust"}\nd={git="https://example.org/d",'+revision+'}\n')
+    check("", "dual-workspace", "up-rust")
+    for dep in ('prost="1"', 'p={package="tonic", version="1"}', 'up-wire-native={optional=true,version="1"}'):
+        fresh("dual",ws+pkg+lint+"[dependencies]\n"+dep+"\n")
+        check("up_rust_no_wire_or_protobuf", "dual-workspace", "up-rust")
+    fresh("dual",ws+pkg+lint)
+    lock.write_text(own+'[[package]]\nname="prost-types"\nversion="1"\nsource="registry+https://example.org"')
+    check("up_rust_no_wire_or_protobuf", "dual-workspace","up-rust")
+elif case == 9:
+    for literal in ("../../../../../verification/diagnostics/lane-a/src/shared.rs",
+                    r"../../../../../verific\x61tion/\u{64}iagnostics/lane-a/src/shared.rs",
+                    "../../../../../verification/./x/../diagnostics/lane-a/src/shared.rs",
+                    "local.rs"):
+        fresh()
+        src = root/"qm/crates/toy-qm/src"
+        (src/"fixtures").mkdir()
+        for p in (src/"fixtures/local.rs", src/"fixtures/shared.rs", lane/"src/shared.rs"):
+            p.write_text("pub const VALUE: u8 = 42;")
+        with (src.parent/"Cargo.toml").open("a") as f:
+            f.write("\n[features]\nfixtures=[]\n")
+        for attr in ('#[path = "@"]', '#[cfg_attr(feature = "fixtures", path = "@")]'):
+            (src/"lib.rs").write_text("pub mod fixtures {\n" + attr.replace("@", literal) + "\npub mod shared;\n}")
+            check("" if literal == "local.rs" else "no_diagnostic_source_escape")
+    for macro in ("include", "include_str", "include_bytes"):
+        fresh()
+        rust = root/"qm/crates/toy-qm/src/lib.rs"
+        rust.write_text('#[cfg(any())] mod fixtures { ' + macro +
+                        '!{r#"../../../../verification/diagnostics/lane-a/src/lib.rs"#} }')
+        check("no_diagnostic_source_escape")
+        shutil.rmtree(base)
+        check("no_diagnostic_source_escape")
+        rust.write_text(r'include_str!("../../../../verification/diagnostics-v2/local.rs");')
+        check()
+    for quote in ("'", '"'):
+        m = U.load_json(root/"verification/slices/s.json")
+        m["tck_command"] = "cargo test --manifest-path " + quote + "verification/diagnostics/lane-a/Cargo.toml" + quote
+        Path("d110-tck.json").write_text(json.dumps(m))
+        try:
+            U.load_slice_manifest("d110-tck.json")
+        except SystemExit as exc:
+            assert "tck_command" in str(exc)
+        else:
+            raise AssertionError("quoted diagnostic TCK input")
+fresh()
+PY
+n=0
+for group in 'profile matrix and exact manifest depth' 'links, targets, lock and publication policy' \
+  'independent workspace and configuration' 'reverse edges and literal source references' \
+  'package identity, locks and sibling isolation' 'subject paths, Git pins and wire dependencies'; do
+  n=$((n+1)); run "dg-$n" python3 -IB lane-check.py "$B" "$n"; wantlog "dg-$n" pass
+  verdict "V110-D$n $group"
+done
+run dg-9 python3 -IB lane-check.py "$B" 9; wantlog dg-9 pass
+verdict "V110-D9 inline module and include paths reject diagnostic components before metadata"
+DGL=dg/verification/diagnostics/lane-a
+DGJSON=$(python3 -IB -c 'import sys,json; print(json.dumps(dict(json.loads(sys.argv[1]), tck_command=sys.argv[2])))' "$QMM" \
+  "test ! -e verification/diagnostics && echo '1 scenario (1 passed)'")
+vrepo8 dg dg-run "$DGJSON"; want7ok dg-run
+py <<'PY'
+import json
+from pathlib import Path
+seen = 0
+for aggregate in Path.cwd().glob("vo-*/SLICE_RECEIPT.json"):
+    data = json.loads(aggregate.read_bytes())
+    if not data.get("HOST_VERIFICATION_PASS"):
+        continue
+    seen += 1
+    for rows in (data["required_stages"], [r["stage"] for r in data["stages"]]):
+        assert rows and len(rows) == len(set(rows)), aggregate
+    for path in (aggregate.parent/"stages").glob("*.json"):
+        record = json.loads(path.read_bytes())
+        if "checks" in record:
+            ids = [row["id"] for row in record["checks"]]
+            assert ids and len(ids) == len(set(ids)), (path, ids)
+assert seen >= 2
+PY
+verdict "V110-R2 unique required stages, stage names and check IDs in successful aggregate runs"
+[[ -f $DGL/src/lib.rs ]] || flunk "source loss"
+py <<'PY'
+import sys,json
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+root = Path("dg")
+r = U.load_json("vo-dg-run/SLICE_RECEIPT.json")
+b = U.load_json("vo-dg-run/stages/workspace_boundary.json")
+src, prod = U.snapshot_sha256(root), U.production_projection_sha256(root)
+assert src == r["repo_tree_sha256"] != prod == r["production_projection_sha256"] == b["production_projection_sha256"]
+assert b["diagnostics"] == U.lane_inventory(root) and "diagnostics" not in r
+(root/U.DIAGNOSTICS/"lane-a/src/lib.rs").write_text("other")
+assert U.snapshot_sha256(root) != src and U.production_projection_sha256(root) == prod
+(root/"README.md").write_text(U.QM_GLOSS+"\n\nchange")
+assert U.snapshot_sha256(root) != src and U.production_projection_sha256(root) != prod
+for field in ("shell","./shell//crates/x","./verification//diagnostics/lane-a/a"):
+    for k, fields in U._MANIFEST_PATHS.items():
+        for f in fields:
+            d = U.load_json("dg/verification/slices/s.json")
+            d[k] = {f:field}
+            Path("dg-path.json").write_text(json.dumps(d))
+            try:
+                U.load_slice_manifest("dg-path.json")
+            except SystemExit as e:
+                assert k+"."+f in str(e)
+            else:
+                raise AssertionError((k,f))
+m = U.load_json("dg/verification/slices/s.json")
+m["trusted_safety_deps"] = [{"subdir":"verification/diagnostics/lane-a"}]
+Path("dg-path.json").write_text(json.dumps(m))
+try:
+    U.load_slice_manifest("dg-path.json")
+except SystemExit as e:
+    assert "trusted_safety_deps[0].subdir" in str(e)
+else:
+    raise AssertionError("trusted diagnostic input")
+PY
+sed -i 's/publish=false/publish=true/' "$DGL/Cargo.toml"
+vrepo8 dg dg-bad "$DGJSON"; wantlog dg-bad fail "diagnostic boundary failure"
+[[ ! -e vo-dg-bad/stages/qm.test.log && $(cat dg-bad.rc) == 2 ]] || flunk "native executed"
+verdict "V110-D7 full and stripped digests, isolated TCK and abort before native work"
+
+ln -s absent "$DGL/dangling"
+vrepo8 dg dg-run "$DGJSON"; wantlog dg-run fail 'diagnostics.symlink'
+[[ $(cat dg-run.rc) == 2 && ! -e vo-dg-run/stages/stages.tsv ]] || flunk "preflight"
+py <<'PY'
+import sys,json
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+r = U.load_json("vo-dg-run/SLICE_RECEIPT.json")
+assert r["verdict"] == "FAIL" and not r["HOST_VERIFICATION_PASS"]
+d = dict(schema="up-diagnostic-lane-receipt-v1", diagnostic_only=True, qualification_credit=False,
+         lane_class="DIAGNOSTIC_ONLY", readiness=U.READINESS, HOST_VERIFICATION_PASS=False,
+         PRODUCT_QUALIFICATION_PASS=False, emulation_evidence_class="QEMU_EMULATED_ONLY")
+U.atomic_write_text("diag-receipt.json", json.dumps(d))
+PY
+guard dg-guard --receipt-file diag-receipt.json; wantlog dg-guard pass
+[[ $(table7 dual-workspace up-streamer-rust 0 "safety-core qm" diagnostics.foo=PASS) == False* ]] || flunk "diagnostic stage"
+(cd "$H" && sha256sum -c --strict - <<'SUM'
+1ee973b263dbedd065d1d6cecd7e243e74ccc4e0444804382e2c130211eb12f6  bin/check-git-guard
+0de51d2e9b1a693ff06b3c70fb118cb18637f632e69c48cb7b594ac9784f0184  registry/ECOSYSTEM_REPO_REGISTRY.json
+04daea5cb0af26f5a438d4b680e12ff8611c70ce8f91fb1d18b26b48cce67659  registry/SPEC_PIN.json
+31dd129964d831a9720c795af0fe93a8d82b35116674cc9a56a90fb45dfc9cf0  registry/TOOLCHAIN_PINS.json
+SUM
+) || flunk "protected paths"
+verdict "V110-D8 invalidate stale success and keep diagnostic evidence outside the product receipt"
+
 # --- documentation (0048) ---
 for p in 'Lean-[f]aithful' 'plain comment is [e]xempt' 'deletes every [t]arget' 'proven frame [p]ointer' 'is proven a [f]rame'; do
   ! grep -rnE "$p" "$B" "$H/README.md" "$H/docs" "$H/templates" "$H/tests" | cut -c1-200 | grep . || flunk "stale claim: $p"
@@ -3525,7 +4240,7 @@ Metaprogramming outside the token bans
 hand-written adversarial assembly
 must reject `#[path]` / `include!`
 does not rebuild or re-verify the packages' prebuilt `.olean` files
-H2 is a `v1.1.0` follow-up
+Charon uses the offline safety Cargo home
 does not know the intended inventory
 proves origin and import, not use
 does not pin host binary digests
@@ -3537,6 +4252,7 @@ sibling dependencies inside one repository are not wired
 does not check commit-message width and Conventional Commit style
 The oracle kernel sweep checks built declarations before runner execution
 TXT
+! grep -qF 'H2 is a `v1.1.0` follow-up' <<< "$README1" || flunk "obsolete NG-06"
 verdict "R7-X1 no stale claim is left in the harness text, and README discloses all 16 Model 2 non-goals"
 # --- v1.0.1 R5 ---
 # Check the exact hit line and reason. A declaration or call on the preceding line must stay clean.
