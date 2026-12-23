@@ -40,7 +40,7 @@ def sha256_file(path) -> str:
     return h.hexdigest()
 
 
-def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False, cargo_targets=False) -> str:
+def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False, cargo_targets=False, *, skip_rel_dirs=()) -> str:
     """Digest of every regular file below `root` (sorted relative path + content digest). The `skip`
     names are ignored ONLY as top-level entries of `root` (root/target, root/.lake and root/.git:
     build output and VCS data), so a nested source directory such as src/target/mod.rs is always
@@ -62,7 +62,7 @@ def tree_sha256(root, skip=("target", ".lake", ".git"), nested_skip=False, cargo
             rel = rel_cur / n
             if (root / rel).is_symlink():  # before the skip rule: a skipped name may not be a link either
                 raise SystemExit(f"UVH FAIL: symlink inside audited tree: {root / rel}")
-            if (n in skip and (nested_skip or rel_cur == Path("."))) or (cargo_targets and is_cargo_build_dir(root / rel)):
+            if rel in skip_rel_dirs or (n in skip and (nested_skip or rel_cur == Path("."))) or (cargo_targets and is_cargo_build_dir(root / rel)):
                 dirs.remove(n)
         for n in names:
             rel = rel_cur / n
@@ -1227,6 +1227,107 @@ def registry_repo(registry: dict, role: str) -> dict:
     return hits[0]
 
 
+DIAGNOSTICS = Path("verification/diagnostics")
+LANE_NAME = re.compile("[a-z0-9][a-z0-9_-]*")
+
+
+def require_workspace_layout(root):
+    root = Path(root)
+    if os.path.lexists(root / "shell"):
+        raise SystemExit("UVH FAIL: layout.legacy_workspace: shell is retired")
+    for name in ("qm", "safety-core", "safety-bindings"):
+        ws = root / name
+        if not os.path.lexists(ws):
+            continue
+        if ws.is_symlink() or not ws.is_dir():
+            raise SystemExit(f"UVH FAIL: layout.real_directory: {name}")
+        for p in (ws / "Cargo.toml", ws / "Cargo.lock"):
+            if os.path.lexists(p) and (p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1):
+                raise SystemExit(f"UVH FAIL: layout.regular_single_link: {p.relative_to(root)}")
+
+
+def require_diagnostics_preflight(root):
+    """Inspect originals, including paths excluded from the copy and digest."""
+    root = Path(root)
+    def inspect(path, component=False):
+        rel = path.relative_to(root)
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            if component:
+                return False
+            raise
+        if stat.S_ISLNK(st.st_mode):
+            raise SystemExit(f"UVH FAIL: diagnostics.symlink: {rel}")
+        if component and not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"UVH FAIL: diagnostics.not_directory: {rel}")
+        if component:
+            return True
+        prefix = f"diagnostics.{rel.parts[2]}"
+        if path.name in (".git", ".lake"):
+            raise SystemExit(f"UVH FAIL: {prefix}.no_vcs_or_lake_dir: {rel}")
+        if len(rel.parts) > 4 and path.name in ("Cargo.toml", "Cargo.lock"):
+            kind = "manifests" if path.name == "Cargo.toml" else "lockfiles"
+            raise SystemExit(f"UVH FAIL: {prefix}.no_nested_{kind}: {rel} (layout.no_undeclared_cargo_manifests)")
+        if stat.S_ISDIR(st.st_mode):
+            with os.scandir(path) as entries:
+                for e in entries:
+                    inspect(Path(e.path))
+        elif not stat.S_ISREG(st.st_mode) or not os.access(path, os.R_OK):
+            raise SystemExit(f"UVH FAIL: diagnostics.unreadable: {rel}")
+        elif st.st_nlink != 1 and path.name in ("Cargo.toml", "Cargo.lock", "config", "config.toml"):
+            check = {"Cargo.toml": "manifest_regular_single_link", "Cargo.lock": "separate_lockfile"}
+            raise SystemExit(f"UVH FAIL: {prefix}.{check.get(path.name, 'cargo_config_isolated')}: {rel}")
+        return True
+    try:
+        base = root / DIAGNOSTICS
+        if inspect(base.parent, True) and inspect(base, True):
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    inspect(Path(entry.path))
+    except OSError as exc:
+        raise SystemExit(f"UVH FAIL: diagnostics.unreadable: {exc.filename}: {exc}") from exc
+
+
+def require_product_path(field, rel):
+    if not isinstance(rel, str):
+        return  # type/containment validation reports this separately
+    path = Path(rel.replace("\\", "/"))
+    if path.is_absolute() or ".." in path.parts or path.parts[:1] == ("shell",):
+        raise SystemExit(f"UVH FAIL: {field} {rel}: invalid product path (no `..`, no shell)")
+    if path.is_relative_to(DIAGNOSTICS):
+        raise SystemExit(f"UVH FAIL: {field} {rel} targets forbidden diagnostic subtree 'verification/diagnostics'")
+
+
+def dependency_tables(doc):
+    """Include inherited, renamed, target, build, dev and inactive dependencies."""
+    for part in (doc, doc.get("workspace", {}), *doc.get("target", {}).values()):
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies"):
+            for alias, value in part.get(kind, {}).items():
+                spec = value if isinstance(value, dict) else {}
+                yield alias, spec.get("package", alias), spec
+
+
+def lane_record(root, lane, doc):
+    manifest, lock = lane / "Cargo.toml", lane / "Cargo.lock"
+    return dict(lane=lane.name, package_name=doc["package"]["name"],
+                manifest_rel=manifest.relative_to(root).as_posix(), manifest_sha256=sha256_file(manifest),
+                lockfile_rel=lock.relative_to(root).as_posix(), lockfile_sha256=sha256_file(lock),
+                subject_deps=sorted({name for _, name, dep in dependency_tables(doc) if "path" in dep}))
+
+
+def production_projection_sha256(root):
+    return tree_sha256(root, skip=(".lake", ".git"), nested_skip=True, cargo_targets=True,
+                       skip_rel_dirs=(DIAGNOSTICS,))
+
+
+def lane_inventory(root):
+    import tomllib
+    base = root / DIAGNOSTICS
+    return [lane_record(root, p, tomllib.loads((p / "Cargo.toml").read_text(encoding="utf-8")))
+            for p in sorted(base.iterdir())] if base.is_dir() else []
+
+
 QM_GLOSS = '`qm/` is the non-safety-critical Rust Edition 2024 `std` workspace with its own `Cargo.lock` and no formal extraction. QM denotes ISO 26262 Quality Management scope and makes no certification claim.'
 PROFILES = ("pure-core", "dual-workspace", "qm-only", "audited-binding", "bootstrap-only")
 
@@ -1268,7 +1369,9 @@ def load_slice_manifest(path, repo_root=None) -> dict:
     if not isinstance(m["trusted_safety_deps"], list):
         raise SystemExit(f"UVH FAIL: {path}: trusted_safety_deps must be an array")
     crates = set()
-    for d in m["trusted_safety_deps"]:
+    for i, d in enumerate(m["trusted_safety_deps"]):
+        if isinstance(d, dict):
+            require_product_path(f"{path}: trusted_safety_deps[{i}].subdir", d.get("subdir"))
         crate = d["package"].replace("-", "_") if isinstance(d, dict) and isinstance(d.get("package"), str) else ""
         if not (isinstance(d, dict) and all(isinstance(d.get(k), str) and d[k] for k in
                                             ("package", "repo_role", "git_url", "rev", "subdir", "crate_tree_sha256"))
@@ -1285,6 +1388,7 @@ def load_slice_manifest(path, repo_root=None) -> dict:
         if not isinstance(table, dict):
             raise SystemExit(f"UVH FAIL: {path}: {section} must be an object")
         for field, kind in fields.items():
+            require_product_path(f"{path}: {section}.{field}", table.get(field))
             if field in table and not contained(repo_root, table[field], kind):
                 raise SystemExit(f"UVH FAIL: {path}: {section}.{field} {table[field]!r} must be a repository-relative {kind} "
                                  f"path (no `..`, no symlink) inside the repository")
@@ -1294,6 +1398,15 @@ def load_slice_manifest(path, repo_root=None) -> dict:
         raise SystemExit(f"UVH FAIL: {path}: elf.targets must be a non-empty list of target triples")
     if elf is not None and not isinstance(elf.get("qemu", False), bool):  # "false" / "true" / 1 / null
         raise SystemExit(f"UVH FAIL: {path}: elf.qemu must be true or false (a JSON boolean): {elf['qemu']!r}")
+    command = m.get("tck_command", "")
+    if not isinstance(command, str) or re.search(r"""(?:^|[\s=/'"])verification/+(?:\./+)*diagnostics/+[^\s]*Cargo\.toml""", command):
+        raise SystemExit(f"UVH FAIL: {path}: invalid or diagnostic tck_command")
+    if repo_root and m["profile"] in ("qm-only", "bootstrap-only") and any(k in m for k in _MANIFEST_PATHS):
+        raise SystemExit(f"UVH FAIL: {path}: safety declarations require a safety workspace")
+    if m["profile"] == "dual-workspace" and any(
+            not Path(m[k]["crate_dir"]).is_relative_to("safety-core")
+            for k in _MANIFEST_PATHS if isinstance(m.get(k), dict) and "crate_dir" in m[k]):
+        raise SystemExit(f"UVH FAIL: {path}: dual-workspace safety checks must target safety-core")
     return m
 
 

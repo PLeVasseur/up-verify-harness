@@ -70,7 +70,7 @@ TOKEN = re.compile(
     r"|(?P<lc>//[^\n]*)|(?P<bc>/\*)|(?P<open>[bc]?r#*\"|\")", re.S)
 
 
-def lex_strip(src: str) -> str | None:
+def lex_strip(src: str, literals=None) -> str | None:
     """Blank out comments (nested block comments too), string, byte/C/raw string and char literals.
     None when a block comment, string or raw string is unterminated (`open` can only match there)."""
     out, i = [], 0
@@ -92,6 +92,10 @@ def lex_strip(src: str) -> str | None:
                 return None
             out.append(" ")
             i = j
+        elif literals is not None and (m.group("raw") or m.group("str")):
+            out.append(f'"{len(literals)}"')
+            literals.append(m[0])
+            i = m.end()
         else:
             out.append(" " if m.group("lc") else '""')
             i = m.end()
@@ -173,6 +177,231 @@ def metadata(cargo: str, ws: Path, log: Path, stable, cargo_home=None):
     return json.loads(out[start:out.rfind("}") + 1]), None
 
 
+def load_toml(path):
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def fields(obj):
+    if isinstance(obj, list):
+        for part in obj:
+            yield from fields(part)
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            yield key, val
+            yield from fields(val)
+
+
+def local_path(root, base, value):
+    """Check each component before consuming '..', so escape and re-entry never cancel."""
+    if not isinstance(value, str) or not value or Path(value).is_absolute():
+        return None
+    path = base
+    for part in Path(value).parts:
+        if not path.is_dir():
+            return None
+        path = path.parent if part == ".." else path / part
+        if not path.is_relative_to(root) or path.is_symlink() or not path.exists():
+            return None
+    return path
+
+
+def pinned_git(url, rev):
+    return (isinstance(url, str) and url.startswith(("https://", "ssh://")) and
+            not re.search(r"(?i)/(up-binding-core-rust|up-gateway-rust|up-transport-someip-rust)(?:\.git)?/?(?:[?#].*)?$", url)
+            and isinstance(rev, str) and bool(re.fullmatch("[0-9a-f]{40}", rev)))
+
+
+def lock_source(source):
+    if source is None:
+        return True
+    if source.startswith(("registry+https://", "sparse+https://")):
+        return True
+    match = re.fullmatch(r"git\+([^?]+)\?rev=([0-9a-f]{40})#\2", source)
+    return bool(match and pinned_git(*match.groups()))
+
+
+def audit_lanes(root, profile, role, trusted, rc):
+    base = root / U.DIAGNOSTICS
+    rc.check("diagnostics.no_root_manifest", not any((d / "Cargo.toml").exists() for d in (base, base.parent)))
+    rc.check("diagnostics.bootstrap_only_forbidden", profile != "bootstrap-only" or not base.exists())
+    lanes = {}
+    if not base.exists() or profile == "bootstrap-only":
+        return lanes
+    for index, lane in enumerate(sorted(base.iterdir()), 1):
+        if not rc.check(f"diagnostics.layout.{index}", lane.is_dir(), str(lane)):
+            continue
+        if not rc.check(f"diagnostics.lane_name.{index}", bool(U.LANE_NAME.fullmatch(lane.name)), lane.name):
+            continue
+        prefix = "diagnostics." + lane.name + "."
+        manifest, lock = lane / "Cargo.toml", lane / "Cargo.lock"
+        if not rc.check(prefix + "manifest_present", manifest.is_file()):
+            continue
+        try:
+            doc = load_toml(manifest)
+        except ValueError as exc:
+            rc.check(prefix + "valid_toml", False, str(exc))
+            continue
+        pkg, ws = doc.get("package", {}), doc.get("workspace")
+        name, version = pkg.get("name"), pkg.get("version")
+        if not rc.check(prefix + "package_identity",
+                        isinstance(name, str) and bool(re.fullmatch("[A-Za-z0-9_-]+", name))
+                        and name not in {*trusted, *lanes, "up-core"} and isinstance(version, str) and bool(version),
+                        str(name)):
+            continue
+        rc.check(prefix + "publish_false", pkg.get("publish") is False)
+        rc.check(prefix + "standalone_workspace", ws in ({}, {"resolver": "2"}, {"resolver": "3"})
+                 and "workspace" not in pkg and not any(k == "workspace" and v is True for k, v in fields(doc)))
+        rc.check(prefix + "no_overrides", not {"patch", "replace"}.intersection(doc))
+        rc.check(prefix + "forbid_unsafe_code", lint_level(doc, {}, "rust", "unsafe_code") == "forbid")
+        targets = [v for k, v in fields({k: doc.get(k) for k in ("lib", "bin", "bench", "test", "example")})
+                   if k == "path"]
+        if isinstance(pkg.get("build"), str):
+            targets.append(pkg["build"])
+        rc.check(prefix + "contained_targets", all((p := local_path(lane, lane, v)) and p.is_file() for v in targets))
+        configs = [p for p in lane.rglob("*") if p.name in ("config", "config.toml") and p.parent.name == ".cargo"]
+        try:
+            # A lane may define aliases or offline preferences. No product source/build overrides.
+            safe = all(set(load_toml(p)) <= {"alias", "net", "term"} for p in configs)
+        except ValueError:
+            safe = False
+        rc.check(prefix + "cargo_config_isolated", safe)
+        try:
+            packages = load_toml(lock).get("package", [])
+            local = [(p["name"], p["version"]) for p in packages if "source" not in p]
+        except (OSError, ValueError, KeyError, TypeError):
+            packages, local = [], []
+        if not rc.check(prefix + "separate_lockfile", local.count((name, version)) == 1):
+            continue
+        deps = list(U.dependency_tables(doc))
+        rc.check(prefix + "no_unpinned_git_deps",
+                 all(not {"tag", "branch"}.intersection(d) and
+                     ("git" not in d or pinned_git(d["git"], d.get("rev")) and "path" not in d)
+                     for _, _, d in deps) and all(lock_source(p.get("source")) for p in packages))
+        names = {n for alias, actual, _ in deps for n in (alias, actual)} | {p["name"] for p in packages}
+        if role == "up-rust":
+            bad = sorted(n for n in names if wireish(n))
+            if not rc.check(prefix + "up_rust_no_wire_or_protobuf", not bad, str(bad)):
+                rc.check("up-rust.zero_wire_and_protobuf_crates", False, str(bad))
+        lanes[name] = (lane, doc, local, deps, names)
+    return lanes
+
+
+def path_literal(token):
+    """Decode Rust string escapes once. Raw paths preserve their backslashes."""
+    value = token.split('"', 1)[1].rsplit('"', 1)[0]
+    if token.startswith(("r", "br", "cr")):
+        return value
+    def decode(match):
+        code = match[1]
+        if code.startswith("x"):
+            return chr(int(code[1:], 16))
+        if code.startswith("u{"):
+            return chr(int(code[2:-1].replace("_", ""), 16))
+        if code.startswith("\n"):
+            return ""
+        return {"n": "\n", "r": "\r", "t": "\t", "0": "\0"}.get(code, code)
+    return re.sub(r"\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|\n\s*|.)", decode, value)
+
+
+def source_escapes(path, base):
+    literals = []
+    text = lex_strip(path.read_text(encoding="utf-8"), literals)
+    if text is None:
+        return True
+    for m in re.finditer(r'(?:\bpath\s*=\s*|\binclude(?:_str|_bytes)?\s*!\s*[(\[{]\s*)"(\d+)"', text):
+        value = path_literal(literals[int(m[1])])
+        # Inline modules can change the base of #[path] and cfg_attr(path).
+        # Reject the reserved component pair independently of the base, even
+        # for disabled features. Includes also retain file-relative resolution.
+        parts = Path(os.path.normpath(value.replace("\\", "/"))).parts
+        if any(parts[i:i+2] == U.DIAGNOSTICS.parts for i in range(len(parts) - 1)):
+            return True
+        if (path.parent / value).resolve().is_relative_to(base):
+            return True
+    return False
+
+
+def raw_product(root, manifests, lanes, present, role, rc):
+    """Veto Cargo references before asking metadata to resolve a product workspace."""
+    base = root / U.DIAGNOSTICS
+    membership = {w: {} for w in present}
+    for rel in manifests:
+        w = rel.parts[0]
+        if w not in present:
+            continue
+        path = root / rel
+        doc = load_toml(path)
+        name = doc.get("package", {}).get("name", "workspace")
+        ws = doc.get("workspace", {})
+        patterns = [*ws.get("members", []), *ws.get("default-members", [])]
+        membership[w][rel] = patterns
+        deps = list(U.dependency_tables(doc))
+        names = {n for alias, actual, _ in deps for n in (alias, actual)}
+        if role == "up-rust" and any(map(wireish, names)):
+            rc.check("up-rust.zero_wire_and_protobuf_crates", False, str(names))
+        paths = [v for k, v in fields(doc) if k in ("path", "build", "workspace") and isinstance(v, str)]
+        bad = [v for v in paths if (path.parent / v).resolve().is_relative_to(base)]
+        if names.intersection(lanes) or bad:
+            rc.check(f"{w}.{name}.no_diagnostic_dependency", False, str(bad))
+            rc.check(f"{w}.{name}.direction", False, "product refers to diagnostic package")
+    for w in sorted(present):
+        ws = root / w
+        rc.check(f"{w}.workspace_members_contained", all(
+            (root / rel.parent / pat).resolve().is_relative_to(ws)
+            for rel, patterns in membership[w].items() for pat in patterns),
+            str({str(rel): pats for rel, pats in membership[w].items()}))
+        lock = ws / "Cargo.lock"
+        names = {p["name"] for p in load_toml(lock).get("package", [])} if lock.is_file() else set()
+        rc.check(f"{w}.lockfile_no_diagnostics", not names.intersection(lanes))
+        if role == "up-rust" and any(map(wireish, names)):
+            rc.check("up-rust.zero_wire_and_protobuf_crates", False, str(names))
+        bad = []
+        for cur, dirs, files in os.walk(ws):
+            dirs[:] = [d for d in dirs if d not in (".git", ".lake") and not U.is_cargo_build_dir(Path(cur) / d)]
+            for f in files:
+                p = Path(cur) / f
+                if f.endswith(".rs") and source_escapes(p, base):
+                    bad.append(str(p))
+                if base.is_dir() and p.parent.name == ".cargo" and f in ("config", "config.toml"):
+                    if any(k in ("paths", "patch", "replace", "source", "target-dir") for k, _ in fields(load_toml(p))):
+                        bad.append(str(p))
+        rc.check(f"{w}.no_diagnostic_source_escape", not bad, str(sorted(bad)))
+
+
+def resolved_graph(root, metas, lanes, rc):
+    members = {}
+    for w, meta in metas.items():
+        packages = {p["id"]: p for p in meta["packages"]}
+        ids = set(meta["workspace_members"])
+        nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+        rc.check(f"{w}.resolved_ids", ids <= nodes.keys() and nodes.keys() == packages.keys()
+                 and all(set(n["dependencies"]) <= nodes.keys() for n in nodes.values()))
+        for pid, pkg in packages.items():
+            path = Path(pkg["manifest_path"]).resolve()
+            paths = [path, *(Path(t["src_path"]).resolve() for t in pkg["targets"])]
+            if pid in ids:
+                members[path.parent] = (pkg["name"], pkg["version"])
+                rc.check(f"{w}.{pkg['name']}.member_contained_in_workspace",
+                         all(p.is_relative_to(root / w) for p in paths), str(path))
+            if pkg["name"] in lanes or any(p.is_relative_to(root / U.DIAGNOSTICS) for p in paths) or any(
+                    d["name"] in lanes or d.get("path") and Path(d["path"]).resolve().is_relative_to(root / U.DIAGNOSTICS)
+                    for d in pkg["dependencies"]):
+                rc.check(f"{w}.no_diagnostic_package_in_graph", False, str(path))
+            if pkg["source"] is None and pid not in ids:
+                rc.check(f"{w}.{pkg['name']}.local_package", all(p.is_relative_to(root) for p in paths), str(path))
+    for name, (lane, doc, local, deps, names) in lanes.items():
+        prefix = f"diagnostics.{lane.name}."
+        rc.check(prefix + "distinct_from_members", name not in {n for n, _ in members.values()}, name)
+        rc.check(prefix + "lockfile_isolation", set(local) <= set(members.values()) | {(name, doc["package"]["version"])}
+                 and not (names - {name}).intersection(lanes))
+        for index, (alias, actual, spec) in enumerate(deps, 1):
+            ok = alias not in lanes and actual not in lanes
+            if "path" in spec:
+                dest = local_path(root, lane, spec["path"])
+                ok = ok and dest in members and members[dest][0] == actual
+            rc.check(prefix + f"one_way_subject_deps.{index}", ok, f"{alias} -> {actual}: {spec.get('path')}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--repo-root", required=True)
@@ -187,6 +416,8 @@ def main() -> int:
     if a.repo_role is not None:
         U.registry_repo(U.load_registry(), a.repo_role)  # unknown role, or STOP-1 for a parked one
     root = U.checked_path(a.repo_root)
+    U.require_workspace_layout(root)
+    U.require_diagnostics_preflight(root)
     log = Path(a.log) if a.log else None
     trusted = {}
     for t in a.trusted_dep:
@@ -197,6 +428,7 @@ def main() -> int:
         trusted[name] = f"git+{url}?rev={rev}#{rev}"
     rc = U.Receipt("check-workspace-boundary", a.receipt, repo_root=str(root), profile=a.profile,
                    repo_role=a.repo_role, repo_tree_sha256=U.snapshot_sha256(root), trusted_deps=trusted)
+    rc.data.update(production_projection_sha256=U.production_projection_sha256(root), diagnostics=[], workspaces=[])
     required, optional = PROFILE_WS[a.profile]
     present = {w for w in WORKSPACES if (root / w / "Cargo.toml").is_file()}
     rc.check("profile.required_workspaces", required <= present,
@@ -204,7 +436,14 @@ def main() -> int:
     rc.check("profile.no_foreign_workspaces", present <= required | optional,
              f"profile {a.profile} forbids {sorted(present - required - optional)}")
     manifests = cargo_manifests(root)
-    stray = [m.as_posix() for m in manifests if m.parts[0] not in present or len(m.parts) == 1]
+    try:
+        lanes = audit_lanes(root, a.profile, a.repo_role, trusted, rc)
+        raw_product(root, manifests, lanes, present, a.repo_role, rc)
+    except (OSError, TypeError, KeyError, ValueError, AttributeError) as exc:
+        rc.check("layout.valid_toml", False, str(exc))
+        return rc.finish(required_checks=["profile.required_workspaces"])
+    allowed = {U.DIAGNOSTICS / lane.name / "Cargo.toml" for lane, *_ in lanes.values()}
+    stray = [m.as_posix() for m in manifests if m not in allowed and (m.parts[0] not in present or len(m.parts) == 1)]
     rc.check("layout.no_undeclared_cargo_manifests", not stray,
              f"Cargo manifests outside the declared workspaces (incl. any top-level workspace): {stray}")
     configs = sorted(set(cargo_configs(root)))
@@ -213,6 +452,9 @@ def main() -> int:
              f"prefer it to the harness's CARGO_HOME: {configs}")
     checks = ["profile.required_workspaces", "profile.no_foreign_workspaces",
               "layout.no_undeclared_cargo_manifests", "layout.no_cargo_config_override"]
+    if any(k.endswith((".no_diagnostic_dependency", ".no_diagnostic_source_escape", ".workspace_members_contained"))
+           or k.startswith("diagnostics.") for k in rc.failed):
+        return rc.finish(required_checks=checks)
     if a.profile == "bootstrap-only" or not present:
         for cid in ("edition", "dependencies", "unsafe_policy"):
             rc.not_applicable(cid, "bootstrap-only: no Cargo workspace exists")
@@ -249,6 +491,11 @@ def main() -> int:
                 {"lib", "rlib", "proc-macro", "dylib", "cdylib", "staticlib"})
         metas[w] = meta
 
+    resolved_graph(root, metas, lanes, rc)
+    if lanes:
+        rc.check("diagnostics.resolved_workspaces", set(metas) == present)
+        rc.data["diagnostics"] = sorted([U.lane_record(root, lane, doc) for lane, doc, *_ in lanes.values()],
+                                        key=lambda r: r["lane"])
     up_core_ids, all_names, declared = set(), {}, {}
     for w, meta in metas.items():
         ws = (root / w).resolve()
