@@ -31,7 +31,7 @@
 # config of the staged safety dependencies lives in a separate CARGO_HOME outside that copy, used for
 # safety-core/ and safety-bindings/ only, so the copy stays byte-identical and qm/ never sees it. The
 # same source replacement is passed to safety builds with --config (after clippy and miri).
-# Charon invokes its own Cargo without this option, and fmt does not build dependencies.
+# Charon inherits the same private CARGO_HOME, including its vendor directory.
 # Exit 75 (EX_TEMPFAIL): not started, because this host has no room for the run now; retry later.
 set -euo pipefail
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -204,7 +204,7 @@ run_stage() {
   else record "$name" PASS "$(tail -1 "$SD/$name.log")"; fi
 }
 # reap <path>...: delete scratch that no later stage reads, as soon as its own stage has been recorded. The
-# sources in $R, $SCRATCH/vendor and $OUT/stages are inputs of the binding and stay; so does
+# sources in $R, $SCRATCH/safety-cargo/vendor and $OUT/stages are inputs of the binding and stay; so does
 # qm/target. The tools never delete their own --work.
 reap() { rm -rf -- "$@"; }
 # Line tables of dev and test builds are dead weight here. Only these builds get this variable: Miri, the
@@ -253,13 +253,13 @@ if [[ $NDEPS -gt 0 ]]; then
   else
     mkdir "$SCRATCH/safety-cargo"
     run_stage offline_deps python3 -IB "$BIN/stage_offline_deps.py" stage --slice-manifest "$M" --repo-root "$REPO" \
-      --deps-root "$DEPS" --vendor-dir "$SCRATCH/vendor" --cargo-home "$SCRATCH/safety-cargo" --record "$SD/offline_deps.json"
+      --deps-root "$DEPS" --vendor-dir "$SCRATCH/safety-cargo/vendor" --cargo-home "$SCRATCH/safety-cargo" --record "$SD/offline_deps.json"
     # The oracle and ELF builds compile the verified vendor copies (declared order) and link them with
     # --extern; only a successfully staged vendor directory is ever passed.
     if [[ $(tail -1 "$STAGES" | cut -f1,2) == $'offline_deps\tPASS' ]]; then
-      out=$(dep_args "$SCRATCH/vendor") || die "cannot build the --dep arguments from $MANIFEST"
+      out=$(dep_args "$SCRATCH/safety-cargo/vendor") || die "cannot build the --dep arguments from $MANIFEST"
       mapfile -t DEPARGS <<< "$out"
-      VENDOR=$SCRATCH/vendor
+      VENDOR=$SCRATCH/safety-cargo/vendor
       # The staging record holds each dep's post-checksum staged_tree_sha256; its own digest is
       # captured now, before any consumer runs, so the binding judges against the staged bytes.
       STAGED_RECORD=$SD/offline_deps.json
@@ -268,6 +268,11 @@ if [[ $NDEPS -gt 0 ]]; then
     fi
   fi
 fi
+# Keep the failure receipt but do not resolve or build anything without staged inputs.
+if [[ $NDEPS -gt 0 && -z $VENDOR ]]; then
+  record workspace_boundary MISSING "offline dependency staging failed"
+  PROJ_SNAP="" BOUNDARY_SHA="" WSS=() BINDING_SLICE=0 BINARY=0
+else
 run_stage workspace_boundary python3 -IB "$BIN/check-workspace-boundary" --repo-root "$R" --profile "$PROFILE" \
   --repo-role "$ROLE" "${TRUSTED[@]}" ${VENDOR:+--safety-cargo-home "$SCRATCH/safety-cargo"} --receipt "$SD/workspace_boundary.json"
 
@@ -423,7 +428,14 @@ BINDING_NA="audited-binding slice targets safety-bindings; safety-core is proved
 LOCKS=(); for ws in "${WSS[@]}"; do LOCKS+=(--cargo-lock "$R/$ws/Cargo.lock"); done
 PKGMODE=(); [[ $COPY == 0 ]] || PKGMODE=(--copy-packages)
 if [[ -n $(mf proofs) && -n $SPEC && -n $TC ]]; then
+  if [[ -n $VENDOR ]]; then
+    python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
+problems = U.dep_digest_binding(*sys.argv[2:4], {}, *sys.argv[4:], required_consumers=())
+if problems: sys.exit(str(problems))' "$BIN" "$M" "$VENDOR" "$STAGED_RECORD" "$STAGED_SHA" \
+      || preflight_error "unverified proof vendor"
+  fi
   run_stage proofs python3 -IB "$BIN/check-proofs" --crate-dir "$R/$(mf proofs.crate_dir)" \
+    "${DEPARGS[@]}" ${VENDOR:+--safety-cargo-home "$SCRATCH/safety-cargo"} \
     --proofs-dir "$R/$(mf proofs.proofs_dir)" --namespace "$(mf proofs.namespace)" \
     --generated-dir "$(mf proofs.generated_dir)" --release-root "$(mf proofs.release_root)" \
     --obligations "$R/$(mf proofs.obligations)" --spec-checkout "$SPEC" --aeneas-dir "$TC/tc/aeneas" \
@@ -466,6 +478,7 @@ sys.exit(U.tck_summary(open(sys.argv[2],encoding="utf-8").read()) is None)' "$BI
 elif [[ $PROFILE == qm-only || $PROFILE == dual-workspace ]]; then
   record tck MISSING "profile $PROFILE requires the fail-closed Gherkin TCK command (tck_command)"
 else record tck NOT_APPLICABLE "profile $PROFILE exposes no qm API for the Gherkin TCK"; fi
+fi  # dependency staging succeeded or no dependencies declared
 
 # What is still in the scratch tree when the binding starts: evidence that the dead build trees are gone.
 ( cd "$SCRATCH" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort ) > "$SD/scratch_at_binding.txt"
@@ -542,7 +555,7 @@ if "proofs" in rec:
     locks = [{"path": str((root / ws / "Cargo.lock").resolve()), "sha256": U.sha256_file(root / ws / "Cargo.lock")} for ws in wss]
     if rec["proofs"]["inputs"].get("cargo_locks") != locks:
         rprobs.append(f"proofs: audited Cargo.lock files {rec['proofs']['inputs'].get('cargo_locks')} != {locks}")
-consumers = tuple(k for k in ("oracle", "target_elf") if status.get(k) == "PASS")
+consumers = tuple(k for k in ("proofs", "oracle", "target_elf") if status.get(k) == "PASS")
 wb, rec = rec.get("workspace_boundary"), {k: r for k, r in rec.items() if k in ("proofs", "oracle", "target_elf")}
 dirs = {m[k]["crate_dir"] for k in ("proofs", "oracle", "elf") if isinstance(m.get(k), dict) and "crate_dir" in m[k]}
 probs = list(rprobs)
@@ -565,7 +578,7 @@ except (OSError, ValueError, KeyError, TypeError):
     staged = []
 print(f"DEPS_BINDING {'FAIL' if dprobs else 'PASS'} {ndeps} trusted dep(s); staging record sha256={sys.argv[6] or None} "
       f"post-checksum staged digests={[(d.get('package'), d.get('rev'), d.get('staged_tree_sha256')) for d in staged]}; "
-      f"oracle/target_elf deps (ordered) = {[(k, rec[k]['inputs'].get('deps')) for k in ('oracle', 'target_elf') if k in rec]}")
+      f"proofs/oracle/target_elf deps (ordered) = {[(k, rec[k]['inputs'].get('deps')) for k in ('proofs', 'oracle', 'target_elf') if k in rec]}")
 print(f"BINDING {'FAIL' if probs else 'PASS'} profile={profile} workspace_boundary={'bound' if wb else 'unbound'} receipts={sorted(rec)} crates={crates} spec_pins={pins}; " + "; ".join(probs))
 sys.exit(1 if probs else 0)
 PY

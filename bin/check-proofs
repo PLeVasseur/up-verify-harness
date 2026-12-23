@@ -302,6 +302,77 @@ def a03(rc, locks: list[Path], manifest: Path, own_lock: Path):
              lake_git_producers={str(k): sorted(v) for k, v in lake.items()})
 
 
+def proof_cargo(home, deps, cwd, env, log):
+    """Resolve offline against the exact safety sources that the other tools compile."""
+    import tomllib
+    if bool(deps) != bool(home):
+        raise ValueError("safety Cargo home and dependencies must be supplied together")
+    config_sha, sources = None, {}
+    if home:
+        home = U.checked_path(home)
+        config = home / "config.toml"
+        if config.is_symlink() or (home / "config").exists():
+            raise ValueError("unexpected safety config override")
+        config_sha = U.sha256_file(config)
+        doc = tomllib.loads(config.read_text(encoding="utf-8"))
+        tables = doc["source"].copy()
+        if set(doc) != {"source"} or tables.pop("trusted-local-vendor") != {"directory": str(home / "vendor")}:
+            raise ValueError("unexpected vendor location")
+        for key, value in tables.items():
+            url, rev = value["git"], value["rev"]
+            if (key != f"git+{url}?rev={rev}" or not U._GITHUB_FORK.fullmatch(url)
+                    or not re.fullmatch("[0-9a-f]{40}", rev) or value !=
+                    {"git": url, "rev": rev, "replace-with": "trusted-local-vendor"}):
+                raise ValueError(f"unverified replacement: {key}")
+            sources[key + "#" + rev] = value
+        env["CARGO_HOME"] = str(home)
+    code, text = U.run(["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
+                       cwd=cwd, env=env, log=log)
+    if code:
+        raise ValueError("locked offline metadata: " + text[-500:])
+    data = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    used = {}
+    for package in data["packages"]:
+        if package["id"] in data["workspace_members"]:
+            continue
+        name, source = package["name"], package["source"]
+        if source not in sources or name in used:
+            raise ValueError(f"unexpected resolved package {name} {source}")
+        src = home / "vendor" / name / "src/lib.rs"
+        libs = [t["src_path"] for t in package["targets"] if {"lib", "rlib"}.intersection(t["kind"])]
+        if libs != [str(src)] or (name.replace("-", "_"), src) not in deps:
+            raise ValueError(f"unverified library path {name}: {libs}")
+        used[name] = source
+    if len(used) != len(deps) or set(used.values()) != set(sources):
+        raise ValueError(f"resolved vendor graph differs from declaration: {used}")
+    return config_sha, used
+
+
+def legacy_positions(generated, committed, sources, deps):
+    """Only the reviewed PB r3 documentation locations can differ in generated proofs."""
+    rev = "03f07bf4cdacd5a975f905cde359d2ad9587d893"
+    if not generated or sources != {"up-core": f"git+https://github.com/PLeVasseur/up-rust?rev={rev}#{rev}"}:
+        return []
+    src = deps[0][1].parent.parent
+    if U.tree_sha256(src, skip=(".cargo-checksum.json",)) != "b6b0e31b4240266ed0dc8712dcafd245e9c998898886bf30423e54776f2cfa76":
+        return []
+    old = b"/cargo/git/checkouts/up-rust-b8c7e7bac977c57e/03f07bf/safety-core/crates/up-core/"
+    new = b"/cargo/vendor/up-core/"
+    a, b = generated.splitlines(True), committed.splitlines(True)
+    if len(a) != len(b):
+        return []
+    positions = []
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x == y:
+            continue
+        if (not i or not a[i-1].startswith(b"/-- [up_core::") or b"-/" in a[i-1] or
+                not re.fullmatch(rb"    Source: '/cargo/vendor/up-core/src/(?:\w+/)*\w+\.rs', lines \d+:\d+-\d+:\d+\n", x)
+                or y != x.replace(new, old)):
+            return []
+        positions.append(i + 1)
+    return positions
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(allow_abbrev=False)
     for opt in ("--crate-dir", "--proofs-dir", "--namespace", "--generated-dir", "--release-root", "--obligations",
@@ -311,6 +382,8 @@ def main() -> int:
     ap.add_argument("--lean-packages", help="prebuilt .lake/packages (mathlib, ...)")
     ap.add_argument("--copy-packages", action="store_true",
                     help="copy the Lean packages into --work (about 8 GiB) instead of reading them from a read-only store")
+    ap.add_argument("--safety-cargo-home")
+    ap.add_argument("--dep", action="append", default=[])
     ap.add_argument("--cargo-lock", action="append", default=[])
     ap.add_argument("--receipt")
     ap.add_argument("--only", default="", help="comma list of stages (a03, a02...) for focused negative controls")
@@ -338,7 +411,7 @@ def main() -> int:
                    only=sorted(only) or None,
                    cargo_locks=[{"path": str(x.resolve()), "sha256": U.sha256_file(x) if x.is_file() else None} for x in locks])
     required = ("a01.generated_dir_single_identifier a03.cargo_lake_producer_lockstep a02.spec_checkout_pinned_clean "
-                "a02.staged_spec_blob_identity charon.extract toolchain.charon_pin llbc.no_errors llbc.local_transparent "
+                "a02.staged_spec_blob_identity charon.offline_metadata charon.lock_and_vendor_unchanged charon.extract toolchain.charon_pin llbc.no_errors llbc.local_transparent "
                 "llbc.rec_groups_audited charon.pretty_print llbc.drop_free llbc.tier3_guard aeneas.impl_namespace_translation "
                 "aeneas.generated_identity_impl_namespace lean.hand_written_hygiene lean.no_slice_package_overrides "
                 "toolchain.lean_pin a02.lake_cannot_redirect_upprotocol lake.build_wfail a03.lake_manifest_used_unchanged "
@@ -361,6 +434,8 @@ def main() -> int:
     nightly = rustup_home / "toolchains" / "nightly-2026-11-25-x86_64-unknown-linux-gnu" / "bin"
     log = work / "check-proofs.log"
     crate = U.crate_name(crate_dir)
+    deps = U.parse_deps(a.dep, crate)
+    rc.data["inputs"].update(deps=U.dep_records(deps), cargo_config_sha256=None)
     rc.data["toolchain"] = {k: U.tool_record(v) for k, v in (("charon", charon), ("aeneas", aeneas)) if v}
 
     if want("a03"):
@@ -377,8 +452,26 @@ def main() -> int:
         ws = crate_dir.parent.parent
         shutil.copytree(ws, work / "ws", ignore=U.ignore_cargo_build_dirs("*.llbc"))
         cwd = work / "ws" / crate_dir.relative_to(ws)
-        env = U.base_env(PATH=f"{nightly}:{U.base_env()['PATH']}", CARGO_TARGET_DIR=work / "target")
+        env = U.base_env(PATH=f"{nightly}:{U.base_env()['PATH']}", CARGO_TARGET_DIR=work / "target",
+                         CARGO_NET_OFFLINE="true", CARGO_HOME=work / "empty-cargo-home")
+        sources, lock = {}, ws / "Cargo.lock"
+        if not only or deps or a.safety_cargo_home:
+            try:
+                before = U.sha256_file(lock)
+                config_sha, sources = proof_cargo(a.safety_cargo_home, deps, cwd, env, log)
+                rc.data["inputs"].update(cargo_config_sha256=config_sha, resolved_vendor=sources)
+                rc.check("charon.offline_metadata", U.sha256_file(work / "ws/Cargo.lock") == before, str(sources))
+            except (ValueError, KeyError, OSError, TypeError) as exc:
+                rc.check("charon.offline_metadata", False, str(exc))
+                return rc.finish(partial=bool(only), required_checks=required)
+            if "charon.offline_metadata" in rc.failed:
+                return rc.finish(partial=bool(only), required_checks=required)
         r, out = U.run([charon, "cargo", "--preset=aeneas"], cwd=cwd, env=env, log=log)
+        if not only or deps or a.safety_cargo_home:
+            rc.check("charon.lock_and_vendor_unchanged",
+                     U.sha256_file(lock) == U.sha256_file(work / "ws/Cargo.lock") == before
+                     and U.dep_records(deps) == rc.data["inputs"]["deps"]
+                     and (not deps or U.sha256_file(Path(a.safety_cargo_home) / "config.toml") == config_sha))
         llbc = cwd / f"{crate}.llbc"
         if rc.check("charon.extract", r == 0 and llbc.is_file(), out.strip()[-300:] if r else str(llbc)):
             prc, pretty = U.run([charon, "pretty-print", llbc], env=env)
@@ -396,7 +489,12 @@ def main() -> int:
                     c = com.read_bytes() if com.is_file() else b""
                     if c.startswith(b"-- SPDX-License-Identifier"):
                         c = c.split(b"\n", 1)[1]
-                    if g != c:
+                    positions = legacy_positions(g, c, sources, deps) if g != c else []
+                    if label == "impl_namespace":
+                        rc.data.setdefault("generated_files", {})[f] = {
+                            "generated": U.sha256_bytes(g) if g else None, "committed": U.sha256_bytes(c),
+                            "legacy_source_lines": positions}
+                    if g != c and not positions:
                         diffs.append(f"{f}.lean differs ({len((g or b'').splitlines())} vs {len(c.splitlines())} lines)")
                 warn = re.findall(r"\b(?:Warning|Error)\b.*", out)
                 if label == "impl_namespace":

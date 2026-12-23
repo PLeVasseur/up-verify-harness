@@ -1518,6 +1518,15 @@ def dep_digest_binding(manifest, vendor, receipts: dict, staged=None, staged_sha
         if [r.get("package") for r in rdeps] != [d["package"] for d in deps]:
             return [f"staging record packages {[r.get('package') for r in rdeps]} != declared order "
                     f"{[d['package'] for d in deps]}"]
+        if Path(vendor).name == "vendor":
+            config = Path(vendor).parent / "config.toml"
+            if not config.is_file() or config.is_symlink() or sha256_file(config) != rec.get("cargo_config_sha256"):
+                probs.append("staged safety Cargo config changed")
+        if "proofs" in receipts:
+            proof = receipts["proofs"].get("inputs", {})
+            used = {d["package"]: f"git+{d['git_url']}?rev={d['rev']}#{d['rev']}" for d in deps}
+            if proof.get("cargo_config_sha256") != rec.get("cargo_config_sha256") or proof.get("resolved_vendor") != used:
+                probs.append("proofs: unbound safety Cargo config or resolved vendor sources")
         for d, r in zip(deps, rdeps):
             path = (Path(vendor) / d["package"]).resolve()
             if r.get("rev") != d["rev"] or r.get("crate_tree_sha256") != d["crate_tree_sha256"] or r.get("path") != str(path):
@@ -1537,7 +1546,7 @@ def dep_digest_binding(manifest, vendor, receipts: dict, staged=None, staged_sha
             want.append({"crate": d["package"].replace("-", "_"), "src": str(path / "src" / "lib.rs"),
                          "path": str(path), "crate_tree_sha256": staged_digest})
         probs += [f"{k}: no receipt, so the deps it compiled are not bound" for k in required_consumers if k not in receipts]
-    for k in ("oracle", "target_elf"):
+    for k in ("proofs", "oracle", "target_elf"):
         if k not in receipts:
             continue
         inputs = receipts[k].get("inputs") if isinstance(receipts[k], dict) else None

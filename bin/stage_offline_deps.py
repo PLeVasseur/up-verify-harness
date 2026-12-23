@@ -186,7 +186,7 @@ def cmd_lockfile_helper(args) -> int:
             require(src.is_dir(), f"missing {src}")
             rules.append(f'[url "file://{src}"]\n\tinsteadOf = {url}\n')
         (home / ".gitconfig").write_text("".join(rules), encoding="utf-8")
-        # Copy the whole repository root so sibling path dependencies (shell -> safety-core) resolve.
+        # Copy the whole repository root so sibling path dependencies (qm -> safety-core) resolve.
         repo_copy = t / "repo"
         shutil.copytree(ws.parent, repo_copy, symlinks=False,
                         ignore=LIB["ignore_cargo_build_dirs"](".git", ".lake", "Cargo.lock"))
