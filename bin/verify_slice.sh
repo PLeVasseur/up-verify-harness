@@ -130,6 +130,17 @@ print(json.dumps(dict(receipt, reason=sys.argv[2])))' "$RECEIPT" "$1" > "$CAND"
   publish "$CAND"
   die "$1"
 }
+if ! reason=$(python3 -IB - "$BIN" "$REPO" "$MANIFEST" 2>&1 <<'PYCHECK'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+root = Path(sys.argv[2])
+U.require_workspace_layout(root)
+U.require_diagnostics_preflight(root)
+U.require_product_path("slice manifest", sys.argv[3])
+PYCHECK
+); then preflight_error "$reason"; fi
 if [[ -n $TC ]]; then
   TC=$(python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
 p = U.checked_path(sys.argv[2])
@@ -259,6 +270,35 @@ if [[ $NDEPS -gt 0 ]]; then
 fi
 run_stage workspace_boundary python3 -IB "$BIN/check-workspace-boundary" --repo-root "$R" --profile "$PROFILE" \
   --repo-role "$ROLE" "${TRUSTED[@]}" ${VENDOR:+--safety-cargo-home "$SCRATCH/safety-cargo"} --receipt "$SD/workspace_boundary.json"
+
+# The boundary sees the full snapshot. The only permitted projection removes the lane container.
+if ! PROJ_SNAP=$(python3 -IB - "$BIN" "$REPO" "$R" "$SNAP" "$PROFILE" "$ROLE" "$SD/workspace_boundary.json" <<'PYPROJECT'
+import shutil, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+source, root = map(Path, sys.argv[2:4])
+snap, profile, role = sys.argv[4:7]
+boundary = U.load_json(sys.argv[7])
+base = root / U.DIAGNOSTICS
+projection = U.production_projection_sha256(source)
+if (boundary.get("tool") != "check-workspace-boundary" or boundary.get("schema") != "up-verify-harness-receipt-v2"
+        or boundary.get("harness_sha256") != U.harness_digest() or boundary.get("diagnostic_only")
+        or boundary.get("production_projection_sha256") != projection
+        or boundary.get("inputs", {}).get("repo_tree_sha256") != snap
+        or boundary["inputs"].get("profile") != profile or boundary["inputs"].get("repo_role") != role
+        or U.snapshot_sha256(source) != snap or U.snapshot_sha256(root) != snap):
+    sys.exit("inconsistent workspace boundary or snapshot")
+if base.exists():
+    if boundary.get("verdict") != "PASS" or boundary.get("diagnostics") != U.lane_inventory(source):
+        sys.exit("diagnostic boundary failure in workspace_boundary")
+    shutil.rmtree(base)
+if U.snapshot_sha256(root) != projection:
+    sys.exit("incorrect production projection")
+print(projection)
+PYPROJECT
+); then preflight_error "diagnostic boundary failure in workspace_boundary; native stages aborted"; fi
+BOUNDARY_SHA=$(sha256sum < "$SD/workspace_boundary.json" | cut -d' ' -f1)
 
 # 3. native Rust checks per workspace
 # Miri never uses the shared, mutable $HOME/.cache/miri: a concurrent run with other flags would wipe it.
@@ -433,14 +473,15 @@ else record tck NOT_APPLICABLE "profile $PROFILE exposes no qm API for the Gherk
 # snapshot; one crate and one pinned spec across proofs / oracle / ELF; the audited Cargo.lock files are
 # this repository's; and the trusted deps that oracle and ELF compiled are exactly the staged copies
 run_stage binding python3 -IB - "$SD" "$BIN" "$M" "$VENDOR" "$STAGED_RECORD" "$STAGED_SHA" \
-  "$STAGES" "$R" "$SNAP" "$PROFILE" "${WSS[*]:-}" "$MSG_SHA" "$MSG_RECEIPT" <<'PY'
+  "$STAGES" "$R" "$SNAP" "$PROFILE" "${WSS[*]:-}" "$PROJ_SNAP" "$REPO" "$MSG_SHA" "$MSG_RECEIPT" "$BOUNDARY_SHA" <<'PY'
 import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[2])
 import uvh_common as U
 sd, m = Path(sys.argv[1]), U.load_json(sys.argv[3])
 root, snap, profile, wss = Path(sys.argv[8]), sys.argv[9], sys.argv[10], sys.argv[11].split()
-msg_sha, msg_receipt = sys.argv[12:14]
+projection, source, msg_sha, msg_receipt, boundary_sha = sys.argv[12:]
+source = Path(source)
 status = {}
 for line in open(sys.argv[7], encoding="utf-8"):
     row = line.rstrip("\n").split("\t")
@@ -449,6 +490,10 @@ for line in open(sys.argv[7], encoding="utf-8"):
 TOOLS = {"workspace_boundary": "check-workspace-boundary", "proofs": "check-proofs", "oracle": "check-oracle",
          "target_elf": "check-target-elf", "git_guard": "check-git-guard", "git_message": "check-git-guard"}
 rec, rprobs = {}, []
+if (root / U.DIAGNOSTICS).exists() or U.snapshot_sha256(root) != projection:
+    rprobs.append("binding: changed or unstripped production projection")
+if U.snapshot_sha256(source) != snap or U.production_projection_sha256(source) != projection:
+    rprobs.append("binding: original or projection digest mismatch")
 if msg_sha and status.get("git_message") != "PASS":
     rprobs.append("git_message: required message was not checked")
 for k, tool in TOOLS.items():  # FAIL / MISSING / NOT_APPLICABLE rows are judged by the required-stage table
@@ -466,9 +511,22 @@ for k, tool in TOOLS.items():  # FAIL / MISSING / NOT_APPLICABLE rows are judged
                                       and isinstance(r.get("checks"), list)))):
         rprobs.append(f"{k}: not a PASS receipt of {tool} from this harness")
         continue
+    if tool != "check-git-guard":
+        ids = [row.get("id") for row in r["checks"] if isinstance(row, dict)]
+        if (not ids or len(ids) != len(r["checks"]) or not all(isinstance(i, str) and i.strip() for i in ids)
+                or len(ids) != len(set(ids))):
+            rprobs.append(f"{k}: missing, malformed or duplicate check id")
+            continue
     if k == "git_message" and (r.get("summary") != "messages=1 receipts=0" or not msg_sha
                                or U.sha256_file(sd / "git_message.json") != msg_receipt):
         rprobs.append("git_message: message guard summary or digest mismatch")
+    if k == "workspace_boundary":
+        inputs = r["inputs"]
+        if (r.get("production_projection_sha256") != projection or r.get("diagnostics") != U.lane_inventory(source)
+                or inputs.get("profile") != profile or inputs.get("repo_role") != m["repo_role"]
+                or r.get("workspaces") != sorted(wss) or any(c["id"].startswith("shell.") for c in r["checks"])
+                or boundary_sha != U.sha256_file(sd / f"{k}.json")):
+            rprobs.append("workspace_boundary: snapshot layout, inventory, projection or receipt mismatch")
     rec[k] = r
 if status.get("workspace_boundary") != "PASS":
     rprobs.append("workspace_boundary: no PASS row")
@@ -518,14 +576,14 @@ SRC_AFTER=$(digest "$REPO")
 # 8. receipt: required-stage table per profile; published only after it is complete and NO-GO-checked
 CAND=$(new_receipt)
 python3 -IB - "$STAGES" "$CAND" "$M" "$SNAP" "$BIN" "$PROFILE" "$STAGED" "$NDEPS" "${WSS[*]:-}" "$ROLE" \
-  "$BINDING_SLICE" "$BINARY" "$MSG_SHA" <<'PY'
+  "$BINDING_SLICE" "$PROJ_SNAP" "$BINARY" "$MSG_SHA" <<'PY'
 import json, sys
 sys.path.insert(0, sys.argv[5])
 import uvh_common as U
 stages = [dict(zip(("stage", "status", "detail"), l.rstrip("\n").split("\t", 2))) for l in open(sys.argv[1]) if l.strip()]
 profile, staged, ndeps, wss = sys.argv[6], sys.argv[7] == "1", int(sys.argv[8]), sys.argv[9].split()
 role, binding_slice = sys.argv[10], sys.argv[11] == "1"
-binary, msg_sha = sys.argv[12] == "1", sys.argv[13]
+projection, binary, msg_sha = sys.argv[12], sys.argv[13] == "1", sys.argv[14]
 last = {}
 for s in stages:  # a later record of the same stage (e.g. the TCK scenario count) overrides
     last[s["stage"]] = s if s["status"] != "PASS" or s["stage"] not in last else last[s["stage"]]
@@ -536,8 +594,9 @@ if msg_sha:
 if last.get("miri_sysroot", {}).get("status") == "PASS":
     need.append("miri_sysroot_unwritten")
 na_ok = {"git_guard"} if staged else set()
+need.append("binding")
 if profile != "bootstrap-only":
-    need += ["proofs", "oracle", "target_elf", "tck", "binding"]
+    need += ["proofs", "oracle", "target_elf", "tck"]
     for ws in wss:
         need += [f"{ws}.{x}" for x in ("fmt", "clippy", "test", "doctest", "doctest_count", "msrv_1_88")]
         need += [f"{ws}.miri.{t}" for t in MIRI]
@@ -565,7 +624,8 @@ host = ok and profile != "bootstrap-only"
 verdict = "PASS" if host else ("SETUP_ONLY_PASS" if ok else "FAIL")
 d = {"schema": "up-verify-harness-slice-receipt-v3", "profile": profile, "repo_role": role,
      "message_sha256": msg_sha or None, "input_mode": "staged-tree" if staged else "git-checkout", "manifest_sha256": U.sha256_file(sys.argv[3]),
-     "repo_tree_sha256": sys.argv[4], "harness_sha256": U.harness_digest(), "required_stages": need,
+     "repo_tree_sha256": sys.argv[4], "production_projection_sha256": projection,
+     "harness_sha256": U.harness_digest(), "required_stages": need,
      "stages": list(last.values()), "problems": problems, "failed_or_missing": [p.split(":")[0] for p in problems],
      "verdict": verdict, "HOST_VERIFICATION_PASS": host, "PRODUCT_QUALIFICATION_PASS": False,
      "readiness": dict(U.READINESS),
