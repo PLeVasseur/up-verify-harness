@@ -2018,6 +2018,35 @@ def count_passed(text: str) -> int:
     return total
 
 
+def validate_miri_output(log_path, setup_bytes: int) -> tuple[bool, int, str]:
+    """Validate one completed Miri target log: readable regular file, grep UB/leak exit 1, positive counted tests."""
+    p = Path(log_path)
+    if p.is_symlink() or not p.is_file():
+        return False, 0, "Miri log missing or symlink"
+    try:
+        raw = p.read_bytes()
+    except OSError as exc:
+        return False, 0, f"Miri log unreadable: {exc}"
+    if not isinstance(setup_bytes, int) or setup_bytes < 0 or setup_bytes > len(raw):
+        return False, 0, f"invalid Miri setup byte offset {setup_bytes}"
+    try:
+        gres = subprocess.run(["grep", "-qiE", "Undefined Behavior|memory leak", str(p)],
+                              stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    except OSError as exc:
+        return False, 0, f"Miri UB/leak grep failed: {exc}"
+    if gres.returncode == 0:
+        return False, 0, "Miri log contains Undefined Behavior or memory leak"
+    if gres.returncode != 1:
+        return False, 0, f"Miri UB/leak scan error (grep exit={gres.returncode})"
+    full_text = raw.decode("utf-8", errors="replace")
+    test_text = raw[setup_bytes:].decode("utf-8", errors="replace")
+    n_full = count_passed(full_text)
+    n_test = count_passed(test_text)
+    if n_test <= 0 or n_test != n_full:
+        return False, 0, f"invalid Miri test count (test={n_test}, full={n_full})"
+    return True, n_test, f"{n_test} tests passed (counted)"
+
+
 def toolchain_pins() -> dict:
     return load_json(HARNESS / "registry" / "TOOLCHAIN_PINS.json")
 

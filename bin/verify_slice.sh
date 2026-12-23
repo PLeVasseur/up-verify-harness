@@ -224,6 +224,7 @@ STAGES=$SD/stages.tsv
 : > "$STAGES"
 TELEMETRY=$SD/telemetry.tsv
 printf 'stage\tstart_ns\tend_ns\tduration_ms\tmem_current_bytes\tmem_peak_bytes\n' > "$TELEMETRY"
+mono_ns() { python3 -IB -c 'import time; print(time.monotonic_ns())'; }
 record_telemetry() {
   local stage=$1 t0=$2 t1=$3 cg="" cur="na" peak="na"
   if [[ -r /proc/self/cgroup ]]; then
@@ -457,17 +458,263 @@ sys.exit(json.load(open(sys.argv[1])).get("qm_binary_only") is not True)' "$SD/w
     { printf '\n'; cat "$SCRATCH/safety-cargo/config.toml"; } >> "$SCRATCH/miri-home/config.toml"
   fi
   python3 -IB -c 'import sys,tomllib; tomllib.load(open(sys.argv[1],"rb"))' "$SCRATCH/miri-home/config.toml"
-  rustup run nightly-2026-12-01 rustc -Vv | grep -Fxq "commit-hash: $(python3 -IB -c \
-    'import json,sys; print(json.load(open(sys.argv[1]))["miri"]["commit"])' "$HARNESS/registry/TOOLCHAIN_PINS.json")" \
+  IFS=$'\t' read -r MIRI_TC MIRI_COMMIT MIRI_FLAGS < <(python3 -IB -c 'import json,sys
+m=json.load(open(sys.argv[1]))["miri"]
+print(m["toolchain"], m["commit"], m["flags"], sep="\t")' "$HARNESS/registry/TOOLCHAIN_PINS.json")
+  rustup_miri_vv=$(rustup run "$MIRI_TC" rustc -Vv)
+  [[ $'\n'$rustup_miri_vv$'\n' == *$'\n'"commit-hash: $MIRI_COMMIT"$'\n'* ]] \
     || preflight_error "Miri compiler differs from pin"
-  for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc-unknown-linux-gnu; do
-    COUNT=1 run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' MIRI_SYSROOT='$MIRI_SYSROOT_DIR' \
-      MIRIFLAGS='-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows' \
-      CARGO_TARGET_DIR='$SCRATCH/miri-target' && rustup run nightly-2026-12-01 cargo miri setup --config '$SCRATCH/miri-home/config.toml' --offline --target $t \
-      && rustup run nightly-2026-12-01 cargo miri test --config '$SCRATCH/miri-home/config.toml' --workspace --locked --offline --target $t \
-      && ! grep -qiE 'Undefined Behavior|memory leak' '$SD/$ws.miri.${t%%-*}.log'"
-    reap "$SCRATCH/miri-target"
-  done
+  MIRI_CFG_SHA=$(sha256sum "$SCRATCH/miri-home/config.toml" | cut -d' ' -f1)
+  MIRI_MODE="serial" CPU_X="" CPU_Y=""
+  if [[ $SERIAL == 0 && $PAIRED_ROOM == 1 && -n $MIRI_BEFORE ]]; then
+    IFS=$'\t' read -r MIRI_MODE CPU_X CPU_Y < <(python3 -IB - "$BIN" "$SCRATCH" "$W" "$MIRI_SYSROOT_DIR" "$VENDOR" <<'PYPROBE'
+import shutil, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+scratch, ws_dir, sysroot_dir, vendor = sys.argv[2:6]
+cpus, why = U.paired_cpus(serial=False)
+if cpus is None:
+    print("serial", why, "", sep="\t")
+else:
+    probe_dir = Path(scratch) / "miri-probe"
+    prot = [Path(ws_dir), Path(sysroot_dir)] + ([Path(vendor)] if vendor else [])
+    ok, pwhy = U.probe_paired_isolation(cpus, probe_dir, prot, ro_overlay=True)
+    shutil.rmtree(probe_dir, ignore_errors=True)
+    if ok:
+        print("paired", cpus[0], cpus[1], sep="\t")
+    else:
+        print("serial", pwhy, "", sep="\t")
+PYPROBE
+    ) || MIRI_MODE="serial"
+  fi
+  if [[ $MIRI_MODE == paired ]]; then
+    WAVE_ABORT=0 WAVE_ABORT_WHY=""
+    for wspec in "1|x86_64-unknown-linux-gnu|i686-unknown-linux-gnu" "2|s390x-unknown-linux-gnu|powerpc-unknown-linux-gnu"; do
+      IFS='|' read -r widx t0 t1 <<< "$wspec"
+      a0=${t0%%-*} a1=${t1%%-*}
+      if (( WAVE_ABORT )); then
+        record "$ws.miri.$a0" FAIL "$WAVE_ABORT_WHY"
+        record "$ws.miri.$a1" FAIL "$WAVE_ABORT_WHY"
+        continue
+      fi
+      if [[ $widx == 2 ]]; then
+        if ! check_sysroot "$MIRI_BEFORE" > /dev/null 2>&1; then
+          WAVE_ABORT=1 WAVE_ABORT_WHY="MIRI_SYSROOT changed between Miri waves"
+          record "$ws.miri.$a0" FAIL "$WAVE_ABORT_WHY"
+          record "$ws.miri.$a1" FAIL "$WAVE_ABORT_WHY"
+          continue
+        fi
+        if [[ $(sha256sum "$SCRATCH/miri-home/config.toml" | cut -d' ' -f1) != "$MIRI_CFG_SHA" ]]; then
+          WAVE_ABORT=1 WAVE_ABORT_WHY="Miri config changed between waves"
+          record "$ws.miri.$a0" FAIL "$WAVE_ABORT_WHY"
+          record "$ws.miri.$a1" FAIL "$WAVE_ABORT_WHY"
+          continue
+        fi
+      fi
+      RES_FILE=$SCRATCH/miri-wave-$ws-$widx.json
+      rm -f -- "$RES_FILE"
+      wt0=$(date +%s%N)
+      sup_rc=0
+      python3 -IB - "$BIN" "$SCRATCH" "$W" "$SD" "$ws" "wave$widx" "$CPU_X" "$CPU_Y" "$t0" "$t1" \
+        "$MIRI_SYSROOT_DIR" "$SCRATCH/miri-home/config.toml" "$MIRI_CFG_SHA" "$MIRI_TC" "$MIRI_FLAGS" "$RES_FILE" <<'PYWAVE' &
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+(scratch, ws_dir, sd, ws, wave, cpu_x, cpu_y, t0, t1,
+ sysroot_dir, cfg_src, cfg_sha, miri_tc, miri_flags, res_file) = sys.argv[2:17]
+scratch_p, ws_p, sd_p, sr_p = Path(scratch), Path(ws_dir), Path(sd), Path(sysroot_dir)
+cfg_bytes = Path(cfg_src).read_bytes()
+if U.sha256_bytes(cfg_bytes) != cfg_sha:
+    sys.exit("Miri config hash drift before wave")
+expect_hit = f"A sysroot for Miri is already available in `{sysroot_dir}`."
+jobs = []
+for idx, (triple, cpu) in enumerate(((t0, int(cpu_x)), (t1, int(cpu_y)))):
+    arch = triple.split("-")[0]
+    d = scratch_p / f"miri-{ws}-{arch}"
+    log_path = sd_p / f"{ws}.miri.{arch}.log"
+    if d.exists() or log_path.exists():
+        sys.exit(f"stale Miri scratch or log for {arch}")
+    tdir = sr_p / "lib" / "rustlib" / triple
+    warm_ok = (tdir.is_dir() and not tdir.is_symlink()
+               and (tdir / ".rustc-build-sysroot-hash").is_file()
+               and not (tdir / ".rustc-build-sysroot-hash").is_symlink()
+               and (tdir / "lib").is_dir() and not (tdir / "lib").is_symlink()
+               and any((tdir / "lib").iterdir()))
+    if not warm_ok:
+        log_path.write_text(f"FAIL: shared MIRI_SYSROOT missing warm target or cache marker for {triple}\n", encoding="utf-8")
+        jobs.append({
+            "index": idx, "wave": wave, "role": arch, "cpu": cpu, "cwd": ws_p, "env": {},
+            "log_path": log_path, "triple": triple, "cfg_path": None,
+            "pre_failed": "missing_sysroot_target",
+            "steps": [{"phase": "setup", "argv": [], "timeout": 7200},
+                      {"phase": "test", "argv": [], "timeout": 7200}],
+        })
+        continue
+    for sub in ("cargo", "target", "tmp", "cache"):
+        (d / sub).mkdir(parents=True)
+    cfg_path = d / "cargo" / "config.toml"
+    cfg_path.write_bytes(cfg_bytes)
+    if U.sha256_file(cfg_path) != cfg_sha:
+        sys.exit(f"Miri worker config hash mismatch for {arch}")
+    env = U.base_env(
+        CARGO_HOME=d / "cargo",
+        CARGO_TARGET_DIR=d / "target",
+        TMPDIR=d / "tmp",
+        XDG_CACHE_HOME=d / "cache",
+        MIRI_SYSROOT=sysroot_dir,
+        CARGO_NET_OFFLINE="true",
+        CARGO_BUILD_JOBS="1",
+        RAYON_NUM_THREADS="1",
+        CARGO_INCREMENTAL="0",
+        MIRIFLAGS=miri_flags,
+    )
+    for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_PROFILE_DEV_DEBUG",
+              "RUSTUP_TOOLCHAIN", "MAKEFLAGS", "CARGO_MAKEFLAGS"):
+        env.pop(k, None)
+
+    def make_setup_validator(lp, cp):
+        def _val(_job, _sidx, sres):
+            if U.sha256_file(cp) != cfg_sha:
+                return False, "config_drift_after_setup"
+            raw = lp.read_bytes()[sres["start_offset"]:sres["end_offset"]].decode("utf-8", errors="replace")
+            lines = [ln.strip() for ln in raw.splitlines()]
+            if expect_hit not in lines or "Preparing a sysroot for Miri" in raw:
+                return False, "setup_cache_miss"
+            return True, "ok"
+        return _val
+
+    def make_test_validator(cp):
+        def _val(_job, _sidx, _sres):
+            if U.sha256_file(cp) != cfg_sha:
+                return False, "config_drift_after_test"
+            return True, "ok"
+        return _val
+
+    setup_argv = U.isolated_argv(
+        cpu, d, ws_p,
+        ["rustup", "run", miri_tc, "cargo", "miri", "setup", "--config", str(cfg_path), "--offline", "--target", triple],
+        ro_files=(cfg_path,),
+    )
+    test_argv = U.isolated_argv(
+        cpu, d, ws_p,
+        ["rustup", "run", miri_tc, "cargo", "miri", "test", "--config", str(cfg_path), "--workspace", "--locked", "--offline", "--target", triple],
+        ro_files=(cfg_path,),
+    )
+    jobs.append({
+        "index": idx, "wave": wave, "role": arch, "cpu": cpu, "cwd": ws_p, "env": env,
+        "log_path": log_path, "triple": triple, "cfg_path": cfg_path,
+        "steps": [
+            {"phase": "setup", "argv": setup_argv, "timeout": 7200, "validate": make_setup_validator(log_path, cfg_path)},
+            {"phase": "test", "argv": test_argv, "timeout": 7200, "validate": make_test_validator(cfg_path)},
+        ],
+    })
+
+results, tsv_rows, interrupted = U._run_wave(jobs)
+U.write_intraslot_tsv(sd_p / f"{ws}.miri.intraslot.tsv", tsv_rows, append=True)
+out_rows = []
+for idx, (job, res) in enumerate(zip(jobs, results)):
+    s0 = res["steps"][0] if len(res["steps"]) > 0 else {"rc": -1, "ok": False, "reason_code": "missing_setup", "end_offset": 0}
+    s1 = res["steps"][1] if len(res["steps"]) > 1 else {"rc": -1, "ok": False, "reason_code": "missing_test", "end_offset": 0}
+    cfg_after = U.sha256_file(job["cfg_path"]) if job["cfg_path"] and job["cfg_path"].is_file() else None
+    out_rows.append({
+        "index": res["index"], "triple": job["triple"], "arch": job["role"],
+        "log_path": str(job["log_path"]),
+        "setup_rc": s0["rc"], "setup_ok": s0["ok"], "setup_reason": s0["reason_code"], "setup_bytes": s0["end_offset"],
+        "test_rc": s1["rc"], "test_ok": s1["ok"], "test_reason": s1["reason_code"],
+        "config_sha_after": cfg_after,
+    })
+U.atomic_write_text(res_file, json.dumps({"wave": wave, "workspace": ws, "interrupted": interrupted, "results": out_rows}, indent=1) + "\n")
+sys.exit(0 if interrupted is None else 128 + interrupted)
+PYWAVE
+      ACTIVE_CHILD_PID=$!
+      wait "$ACTIVE_CHILD_PID" || sup_rc=$?
+      ACTIVE_CHILD_PID=""
+      wt1=$(date +%s%N)
+      record_telemetry "$ws.miri.wave$widx" "$wt0" "$wt1"
+      if (( sup_rc != 0 )) || [[ ! -f $RES_FILE ]]; then
+        WAVE_ABORT=1 WAVE_ABORT_WHY="Miri wave $widx supervisor failed (exit=$sup_rc)"
+        record "$ws.miri.$a0" FAIL "$WAVE_ABORT_WHY"
+        record "$ws.miri.$a1" FAIL "$WAVE_ABORT_WHY"
+        reap "$SCRATCH/miri-$ws-$a0" "$SCRATCH/miri-$ws-$a1" "$RES_FILE"
+        continue
+      fi
+      mapfile -t _wlines < <(python3 -IB - "$BIN" "$RES_FILE" "$SD" "$ws" "wave$widx" "$t0" "$t1" "$MIRI_CFG_SHA" <<'PYVAL'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+res_file, sd, ws, wave, t0, t1, cfg_sha = sys.argv[2:9]
+data = U.load_json(res_file)
+rows = data.get("results")
+if (data.get("wave") != wave or data.get("workspace") != ws or data.get("interrupted") is not None
+        or not isinstance(rows, list) or len(rows) != 2):
+    sys.exit("malformed wave result")
+for idx, (row, want_t) in enumerate(zip(rows, (t0, t1))):
+    arch = want_t.split("-")[0]
+    want_log = str(Path(sd) / f"{ws}.miri.{arch}.log")
+    if row.get("index") != idx or row.get("triple") != want_t or row.get("arch") != arch or row.get("log_path") != want_log:
+        sys.exit(f"wave result identity mismatch at index {idx}")
+    if not row.get("setup_ok"):
+        print(arch, "FAIL", f"setup failed (rc={row.get('setup_rc')} {row.get('setup_reason')})", sep="\t")
+        continue
+    if not row.get("test_ok"):
+        print(arch, "FAIL", f"test failed (rc={row.get('test_rc')} {row.get('test_reason')})", sep="\t")
+        continue
+    if row.get("config_sha_after") != cfg_sha:
+        print(arch, "FAIL", "Miri worker config hash changed", sep="\t")
+        continue
+    ok, _cnt, detail = U.validate_miri_output(want_log, row.get("setup_bytes", -1))
+    print(arch, "PASS" if ok else "FAIL", detail, sep="\t")
+PYVAL
+      ) || {
+        WAVE_ABORT=1 WAVE_ABORT_WHY="Miri wave $widx result validation failed"
+        record "$ws.miri.$a0" FAIL "$WAVE_ABORT_WHY"
+        record "$ws.miri.$a1" FAIL "$WAVE_ABORT_WHY"
+        reap "$SCRATCH/miri-$ws-$a0" "$SCRATCH/miri-$ws-$a1" "$RES_FILE"
+        continue
+      }
+      if (( ${#_wlines[@]} != 2 )); then
+        WAVE_ABORT=1 WAVE_ABORT_WHY="Miri wave $widx returned ${#_wlines[@]} result rows"
+        record "$ws.miri.$a0" FAIL "$WAVE_ABORT_WHY"
+        record "$ws.miri.$a1" FAIL "$WAVE_ABORT_WHY"
+      else
+        for _wl in "${_wlines[@]}"; do
+          IFS=$'\t' read -r _wa _wst _wdet <<< "$_wl"
+          record "$ws.miri.$_wa" "$_wst" "$_wdet"
+        done
+      fi
+      ct0=$(mono_ns)
+      reap "$SCRATCH/miri-$ws-$a0" "$SCRATCH/miri-$ws-$a1" "$RES_FILE"
+      ct1=$(mono_ns)
+      _crc=0 _creason="ok"
+      if [[ -e $SCRATCH/miri-$ws-$a0 || -e $SCRATCH/miri-$ws-$a1 || -e $RES_FILE ]]; then
+        _crc=1 _creason="cleanup_residual"
+        WAVE_ABORT=1 WAVE_ABORT_WHY="Miri wave $widx scratch cleanup left residual paths"
+      fi
+      printf 'wave%s\t0\tcleanup\tcleanup\t%s_%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$widx" "$CPU_X" "$CPU_Y" "$$" "$ct0" "$ct1" "$_crc" "$_creason" >> "$SD/$ws.miri.intraslot.tsv"
+    done
+  else
+    _saff=${CORES/,/_}
+    printf 'wave\tindex\trole_or_arch\tphase\tcpu\tpid\tstart_ns\tend_ns\trc\treason_code\n' > "$SD/$ws.miri.intraslot.tsv"
+    _midx=0
+    for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc-unknown-linux-gnu; do
+      _mt0=$(mono_ns)
+      COUNT=1 run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' MIRI_SYSROOT='$MIRI_SYSROOT_DIR' \
+        MIRIFLAGS='-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows' \
+        CARGO_TARGET_DIR='$SCRATCH/miri-target' && rustup run nightly-2026-12-01 cargo miri setup --config '$SCRATCH/miri-home/config.toml' --offline --target $t \
+        && rustup run nightly-2026-12-01 cargo miri test --config '$SCRATCH/miri-home/config.toml' --workspace --locked --offline --target $t \
+        && ! grep -qiE 'Undefined Behavior|memory leak' '$SD/$ws.miri.${t%%-*}.log'"
+      _mt1=$(mono_ns)
+      _mst=$(tail -1 "$STAGES" | cut -f2)
+      printf 'serial\t%s\t%s\tserial\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$_midx" "${t%%-*}" "$_saff" "$$" "$_mt0" "$_mt1" "$([[ $_mst == PASS ]] && echo 0 || echo 1)" "$([[ $_mst == PASS ]] && echo ok || echo serial_fail)" >> "$SD/$ws.miri.intraslot.tsv"
+      _midx=$((_midx + 1))
+      reap "$SCRATCH/miri-target"
+    done
+  fi
   reap "$SCRATCH/miri-home"
 done
 [[ -z $MIRI_BEFORE ]] || run_stage miri_sysroot_unwritten check_sysroot "$MIRI_BEFORE"
