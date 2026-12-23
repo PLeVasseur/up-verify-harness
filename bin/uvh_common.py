@@ -588,15 +588,19 @@ def package_overrides(pdir, store: dict) -> list:
     return out
 
 
-def read_only_tree(root) -> tuple[list, str]:
+def read_only_tree(root, *, allow_internal_file_symlinks=False, link_root=None) -> tuple[list, str]:
     """(problems, fingerprint) of a directory that concurrent runs share. It must be a real directory
     reached without a symlink, with no write bit on it or on anything below it, and this user must
     not be root, so the kernel refuses every write. The fingerprint covers type, mode, size, mtime
     and ctime of every entry: equal fingerprints around a run mean that nothing in it was written,
-    created, deleted or re-moded."""
+    created, deleted or re-moded. Only Lean packages may contain relative file links (e.g.
+    batteries/docs/README.md). The link text is hashed and the target must stay in the tree.
+    lake_redirects additionally checks the individual package boundary and Git tracking."""
     if raw_path_has_symlink(root) is not None or not Path(root).is_dir():
         return [f"{root} is not a directory reached without a symlink"], ""
     problems = ["running as root, whom write permissions do not stop"] if os.geteuid() == 0 else []
+    root = Path(root).resolve()
+    allowed = Path(link_root) if link_root is not None else root
     h, writable, todo = hashlib.sha256(), [], [os.fspath(root)]
     while todo:
         cur = todo.pop()
@@ -605,12 +609,27 @@ def read_only_tree(root) -> tuple[list, str]:
         todo += [e.path for e in entries if e.is_dir(follow_symlinks=False)]
         own = [(cur, os.lstat(cur))] if cur == os.fspath(root) else []
         for p, st in [*own, *((e.path, e.stat(follow_symlinks=False)) for e in entries)]:
-            if st.st_mode & 0o222 and not stat.S_ISLNK(st.st_mode):
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(p)
+                h.update(os.fsencode(target) + b"\0")
+                if (not allow_internal_file_symlinks or not allowed.is_relative_to(root)
+                        or not Path(p).is_relative_to(allowed) or os.path.isabs(target)
+                        or not Path(os.path.realpath(p)).is_relative_to(allowed)
+                        or not os.path.isfile(p) or os.stat(p).st_mode & 0o222):
+                    problems.append(f"disallowed symlink {p} -> {target}")
+            elif st.st_mode & 0o222:
                 writable.append(p)
             h.update(os.fsencode(p[len(os.fspath(root)):]) + f"\0{st.st_mode} {st.st_size} {st.st_mtime_ns} {st.st_ctime_ns}\n".encode())
     if writable:
         problems.append(f"{root} is writable ({len(writable)} entries with a write bit, e.g. {writable[0]})")
     return problems, h.hexdigest()
+
+
+def lake_dir_problems(overrides) -> list:
+    """Lake elaborates lakefile.lean in .lake/, which it cannot create in a locked store."""
+    return [f"{o['name']}: no .lake/ directory, which Lake creates for a lakefile.lean package" for o in overrides
+            if o["configFile"] != "lakefile.toml" and (Path(o["dir"]) / "lakefile.lean").is_file()
+            and not (Path(o["dir"]) / ".lake").is_dir()]
 
 
 def _toolchain_problems(label, d, rd: Path, entry: dict, gen, links, pinned_git) -> list:

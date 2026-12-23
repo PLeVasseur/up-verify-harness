@@ -15,7 +15,8 @@ clears every write bit. The source cache is only read. The result is what `--too
 
 `verify` proves that a store has no write bit and that its packages are still at their pinned
 revisions; with --digests it also re-hashes the content against RO_STORE.json. Neither command
-follows or creates a symlink. To delete a store: `chmod -R u+w <dest>` and then `rm -rf <dest>`.
+redirects a directory through a symlink. Pinned relative file links internal to a Lean package are
+preserved. To delete a store: `chmod -R u+w <dest>` and then `rm -rf <dest>`.
 
 Usage: prepare-ro-cache prepare --source <toolchain-cache> --dest <new dir>
        prepare-ro-cache verify --store <dir> [--digests]
@@ -72,6 +73,8 @@ def package_problems(store: Path) -> list:
         (probe / "lake-manifest.json").write_text(json.dumps({"version": "1.3.0", "packages": [backend, *pkgs]}), encoding="utf-8")
         found = U.package_store(probe, store / BACKEND, store / PACKAGES)
         probs += U.lake_redirects(probe, trusted=[store / BACKEND, store / PACKAGES], pinned_git=True, store=found)
+        if not probs:
+            probs += U.lake_dir_problems(U.package_overrides(probe, found))
     names = {p["name"] for p in pkgs}
     probs += [f"{d.name}: not in the store's lake-manifest.json" for d in sorted((store / PACKAGES).iterdir()) if d.name not in names]
     return probs if pkgs else [*probs, "lean-template/lake-manifest.json lists no Git package"]
@@ -88,21 +91,34 @@ def build_sysroot(dest: Path) -> None:
         (Path(home) / "config.toml").write_text(re.sub(r'= "vendor"', f'= "{library}/vendor"', config), encoding="utf-8")
         env = U.base_env(CARGO_HOME=home, TMPDIR=home, MIRI_SYSROOT=dest, MIRIFLAGS=pin["flags"])
         for t in pin["targets"]:
-            rc, out = U.run(["rustup", "run", pin["toolchain"], "cargo", "miri", "setup", "--offline", "--target", t], env=env)
+            rc, out = U.run(["rustup", "run", pin["toolchain"], "cargo", "miri", "setup",
+                             "--config", Path(home) / "config.toml", "--offline", "--target", t], env=env)
             require(rc == 0, f"cargo miri setup --target {t}: {out.strip()[-600:]}")
             print(f"MIRI_SYSROOT {t} ready")
 
 
 def verify(store: Path, digests: bool) -> list:
-    probs, _ = U.read_only_tree(store)
+    probs, _ = U.read_only_tree(store, allow_internal_file_symlinks=True, link_root=store / PACKAGES)
+    if probs:
+        return probs
     try:
         rec = U.load_json(store / "RO_STORE.json")
         want = rec["content_sha256"]
-        require(rec["schema"] == "up-verify-harness-ro-store-v1" and set(want) == set(PARTS), "unknown record")
+        require(rec["schema"] == "up-verify-harness-ro-store-v1" and isinstance(want, dict) and set(want) == set(PARTS),
+                "unknown record")
     except (OSError, ValueError, KeyError, TypeError, SystemExit) as exc:
         return [*probs, f"RO_STORE.json is missing or malformed: {exc}"]
-    probs += [f"{p} is missing" for p in PARTS if not (store / p).is_dir()]
-    probs = probs or package_problems(store)
+    probs += [f"{p} is missing" for p in (*PARTS, BACKEND) if not (store / p).is_dir()]
+    if probs:
+        return probs
+    probs += package_problems(store)
+    manifest, _ = U.load_lake_manifest(store / "lean-template/lake-manifest.json")
+    pins = {p.get("name"): p.get("rev") for p in manifest.get("packages", [])
+            if p.get("type") == "git" and isinstance(p.get("name"), str)}
+    if rec.get("lean_packages") != pins:
+        probs.append("RO_STORE.json lean_packages differ from lake-manifest.json")
+    if rec.get("miri") != U.toolchain_pins()["miri"]:
+        probs.append("RO_STORE.json miri differs from the pinned Miri configuration")
     if digests and not probs:
         probs = [f"{p} no longer has its recorded content digest" for p in PARTS if content_sha256(store / p) != want[p]]
     return probs
