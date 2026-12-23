@@ -38,9 +38,10 @@ not earned:
   `lake build`;
 * declarations and attributes: `axiom`, `opaque`, `unsafe`, `macro`, `elab`, `syntax`, `sorry`, `admit`,
   `native_decide` and the attributes `extern`, `implemented_by`, `csimp`, `init`, `builtin_init` and
-  `export` are matched on the tokens of one left-to-right lexer that follows Lean 4.36.0 (nested
-  comments, strings, raw and interpolated strings, characters, `«...»` names), at any position of a
-  hand-written module. No comment or string hides one or fakes one, and an unterminated token fails;
+  `export` are checked by `bin/uvh_lean_hygiene.lean`. This internal helper runs in batches with the
+  pinned Lean 4.36.0 binary. Its token scan also rejects `decide +native`. It loads only the `Init`
+  grammar when needed to confirm constructor names. It never imports or elaborates the input.
+  Unknown syntax cannot suppress the independent token scan. Unterminated literals fail closed.
 * import closures read byte-exact (a lone CR or a dotted `«...»` import fails closed) in
   `check-proofs` and `check-oracle`;
 * oracle inputs: both Rust runners are built and hashed before Lake runs any slice code. After the runs
@@ -94,7 +95,7 @@ symlink.
   modules: `local` or `scoped` `macro` / `elab`, `open ... in elab`, and elaborators or `simproc`s
   registered only through an attribute on an ordinary declaration. Ordinary and qualified imports
   under the `Lean` namespace, including `import Lean` and `import Lean.*`, are rejected by the hygiene
-  lexer.
+  lexer, as are `Lake`, `LakeMain`, `LeanExport`, `LeanIR` and their submodules.
   `leanchecker --fresh`, the kernel sweep and the re-hash still judge the proofs such code produces.
   The lexer reads `{...}` as code in the strings of `s!`, `m!`, `f!`, `v!`, `panic!`, `println!`, `throwError`,
   `dbg_trace` and `logInfo` / `logWarning` / `logError`; a string given to another macro that interpolates is one literal to it.
@@ -119,7 +120,7 @@ symlink.
   file and has no directory symlink or link leaving the package. It does not rebuild or re-verify
   the packages' prebuilt `.olean` files. In a read-only store the kernel refuses writes to them, and
   `prepare-ro-cache verify --digests` compares them with the digests taken when the store was made.
-* **NG-06. H2 is a `v1.0.2` follow-up.** `check-proofs` runs Charon through Cargo. For a slice with a
+* **NG-06. H2 is a `v1.1.0` follow-up.** `check-proofs` runs Charon through Cargo. For a slice with a
   trusted dependency, it therefore resolves the dependency through Cargo's existing Git checkout,
   not the verified offline vendor copy. Honouring the staged offline `config.toml` would
   change the Aeneas `Source:` path comments in committed generated files. It needs a reviewed
@@ -143,15 +144,17 @@ symlink.
   silicon-configuration question, and SILICON_QUALIFICATION = NO-GO.
 * **NG-13.** Safety crates with sibling dependencies inside one repository are not wired:
   `verify_slice.sh` passes `--dep` only for cross-repository trusted dependencies. Such a slice fails
-  closed today. This is a `v1.0.2` item, needed before the `up-safety-core`, `up-strict-mode`,
+  closed today. This must be addressed before the `up-safety-core`, `up-strict-mode`,
   `up-binding-core` or `up-streamer-static` slices.
-* **NG-14.** The optional `BUILD_QUALITY_IN.md` additions are a `v1.0.2` item.
+* **NG-14.** The optional `BUILD_QUALITY_IN.md` additions remain outside this release.
 * **NG-15.** `check-git-guard` does not check commit-message width and Conventional Commit style.
   Council reviews both. The release build script enforces 72 columns from patch 0021 on; patches
   0001 to 0020 are frozen at up to 79 columns.
-* **NG-16.** No kernel sweep of the oracle executable. The oracle yields observations, not proofs.
-  Custom axioms in the runner's modules are banned by token, and a `check-proofs`-style sweep would
-  reject the `partial def` loop that the oracle runners use.
+* **NG-16.** The oracle kernel sweep checks built declarations before runner execution.
+  The shared `UvhSweep` imports the executable root with `trustLevel := 0` and `loadExts := false`.
+  A `partial def` driver named `uvhLoop` or `loop` in that root needs a matching compiler-generated
+  partial companion of the same type and module. Failed sweeps stop the runners. The sweep does
+  not prove the behavior of that IO loop or establish that observations implement the spec.
 
 ## Read-only toolchain store
 
@@ -215,8 +218,10 @@ every passed tool stage, one harness, one crate, one pinned spec, and the truste
 at that digest; the same snapshot in `check-workspace-boundary`, and exactly this repository's
 `Cargo.lock` files in `check-proofs`), recording `NOT_APPLICABLE` with a
 reason instead of skipping. A slice earns `HOST_VERIFICATION_PASS` only when every stage its profile
-requires is present and passed; `bootstrap-only` reaches at most `SETUP_ONLY_PASS`. It writes only
-`<out>/SLICE_RECEIPT.json` (atomically, last) and the marked `<out>/stages/`; a staged input needs
+requires is present and passed; `bootstrap-only` reaches at most `SETUP_ONLY_PASS`. After checking that the output
+directory is separate from all inputs, the orchestrator locks `<out>/.uvh.lock` and replaces the
+regular `SLICE_RECEIPT.json` with a FAIL placeholder before touching stages. It retains a previous
+marked `stages/` under `.uvh-previous.*` and publishes the new receipt atomically. A staged input needs
 `--staged-tree`, and declared trusted dependencies are staged offline from `--deps-root`: their pinned
 `--trusted-dep` sources go to `check-workspace-boundary`, and the verified vendor copies are compiled in
 declared order (`-F unsafe_code`, same profile and stack flags; `check-target-elf --audited-binding` uses

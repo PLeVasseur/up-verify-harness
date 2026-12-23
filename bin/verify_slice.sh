@@ -26,7 +26,7 @@
 #   --staged-tree  the input is a staged tree, not a Git checkout: git_guard is NOT_APPLICABLE and the
 #                  receipt says input_mode=staged-tree. Without it a non-Git root is git_guard MISSING.
 # Output: <out>/SLICE_RECEIPT.json (published atomically, last) and <out>/stages/ (harness-owned,
-# marked; recreated each run). Nothing else in <out> is touched. The repository is copied into a
+# marked; previous stages retained on reuse), under an exclusive .uvh.lock. The repository is copied into a
 # private scratch tree; the original is never written and is re-hashed at the end. The offline Cargo
 # config of the staged safety dependencies lives in a separate CARGO_HOME outside that copy, used for
 # safety-core/ and safety-bindings/ only, so the copy stays byte-identical and shell/ never sees it. The
@@ -63,7 +63,7 @@ clean_env() {
   local k
   for k in $(compgen -e); do
     case $k in HOME|USER|PATH|LC_ALL|LEAN_NUM_THREADS|CARGO_BUILD_JOBS|RAYON_NUM_THREADS|PYTHONDONTWRITEBYTECODE|\
-CARGO_TERM_COLOR|RUSTUP_HOME|TMPDIR|UVH_PINNED|UVH_REEXEC|PWD|SHLVL|OLDPWD|_) ;; *) return 1 ;; esac
+CARGO_TERM_COLOR|RUSTUP_HOME|ELAN_HOME|TMPDIR|UVH_PINNED|UVH_REEXEC|PWD|SHLVL|OLDPWD|_) ;; *) return 1 ;; esac
   done
 }
 affinity() { python3 -IB -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))'; }
@@ -71,44 +71,63 @@ if ! { [[ ${UVH_PINNED:-} == "$CORES" && ${UVH_REEXEC:-} == 1 && $(affinity) == 
   [[ ${UVH_REEXEC:-} != 1 || ${UVH_PINNED:-} != "$CORES" ]] || die "clean pinned re-exec did not take effect"
   exec taskset -c "$CORES" env -i UVH_PINNED="$CORES" UVH_REEXEC=1 HOME="$HOME" USER="${USER:-}" \
     PATH="$HOME/.cargo/bin:$HOME/.elan/bin:/usr/local/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 \
-    ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} ${TMPDIR:+TMPDIR="$TMPDIR"} LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 \
+    ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} ${ELAN_HOME:+ELAN_HOME="$ELAN_HOME"} ${TMPDIR:+TMPDIR="$TMPDIR"} LEAN_NUM_THREADS=2 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 \
     PYTHONDONTWRITEBYTECODE=1 CARGO_TERM_COLOR=never "$BASH" "${BASH_SOURCE[0]}" "${ARGS[@]}"
 fi
 
-REPO=$(cd "$REPO" && pwd -P)
-mkdir -p "$OUT"
-OUT=$(cd "$OUT" && pwd -P)
-for p in "$REPO" "$HARNESS"; do
-  case "$OUT/" in "$p/"*) die "--out must lie outside the repository and the harness" ;; esac
-  case "$p/" in "$OUT/"*) die "--out must not contain the repository or the harness" ;; esac
-done
+# Check the raw path before mkdir. In particular, never create a missing ancestor of "..".
+OUT=$(python3 -IB - "$BIN" "$OUT" "$REPO" "$HARNESS" "$SPEC" "$TC" "$DEPS" <<'PYOUT'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+raw = Path(sys.argv[2])
+if U.has_control(str(raw)) or ".." in raw.parts or U.raw_path_has_symlink(raw):
+    sys.exit("--out cannot contain symlinks, control characters or '..'")
+out = raw.resolve()
+if any(p and U.overlaps(out, Path(p).resolve()) for p in sys.argv[3:]):
+    sys.exit("--out overlaps the repository, harness, spec, cache or dependency root")
+print(out)
+PYOUT
+) || die "invalid --out"
+mkdir -p -- "$OUT"
+LOCK=$OUT/.uvh.lock
+[[ ! -L $LOCK && ( ! -e $LOCK || -f $LOCK ) ]] || die "invalid output lock"
+exec {lockfd}>>"$LOCK"
+flock -n "$lockfd" || die "output already locked"
 RECEIPT=$OUT/SLICE_RECEIPT.json
+[[ ! -L $RECEIPT && ( ! -e $RECEIPT || -f $RECEIPT ) ]] || die "receipt must be a regular non-symlink file"
+SD=$OUT/stages
+new_receipt() { mktemp "$OUT/.SLICE_RECEIPT.XXXXXXXX"; }
+CAND=$(new_receipt)
+printf '{"schema":"up-verify-harness-slice-receipt-v3","verdict":"FAIL","HOST_VERIFICATION_PASS":false,"PRODUCT_QUALIFICATION_PASS":false,"reason":"run in progress or aborted","readiness":{"PRODUCTION":"NO-GO","SILICON_QUALIFICATION":"NO-GO","ASIL-B":"NO-GO"}}\n' \
+  > "$CAND"
+mv -fT -- "$CAND" "$RECEIPT"
+# A marker alone never authorizes deletion. Retain prior evidence even on failed reruns.
+if [[ -e $SD || -L $SD ]]; then
+  marker=$SD/.up-verify-harness-owned
+  [[ -d $SD && ! -L $SD && -f $marker && ! -L $marker ]] || die "$SD exists and is not harness-owned; refusing to touch it"
+  previous=$(mktemp -d "$OUT/.uvh-previous.XXXXXXXX")
+  mv -T -- "$SD" "$previous/stages"
+fi
+mkdir -- "$SD"
+: > "$SD/.up-verify-harness-owned"
+REPO=$(cd -- "$REPO" && pwd -P)
 publish() {  # publish <file>: validate the NO-GO invariants of it and of every tool receipt, then rename it
   local r files=(--receipt-file "$1")
   for r in "$SD"/*.json; do  # offline_deps.json is a staging record, not a receipt
     [[ ! -e $r || $r == */offline_deps.json ]] || files+=(--receipt-file "$r")
   done
   "$BIN/check-git-guard" "${files[@]}" > "$SD/receipt_nogo.log" 2>&1 || die "receipt does not keep NO-GO"
-  mv -f "$1" "$RECEIPT"
+  mv -fT -- "$1" "$RECEIPT"
 }
-# Stale-pass invalidation without touching user files: only the harness-owned receipt name and the
-# marked stages/ directory are ever replaced.
-SD=$OUT/stages
-if [[ -e $SD || -L $SD ]]; then
-  [[ -d $SD && ! -L $SD && -f $SD/.up-verify-harness-owned ]] || die "$SD exists and is not harness-owned; refusing to touch it"
-  rm -rf -- "$SD"
-fi
-mkdir "$SD" && : > "$SD/.up-verify-harness-owned"
-printf '{"schema":"up-verify-harness-slice-receipt-v3","verdict":"FAIL","HOST_VERIFICATION_PASS":false,"PRODUCT_QUALIFICATION_PASS":false,"reason":"run in progress or aborted","readiness":{"PRODUCTION":"NO-GO","SILICON_QUALIFICATION":"NO-GO","ASIL-B":"NO-GO"}}\n' \
-  > "$OUT/.SLICE_RECEIPT.json.$$.tmp"
-publish "$OUT/.SLICE_RECEIPT.json.$$.tmp"
-
 preflight_error() {
+  CAND=$(new_receipt)
   python3 -IB -c 'import json, sys
 with open(sys.argv[1]) as f:
     receipt = json.load(f)
-print(json.dumps(dict(receipt, reason=sys.argv[2])))' "$RECEIPT" "$1" > "$OUT/.SLICE_RECEIPT.json.$$.tmp"
-  publish "$OUT/.SLICE_RECEIPT.json.$$.tmp"
+print(json.dumps(dict(receipt, reason=sys.argv[2])))' "$RECEIPT" "$1" > "$CAND"
+  publish "$CAND"
   die "$1"
 }
 if [[ -n $TC ]]; then
@@ -129,8 +148,9 @@ USED_KIB=0
 FREE_KIB=$(df -k --output=avail "$SCRATCH_ROOT" | tail -1 | tr -d ' ')
 if (( USED_KIB + NEED_KIB > CAP << 20 || FREE_KIB - NEED_KIB < 20 << 20 )); then
   WHY="not started: scratch headroom (/var/tmp holds $USED_KIB KiB of $CAP GiB, disk has $FREE_KIB KiB free, this run needs up to $NEED_KIB KiB)"
-  sed "s|run in progress or aborted|$WHY|" "$RECEIPT" > "$OUT/.SLICE_RECEIPT.json.$$.tmp"
-  publish "$OUT/.SLICE_RECEIPT.json.$$.tmp"
+  CAND=$(new_receipt)
+  sed "s|run in progress or aborted|$WHY|" "$RECEIPT" > "$CAND"
+  publish "$CAND"
   echo "VERIFY_SLICE REFUSED: $WHY" >&2
   exit 75
 fi
@@ -457,7 +477,7 @@ SRC_AFTER=$(digest "$REPO")
   || record source.unchanged FAIL "source changed during the run: $SRC_BEFORE -> $SRC_AFTER"
 
 # 8. receipt: required-stage table per profile; published only after it is complete and NO-GO-checked
-CAND=$OUT/.SLICE_RECEIPT.json.$$.tmp
+CAND=$(new_receipt)
 python3 -IB - "$STAGES" "$CAND" "$M" "$SNAP" "$BIN" "$PROFILE" "$STAGED" "$NDEPS" "${WSS[*]:-}" "$ROLE" \
   "$BINDING_SLICE" <<'PY'
 import json, sys

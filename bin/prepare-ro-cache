@@ -158,6 +158,8 @@ def prepare(src: Path, store: Path) -> None:
         (store / rel).parent.mkdir(parents=True, exist_ok=True)
         rc, out = U.run(["cp", "-a", src / rel, store / rel])
         require(rc == 0, f"copy of {rel}: {out.strip()[-300:]}")
+    rc, out = U.run(["chmod", "-R", "u+w", store])
+    require(rc == 0, f"chmod private cache: {out.strip()[-300:]}")
     for f in TEMPLATE_FILES:
         shutil.copy2(src / "lean-template" / f, store / "lean-template" / f, follow_symlinks=False)
     check_layout(store)

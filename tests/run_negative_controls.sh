@@ -18,7 +18,9 @@
 set -uo pipefail
 H=$(cd "$(dirname "$0")/.." && pwd -P)
 B=$H/bin
-SCRATCH=$(mktemp -d "${TMPDIR:-/var/tmp}/uvh-nc.XXXXXXXX")
+SCRATCH=$(mktemp -d "${TMPDIR:-/var/tmp}/uvh-nc.XXXXXXXX") || exit 1
+[[ -n $SCRATCH && $SCRATCH == /*/uvh-nc.???????? && -d $SCRATCH && ! -L $SCRATCH ]] || exit 1
+cd -- "$SCRATCH" || exit 1
 trap 'chmod -R u+w "$SCRATCH"; rm -rf "$SCRATCH"' EXIT  # some fixtures are read-only trees
 export PYTHONDONTWRITEBYTECODE=1 TMPDIR=$SCRATCH
 # Nested verify_slice.sh runs must keep the suite's two-core assignment.
@@ -55,7 +57,6 @@ expect_log() {
   if [[ $3 == pass && $rc == 0 ]] || [[ $3 == fail && $rc != 0 && $rc != missing && -n ${4:-} ]] && grep -qF -- "${4:-}" "$2.log"; then
     ok "$1"; else bad "$1 (rc=$rc) $(tail -2 "$2.log" 2>/dev/null | tr '\n' ' ')"; fi
 }
-cd "$SCRATCH"
 
 echo "## check-git-guard"
 BASE=${UVH_BASE_REPO:-$H}
@@ -1374,7 +1375,7 @@ tmp = Path(tempfile.mkdtemp(prefix="r6d4-", dir=str(vendor.parent)))
 def receipt(name, deps):  # exactly what a consumer publishes: Receipt.finish JSON, reloaded
     rc = U.Receipt("check-oracle", str(tmp / f"{name}.json"), deps=U.dep_records(deps))
     rc.check("x", True)
-    rc.finish()
+    rc.finish(required_checks=["x"])
     return json.load(open(tmp / f"{name}.json"))
 dep = U.parse_deps([f"up_core={vendor}/up-core/src/lib.rs"])
 good = receipt("good", dep)
@@ -1446,7 +1447,7 @@ def receipt(name, specs):
     rc = U.Receipt("check-target-elf", str(tmp / f"{name}.json"))
     rc.data["inputs"]["deps"] = U.dep_records(U.parse_deps(specs))
     rc.check("x", True)
-    rc.finish()
+    rc.finish(required_checks=["x"])
     return json.load(open(tmp / f"{name}.json"))
 core, adapter = f"up_core={v2}/up-core/src/lib.rs", f"up_adapter={v2}/up-adapter/src/lib.rs"
 ordered, reversed_ = receipt("ordered", [core, adapter]), receipt("reversed", [adapter, core])
@@ -1605,7 +1606,7 @@ def verdict(*statuses):
     rc = U.Receipt("t")
     for s in statuses:
         rc.check("x", s)
-    return rc.finish(), rc.data["verdict"]
+    return rc.finish(required_checks=["x"]), rc.data["verdict"]
 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
     got = {k: verdict(*k) for k in [("BOGUS",), ("PASS", "BOGUS"), ("PASS", ""), ("WARN",), ("NOT_APPLICABLE",), ("PASS", "WARN", "NOT_APPLICABLE")]}
 bad = {k: v for k, v in got.items() if v != ((0, "PASS") if k == ("PASS", "WARN", "NOT_APPLICABLE") else (1, "FAIL"))}
@@ -2639,7 +2640,7 @@ done
 cp -a vb wc6 && mkdir -p wc6/safety-bindings/.cargo && printf "$EVILCFG" > wc6/safety-bindings/.cargo/config.toml
 wsb wb8-6 --repo-root wc6 --profile audited-binding; want wb8-6 'layout.no_cargo_config_override' FAIL "safety-bindings/.cargo/config.toml"
 cp -a vs wc7 && mkdir -p wc7/shell/.cargo && printf '[alias]\nt = "test"\n' > wc7/shell/.cargo/config.toml
-wsb wb8-7 --repo-root wc7 --profile shell-only; want wb8-7 '.*' PASS; want wb8-7 'layout.no_cargo_config_override' PASS
+wsb wb8-7 --repo-root wc7 --profile shell-only; wantlog wb8-7 pass "CHECK-WORKSPACE-BOUNDARY PASS"; want wb8-7 'shell.up-core.no_wire_dependency' NOT_APPLICABLE; want wb8-7 'layout.no_cargo_config_override' PASS
 verdict "V101-W1 a committed .cargo/config or .cargo/config.toml at the repository root or anywhere in safety-core/ or safety-bindings/ is refused (6 variants); shell/ may keep its own"
 
 # A committed config that redirects the pinned dependency to a forged crate: refused, and Cargo still
@@ -3234,6 +3235,10 @@ def attempt(label, link=None, late=False):
             target.chmod(0o755)
         target.rename(src / "saved")
         target.symlink_to((src / "saved").absolute())
+    if label == "readonly":
+        for f in [*src.rglob("*"), src]:
+            if not f.is_symlink():
+                f.chmod(f.stat().st_mode & ~0o222)
     before = snapshot(src)
     with patch.object(sys, "argv", ["prepare-ro-cache", "prepare", "--source", str(src), "--dest", str(dest)]), \
          patch.dict(main.__globals__, build_sysroot=lambda p: p.mkdir()) as env:
@@ -3253,6 +3258,7 @@ def attempt(label, link=None, late=False):
             assert not env["verify"](dest, True)
     assert before == snapshot(src), label
 attempt("ok")
+attempt("readonly")  # FO-14, including a tarball under a 0555 directory
 attempt("late", late=True)
 for i, link in enumerate(("tc", "tc/aeneas", "tc/aeneas/backends", "tc/aeneas/backends/lean", "tc/aeneas/backends/lean/.lake",
                           "lean-template", "lean-template/.lake", "lean-template/lakefile.toml",
@@ -3365,6 +3371,147 @@ for tactic in ("sorry", "admit", "native_decide"):
 PY
 verdict "V101-R3-L2 actual declarations after closing bars, focusing tactics and imports under Lean stay banned"
 
+# --- v1.0.1 R4 ---
+py <<'PY'
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+good = ["inductive T where\n | -- comment\n   opaque (id : Nat)",
+        "inductive T where\n | /- keep\n wire ID -/\n   opaque (id : Nat)",
+        "inductive T where\n | mk : ∀ n : Nat, n = 0 → T\n | axiom",
+        "inductive Box α where | opaque (x : α)",
+        "inductive E (n : Nat) : n = n → Prop where\n | opaque : E n rfl",
+        "example : True := by decide +kernel"]
+bad = ["inductive ND : Bool → Prop where | mk : ND <| native_decide",
+       "inductive ND : (1 + 1 = 2) → Prop where | mk : ND <| by native_decide",
+       "inductive Cheat : Prop → Prop where | mk : Cheat <| sorry",
+       'notation "|" x "|" => x\ninductive A where | mk : A\nstructure S (n : Nat) where\n  x : Fin |n| axiom secret : False',
+       "theorem t : True := by decide +native",
+       "theorem t : True := by\n  scalar_tac\n  sorry", "theorem t : True := by scalar_tac; sorry",
+       "theorem t : x ⦃ r => r = 1 ⦄ := by sorry", '@[rust_fun "x", implemented_by g] def f := 1',
+       "def x := s!\"{1", "def x := r#\"oops\"", "-- NUL\x00", '#eval IO.FS.writeFile "r4-executed" "bad"']
+bad += ["import " + m for m in ("Lake", "LakeMain", "LeanExport", "LeanIR")]
+for cases, expect in ((good, False), (bad, True)):
+    cases = cases + ["-- α\r\n" + x.replace("\n", "\r\n") for x in cases]
+    for source, hits in zip(cases, U.lean_hits_batch(cases), strict=True):
+        assert bool(hits) == expect, (source, hits)
+assert not Path("r4-executed").exists()
+with patch.dict(os.environ, ELAN_HOME=str(Path("r4-absent").absolute())):
+    assert "missing pinned compiler" in U.lean_statement_hits("def k := 1")[0]
+Path("r4-utf").write_bytes(b"\xff")
+Path("r4-link").symlink_to("r4-utf")
+assert len(U.lean_file_hits(Path("."), [Path("r4-link"), Path("r4-utf")])) == 2
+PY
+verdict "V101-R4-L1 native Lean names, bars, equality, comments, pipes, native tactics, imports, four recovery traps, CRLF and malformed sources"
+
+cp -a or/lean or/lean-r4
+sed -i 's/^\[\[lean_exe\]\]/[lean_exe]/' or/lean-r4/lakefile.toml
+oracle r4-one '{"lean_project":"lean-r4"}'
+want r4-one 'spec.pinned_origin' PASS "exe_root=Main"
+want r4-one 'build.lean_runner' FAIL "expected array"  # Lake 5.0.0 itself requires [[lean_exe]].
+want o-good 'kernel.axiom_opaque_unsafe_sweep' PASS "bad=0"
+cp or/lean/lakefile.toml or/lean-r4/lakefile.toml
+printf '\npartial def rogue (x : Nat) : IO Unit := rogue x\n' >> or/lean-r4/Main.lean
+oracle r4-rogue '{"lean_project":"lean-r4"}'
+want r4-rogue 'spec.pinned_origin|build.lean_runner' PASS
+want r4-rogue 'kernel.axiom_opaque_unsafe_sweep' FAIL "rogue"
+want o7-st1 'kernel.axiom_opaque_unsafe_sweep' FAIL "cheat"
+py <<'PY'
+import json
+for name in ("r4-rogue", "o7-st1"):
+    checks = json.load(open(name+".json"))["checks"]
+    assert "runners.executed" not in {c["id"] for c in checks}
+PY
+verdict "V101-R4-O1 the root reader handles a single table, Lake requires an array, and rogue partial definitions and axioms stop execution at the shared sweep"
+
+# Exercise only the preamble so an actual regression cannot run the suite recursively.
+sed '/^export PYTHONDONTWRITEBYTECODE=/,$d' "$H/tests/run_negative_controls.sh" > r4-init
+echo 'touch "$1"' >> r4-init
+for fake in 'exit 1' 'echo relative' 'echo /missing/uvh-nc.12345678'; do
+  bash -c "mktemp() { $fake; }; source r4-init" test "$SCRATCH/r4-started" && flunk "scratch accepted: $fake"
+done
+[[ ! -e r4-started ]] || flunk "continued in caller"
+verdict "V101-R4-F1 allocation failure, relative scratch and missing scratch stop the suite before cleanup is armed"
+
+mkdir -p r4-protected r4-out/stages
+r4verify() { run "$1" "$B/verify_slice.sh" --cores "$PAIR" --repo-root vs --slice-manifest missing.json \
+  --spec-checkout r4-protected --toolchain-cache r4-tc --deps-root r4-deps --out "$2" --staged-tree; }
+for dir in vs r4-protected r4-tc r4-deps; do
+  r4verify r4-over "$dir/new-dir"
+  wantlog r4-over fail "--out overlaps"; [[ ! -e $dir/new-dir ]] || flunk "$dir changed"
+done
+receipt=r4-out/SLICE_RECEIPT.json
+echo PASS > "$receipt"; echo keep > r4-out/stages/mine.txt
+( flock -n 9 && r4verify r4-lock r4-out ) 9>>r4-out/.uvh.lock
+wantlog r4-lock fail "already locked"; grep -qx PASS "$receipt" || flunk "lock loser wrote"
+r4verify r4-stale r4-out; wantlog r4-stale fail "not harness-owned"
+grep -q '"verdict":"FAIL"' "$receipt" && grep -qx keep r4-out/stages/mine.txt || flunk "stale PASS or data loss"
+mv "$receipt" r4-saved; ln -s ../r4-saved "$receipt"
+r4verify r4-sym r4-out; wantlog r4-sym fail "regular non-symlink"
+rm "$receipt"; mkdir "$receipt"
+r4verify r4-dir r4-out; wantlog r4-dir fail "regular non-symlink"
+rmdir "$receipt"; touch r4-out/stages/.up-verify-harness-owned
+r4verify r4-reuse r4-out; grep -qx keep r4-out/.uvh-previous.*/stages/mine.txt || flunk "marker-only deletion"
+verdict "V101-R4-F2 raw output separation, lock contention, stale PASS, receipt shape and preservation of previous stages"
+
+mkdir r4-empty
+proofs r4-empty-p lt/crates/lt r4-empty none.json hygiene
+want r4-empty-p 'lean.hand_written_hygiene' FAIL "no Lean files"
+echo '{"obligations":[],"witness_module":"Missing"}' > r4-wit.json
+proofs r4-wit-p lt/crates/lt hy2 r4-wit.json hygiene
+want r4-wit-p 'lean.hand_written_hygiene' FAIL "missing declared root Missing"
+want wb8-7 'shell.up-core.no_wire_dependency' NOT_APPLICABLE
+py <<'PY'
+import contextlib, io, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import uvh_common as U
+with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+    for needed in ([], ["a", "b"], ["a"]):
+        rc = U.Receipt("test")
+        rc.check("a", True)
+        assert rc.finish(required_checks=needed) == (0 if needed == ["a"] else 1)
+try:
+    U.tree_sha256(Path("r4-empty/missing"))
+except FileNotFoundError:
+    pass
+else:
+    raise AssertionError("walk failure was silently hashed")
+PY
+verdict "V101-R4-C1 missing release and witness roots, check inventories, absent up-core and tree walk failures are explicit"
+
+mkdir r4-tools
+cat > r4-tools/ar <<'SH'
+#!/bin/bash
+/usr/bin/ar "$@" || exit 1
+if [[ $1 == x && $INJECT == exit ]]; then exit 7; fi
+if [[ $1 == t && $INJECT == count ]]; then echo missing.o; fi
+SH
+printf '#!/bin/bash\nexit 8\n' > r4-tools/llvm-readelf-21
+chmod +x r4-tools/*
+for mode in exit count; do
+  PATH="$SCRATCH/r4-tools:$PATH" INJECT=$mode audit "r4-ar-$mode" --crate-dir so --probe probe.rs --target x86_64-unknown-linux-gnu
+done
+want r4-ar-exit '.*objects_zero_trap_zero_panic' FAIL "ar x exit=7"
+want r4-ar-count '.*objects_zero_trap_zero_panic' FAIL "objects=1/2"
+PATH="$SCRATCH/r4-tools:$PATH" scan r4-header clean-aarch64-unknown-none.o
+want r4-header 'scan.*' FAIL "-h exit=8"
+py <<'PY'
+import json
+for name in ("e-clean-aarch64-unknown-none", "e-l0"):
+    d = json.load(open(name+".json"))
+    assert d["verdict"] == "PASS" and d["HOST_VERIFICATION_PASS"] is False
+PY
+verdict "V101-R4-E1 failed and partial archive extraction and failed ELF headers fail closed, clean scans give no host badge"
+
+image=(ew-e-dep/uvh-elf-*/thumbv7em-none-eabihf/smoke/smoke.elf)
+llvm-nm-21 --demangle "$image" > r4-nm.log && grep -q uvh_main r4-nm.log || flunk "smoke ELF missing"
+grep -q 'panic_const_add_overflow' r4-nm.log && flunk "smoke counter overflow panic"
+grep -qF 'pass = pass.saturating_add(1)' "$B/check-target-elf" && grep -qF 'fail = fail.saturating_add(1)' "$B/check-target-elf" || flunk "counters"
+verdict "V101-R4-E2 generated smoke ELF uses saturating success and failure counters with no addition overflow panic"
+
 # --- documentation (0048) ---
 for p in 'Lean-[f]aithful' 'plain comment is [e]xempt' 'deletes every [t]arget' 'proven frame [p]ointer' 'is proven a [f]rame'; do
   ! grep -rnE "$p" "$B" "$H/README.md" "$H/docs" "$H/templates" "$H/tests" | cut -c1-200 | grep . || flunk "stale claim: $p"
@@ -3378,7 +3525,7 @@ Metaprogramming outside the token bans
 hand-written adversarial assembly
 must reject `#[path]` / `include!`
 does not rebuild or re-verify the packages' prebuilt `.olean` files
-H2 is a `v1.0.2` follow-up
+H2 is a `v1.1.0` follow-up
 does not know the intended inventory
 proves origin and import, not use
 does not pin host binary digests
@@ -3388,7 +3535,7 @@ Host Git transport
 sibling dependencies inside one repository are not wired
 `BUILD_QUALITY_IN.md`
 does not check commit-message width and Conventional Commit style
-No kernel sweep of the oracle executable
+The oracle kernel sweep checks built declarations before runner execution
 TXT
 verdict "R7-X1 no stale claim is left in the harness text, and README discloses all 16 Model 2 non-goals"
 if [[ -n ${UVH_ARCHIVE:-} ]]; then
