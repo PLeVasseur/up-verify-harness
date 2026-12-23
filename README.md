@@ -63,8 +63,10 @@ not earned:
   The offline Cargo configuration sits in its own `CARGO_HOME` for the safety workspaces, so it
   neither changes the tested copy nor reaches `shell/`. Cargo would prefer a config file committed in the
   repository, so `check-workspace-boundary` refuses `.cargo/config` and `.cargo/config.toml` at the
-  repository root and in the safety workspaces, and every Cargo and Miri call there also gets the
-  harness's file with `--config`, which outranks both;
+  repository root and in the safety workspaces. Safety metadata, Clippy, tests, doctests, the unsafe
+  check, MSRV tests and Miri setup and tests receive the staged configuration with `--config`.
+  Clippy needs the option **after** the subcommand for its inner Cargo process. Formatting does
+  not build dependencies. Charon invokes Cargo separately without this option (NG-06).
 * source layout: the tested copy leaves out only `.lake/`, `.git/` and Cargo build directories (a
   `target/` beside a `Cargo.toml`). A Rust module directory `src/target/` or a Lean directory named `target/` is copied
   and hashed like any other source.
@@ -168,12 +170,14 @@ bin/verify_slice.sh ... --toolchain-cache <dir>
   unmodified Git checkout at the slice's own manifest revision, and must pass every other A02 rule. If
   one does not, Lake is not started.
 * The store must have no write bit anywhere, must be reached without a symlink and may not be used as
-  root. Type, mode, size, mtime and ctime of every entry are compared around the Lean stage. A
-  writable cache fails; it is never copied silently.
+  root. Only pinned relative file links within a Lean package are allowed. The fingerprint covers
+  link text, type, mode, size, mtime and ctime before and after use. Git checks cover the checkout
+  root even when Lake reads a contained `subDir`. Verification checks the recorded Lean and Miri
+  pins and requires an existing `.lake/` for each package using `lakefile.lean`.
 * A slice's own `.lake/package-overrides.json`, which Lake would load by itself, is refused by `check-proofs`
   (and `verify_slice.sh` copies no `.lake/`). `CI` never
   reaches Lake, because the Aeneas backend builds differently when it is set.
-* The store also holds the Miri sysroot. Without a store, or with `--copy-packages`, a run builds a private
+* The store also holds the Miri sysroot, fingerprinted before and after use. Without a store, or with `--copy-packages`, a run builds a private
   one. No run uses `$HOME/.cache/miri`, which a run with other flags would wipe.
 * `--copy-packages` keeps the old behaviour for a writable cache and needs about 9 GiB of scratch.
 

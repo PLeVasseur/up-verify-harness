@@ -30,7 +30,8 @@
 # private scratch tree; the original is never written and is re-hashed at the end. The offline Cargo
 # config of the staged safety dependencies lives in a separate CARGO_HOME outside that copy, used for
 # safety-core/ and safety-bindings/ only, so the copy stays byte-identical and shell/ never sees it. The
-# same file is passed with --config, which Cargo prefers to every config file.
+# same source replacement is passed to safety builds with --config (after clippy and miri).
+# Charon invokes its own Cargo without this option, and fmt does not build dependencies.
 # Exit 75 (EX_TEMPFAIL): not started, because this host has no room for the run now; retry later.
 set -euo pipefail
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -75,7 +76,6 @@ if ! { [[ ${UVH_PINNED:-} == "$CORES" && ${UVH_REEXEC:-} == 1 && $(affinity) == 
 fi
 
 REPO=$(cd "$REPO" && pwd -P)
-[[ -z $TC ]] || TC=$(cd "$TC" && pwd -P) || die "--toolchain-cache is not a directory"
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd -P)
 for p in "$REPO" "$HARNESS"; do
@@ -103,9 +103,24 @@ printf '{"schema":"up-verify-harness-slice-receipt-v3","verdict":"FAIL","HOST_VE
   > "$OUT/.SLICE_RECEIPT.json.$$.tmp"
 publish "$OUT/.SLICE_RECEIPT.json.$$.tmp"
 
+preflight_error() {
+  python3 -IB -c 'import json, sys
+with open(sys.argv[1]) as f:
+    receipt = json.load(f)
+print(json.dumps(dict(receipt, reason=sys.argv[2])))' "$RECEIPT" "$1" > "$OUT/.SLICE_RECEIPT.json.$$.tmp"
+  publish "$OUT/.SLICE_RECEIPT.json.$$.tmp"
+  die "$1"
+}
+if [[ -n $TC ]]; then
+  TC=$(python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
+p = U.checked_path(sys.argv[2])
+if not p.is_dir(): sys.exit(1)
+print(p)' "$BIN" "$TC") || preflight_error "--toolchain-cache must be a directory reached without a symlink"
+fi
+
 # Room for the run, checked before anything is copied: its projected scratch must fit under the cap for all
 # of /var/tmp and leave the 20 GiB disk floor free. RAM-backed scratch is refused.
-SCRATCH_ROOT=$(cd "${TMPDIR:-/var/tmp}" && pwd -P)
+SCRATCH_ROOT=$(cd -- "${TMPDIR:-/var/tmp}" 2>/dev/null && pwd -P) || preflight_error "TMPDIR ${TMPDIR:-/var/tmp} is not an accessible directory"
 [[ $(stat -f -c %T "$SCRATCH_ROOT") != tmpfs ]] || die "TMPDIR $SCRATCH_ROOT is a tmpfs; heavy scratch belongs in /var/tmp"
 NEED_KIB=$(( 3 << 19 ))  # 1.5 GiB, or 9 GiB when a proofs stage copies the Lean packages
 [[ $COPY == 0 ]] || ! grep -qs '"proofs"' "$REPO/$MANIFEST" || NEED_KIB=$(( 9 << 20 ))
@@ -120,7 +135,7 @@ if (( USED_KIB + NEED_KIB > CAP << 20 || FREE_KIB - NEED_KIB < 20 << 20 )); then
   exit 75
 fi
 SCRATCH=$(mktemp -d "$SCRATCH_ROOT/uvh-vs.XXXXXXXX")
-trap 'rm -rf "$SCRATCH"' EXIT
+trap 'chmod -R u+w "$SCRATCH" 2>/dev/null || true; rm -rf -- "$SCRATCH"' EXIT
 export TMPDIR=$SCRATCH/tmp CARGO_HOME=$HOME/.cargo CARGO_INCREMENTAL=0
 mkdir -p "$TMPDIR"
 # Repository snapshot digest (uvh_common.snapshot_sha256): .lake/ and .git/ are skipped at any depth,
@@ -220,14 +235,25 @@ run_stage workspace_boundary python3 -IB "$BIN/check-workspace-boundary" --repo-
 # Miri never uses the shared, mutable $HOME/.cache/miri: a concurrent run with other flags would wipe it.
 # MIRI_SYSROOT is the read-only sysroot of the toolchain store, or a private one in this scratch tree.
 MIRI_SYSROOT_DIR=$SCRATCH/miri-sysroot
-if [[ -n $TC && $COPY == 0 && ( -f $R/safety-core/Cargo.toml || -f $R/safety-bindings/Cargo.toml ) ]]; then
-  MIRI_SYSROOT_DIR=$TC/miri-sysroot
-  run_stage miri_sysroot python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
+MIRI_BEFORE=""
+check_sysroot() {
+  python3 -IB -c 'import sys; sys.path.insert(0, sys.argv[1]); import uvh_common as U
 probs, state = U.read_only_tree(sys.argv[2])
+if sys.argv[3] and sys.argv[3] != state:
+    probs.append(f"MIRI_SYSROOT changed during use: {sys.argv[3]} -> {state}")
 print("FAIL: " + "; ".join(probs) + " (create a store with bin/prepare-ro-cache or pass --copy-packages)" if probs else
       f"read-only MIRI_SYSROOT {sys.argv[2]} fingerprint={state}")
-sys.exit(bool(probs))' "$BIN" "$MIRI_SYSROOT_DIR"
-  [[ $(tail -1 "$STAGES" | cut -f2) == PASS ]] || MIRI_SYSROOT_DIR=$SCRATCH/miri-sysroot  # never write to a cache
+sys.exit(bool(probs))' "$BIN" "$MIRI_SYSROOT_DIR" "${1:-}"
+}
+if [[ -n $TC && $COPY == 0 && ( -f $R/safety-core/Cargo.toml || -f $R/safety-bindings/Cargo.toml ) ]]; then
+  MIRI_SYSROOT_DIR=$TC/miri-sysroot
+  run_stage miri_sysroot check_sysroot
+  if [[ $(tail -1 "$STAGES" | cut -f2) == PASS ]]; then
+    MIRI_BEFORE=$(sed -n 's/^.* fingerprint=//p' "$SD/miri_sysroot.log")
+    [[ $MIRI_BEFORE =~ ^[0-9a-f]{64}$ ]] || die "missing Miri sysroot fingerprint"
+  else
+    MIRI_SYSROOT_DIR=$SCRATCH/miri-sysroot  # never write to a cache
+  fi
 fi
 miri_env() {
   local sysroot rustlib
@@ -246,7 +272,7 @@ for ws in safety-core safety-bindings shell; do
     export CARGO_HOME=$SCRATCH/safety-cargo; CFG="--config '$CARGO_HOME/config.toml'"
   else export CARGO_HOME=$HOME/.cargo; fi
   run_stage "$ws.fmt" bash -c "cd '$W' && cargo fmt --all -- --check"
-  run_stage "$ws.clippy" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG clippy --workspace --all-targets --locked --offline -- -D warnings"
+  run_stage "$ws.clippy" "${NODEBUG[@]}" bash -c "cd '$W' && cargo clippy $CFG --workspace --all-targets --locked --offline -- -D warnings"
   COUNT=1 run_stage "$ws.test" "${NODEBUG[@]}" bash -c "cd '$W' && cargo $CFG test --workspace --all-targets --locked --offline"
   # cargo test --doc exits 101 in a workspace without any library target (a binary-only shell).
   if [[ $ws == shell ]] && ( cd "$W" && cargo metadata --no-deps --format-version 1 --locked --offline ) > "$SCRATCH/shell-meta.json" 2>/dev/null \
@@ -284,13 +310,14 @@ sys.exit(1 if any(libs & set(t["kind"]) for p in json.load(open(sys.argv[1]))["p
   for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu s390x-unknown-linux-gnu powerpc-unknown-linux-gnu; do
     COUNT=1 run_stage "$ws.miri.${t%%-*}" bash -c "cd '$W' && export CARGO_HOME='$SCRATCH/miri-home' MIRI_SYSROOT='$MIRI_SYSROOT_DIR' \
       MIRIFLAGS='-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows' \
-      CARGO_TARGET_DIR='$SCRATCH/miri-target' && rustup run nightly-2026-12-01 cargo miri setup --offline --target $t \
+      CARGO_TARGET_DIR='$SCRATCH/miri-target' && rustup run nightly-2026-12-01 cargo miri setup --config '$SCRATCH/miri-home/config.toml' --offline --target $t \
       && rustup run nightly-2026-12-01 cargo miri test --config '$SCRATCH/miri-home/config.toml' --workspace --locked --offline --target $t \
       && ! grep -qiE 'Undefined Behavior|memory leak' '$SD/$ws.miri.${t%%-*}.log'"
     reap "$SCRATCH/miri-target"
   done
   reap "$SCRATCH/miri-home"
 done
+[[ -z $MIRI_BEFORE ]] || run_stage miri_sysroot_unwritten check_sysroot "$MIRI_BEFORE"
 reap "$SCRATCH/miri-sysroot"  # the private one, if this run built it
 export CARGO_HOME=$HOME/.cargo
 [[ $PROFILE != bootstrap-only ]] || record rust.native NOT_APPLICABLE "bootstrap-only: no Cargo workspace (metadata-only commit)"
@@ -444,6 +471,8 @@ for s in stages:  # a later record of the same stage (e.g. the TCK scenario coun
     last[s["stage"]] = s if s["status"] != "PASS" or s["stage"] not in last else last[s["stage"]]
 MIRI = ("x86_64", "i686", "s390x", "powerpc")
 need = ["source.snapshot", "git_guard", "workspace_boundary", "source.unchanged"] + (["offline_deps"] if ndeps else [])
+if last.get("miri_sysroot", {}).get("status") == "PASS":
+    need.append("miri_sysroot_unwritten")
 na_ok = {"git_guard"} if staged else set()
 if profile != "bootstrap-only":
     need += ["proofs", "oracle", "target_elf", "tck", "binding"]
