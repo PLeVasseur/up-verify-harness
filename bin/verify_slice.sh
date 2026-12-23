@@ -34,6 +34,7 @@
 # Charon inherits the same private CARGO_HOME, including its vendor directory.
 # Exit 75 (EX_TEMPFAIL): not started, because this host has no room for the run now; retry later.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 BIN=$HARNESS/bin
 REPO="" MANIFEST="" OUT="" SPEC="" TC="" CORES=8,9 MSG="" DEPS="" STAGED=0 COPY=0 CAP=25

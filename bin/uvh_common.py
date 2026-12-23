@@ -1713,17 +1713,34 @@ def stable_tools():
     return info
 
 
+_ANSI_ESC = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_LIBTEST_OK = re.compile(
+    r"^\s*test (?:[A-Za-z_][A-Za-z0-9_:$-]*(?: - should panic)?|"
+    r"\S+\.rs - [A-Za-z0-9_:.<>]+ \(line \d+\)(?: - (?:compile(?: fail)?|should panic))?)"
+    r" \.\.\. ok\s*$"
+)
+
+
 def tck_summary(text):
     """One complete, unambiguous scenario result across the entire combined log."""
     candidates = []
-    for line in text.splitlines():
+    for raw_line in text.splitlines():
+        line = _ANSI_ESC.sub("", raw_line)
         # A passing feature row includes a free-form scenario title and a step count.
         # The title may itself describe a failed operation.
         if re.fullmatch(r"\s*PASS\s+\S+\.feature:\d+ \[.+\] .+ \(\d+ steps?\)\s*", line):
             continue
-        if re.match(r"\s*(?:FAIL(?:ED)?|SKIP(?:PED)?|UNDEFINED|PENDING)\b", line):
+        # Complete successful libtest rows (e.g. `test steps::pending::retry ... ok`)
+        # are not Gherkin step outcomes.
+        if _LIBTEST_OK.fullmatch(line):
+            continue
+        if re.match(r"\s*(?:\[[^\]]+\]\s*)*(?:FAIL(?:ED)?|SKIP(?:PED)?|UNDEFINED|PENDING)\b", line):
+            return None
+        if re.match(r"\s*error:\s*(?:test failed\b|doctest failed\b|\d+ targets? failed\b|process didn't exit successfully\b)", line, re.I):
             return None
         if re.match(r"\s*test (?:result:\s*FAILED\b|.+ \.\.\. FAILED\b)", line):
+            return None
+        if re.search(r"(?:^|[\s:\]|>])FAILED(?:\s|$|[.,:;!])|\.\.\.\s*FAILED\b", line):
             return None
         if re.search(r"\b(?:scenarios?|steps?)\b", line, re.I) and re.search(
                 r"\b(?:failed|skipped|undefined|pending)\b", line, re.I):

@@ -12,6 +12,7 @@
 #            [--copy-packages] [--var-tmp-cap-gib <1..25>]
 #   --toolchain-cache is a read-only store made once by the harness's bin/prepare-ro-cache.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 die() { echo "verify.sh: $*" >&2; exit 1; }
 for arg in "$@"; do
   case "$arg" in

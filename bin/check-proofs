@@ -532,12 +532,13 @@ def main() -> int:
                      f"--lean-packages {packages} is not a directory reached without a symlink")
             return rc.finish(partial=bool(only), required_checks=required)
         if a.copy_packages:  # `cp -a` of a read-only store keeps its modes: make the copy deletable again
-            for src, dst in ((backend, lw / "tc" / "aeneas" / "backends" / "lean"), (packages, pdir / ".lake" / "packages")):
+            for cid, src, dst in (("lean.stage_packages.aeneas_backend", backend, lw / "tc" / "aeneas" / "backends" / "lean"),
+                                  ("lean.stage_packages.lean_packages", packages, pdir / ".lake" / "packages")):
                 if src:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     r, out = U.run(["cp", "-a", "--", src, dst], log=log)
                     r2, out2 = U.run(["chmod", "-R", "u+w", dst], log=log)
-                    if not rc.check("lean.stage_packages", r == 0 and r2 == 0, (out + out2).strip()[-200:] or str(dst)):
+                    if not rc.check(cid, r == 0 and r2 == 0, (out + out2).strip()[-200:] or str(dst)):
                         return rc.finish(partial=bool(only), required_checks=required)
             store, trusted = None, [lw / "tc" / "aeneas" / "backends" / "lean" if tc else None, pdir / ".lake" / "packages" if packages else None]
         else:

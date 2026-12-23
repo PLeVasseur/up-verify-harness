@@ -325,6 +325,7 @@ def raw_product(root, manifests, lanes, present, role, rc):
     """Veto Cargo references before asking metadata to resolve a product workspace."""
     base = root / U.DIAGNOSTICS
     membership = {w: {} for w in present}
+    early_wire = set()
     for rel in manifests:
         w = rel.parts[0]
         if w not in present:
@@ -337,8 +338,8 @@ def raw_product(root, manifests, lanes, present, role, rc):
         membership[w][rel] = patterns
         deps = list(U.dependency_tables(doc))
         names = {n for alias, actual, _ in deps for n in (alias, actual)}
-        if role == "up-rust" and any(map(wireish, names)):
-            rc.check("up-rust.zero_wire_and_protobuf_crates", False, str(names))
+        if role == "up-rust":
+            early_wire.update(n for n in names if wireish(n))
         paths = [v for k, v in fields(doc) if k in ("path", "build", "workspace") and isinstance(v, str)]
         bad = [v for v in paths if (path.parent / v).resolve().is_relative_to(base)]
         if names.intersection(lanes) or bad:
@@ -353,8 +354,8 @@ def raw_product(root, manifests, lanes, present, role, rc):
         lock = ws / "Cargo.lock"
         names = {p["name"] for p in load_toml(lock).get("package", [])} if lock.is_file() else set()
         rc.check(f"{w}.lockfile_no_diagnostics", not names.intersection(lanes))
-        if role == "up-rust" and any(map(wireish, names)):
-            rc.check("up-rust.zero_wire_and_protobuf_crates", False, str(names))
+        if role == "up-rust":
+            early_wire.update(n for n in names if wireish(n))
         bad = []
         for cur, dirs, files in os.walk(ws):
             dirs[:] = [d for d in dirs if d not in (".git", ".lake") and not U.is_cargo_build_dir(Path(cur) / d)]
@@ -366,6 +367,7 @@ def raw_product(root, manifests, lanes, present, role, rc):
                     if any(k in ("paths", "patch", "replace", "source", "target-dir") for k, _ in fields(load_toml(p))):
                         bad.append(str(p))
         rc.check(f"{w}.no_diagnostic_source_escape", not bad, str(sorted(bad)))
+    return early_wire
 
 
 def resolved_graph(root, metas, lanes, rc):
@@ -438,7 +440,7 @@ def main() -> int:
     manifests = cargo_manifests(root)
     try:
         lanes = audit_lanes(root, a.profile, a.repo_role, trusted, rc)
-        raw_product(root, manifests, lanes, present, a.repo_role, rc)
+        early_wire = raw_product(root, manifests, lanes, present, a.repo_role, rc)
     except (OSError, TypeError, KeyError, ValueError, AttributeError) as exc:
         rc.check("layout.valid_toml", False, str(exc))
         return rc.finish(required_checks=["profile.required_workspaces"])
@@ -547,6 +549,7 @@ def main() -> int:
                 rc.check(f"{w}.{name}.no_bin_target", "bin" not in kinds, f"target kinds {kinds}")
             rc.check(f"{w}.{name}.rust_version", pkg.get("rust_version") == "1.88",
                          f"rust-version={pkg.get('rust_version')!r} (required 1.88)")
+            core_dep_counts = {}
             for dep in pkg["dependencies"]:
                 if name == "up-tck" and dep["name"] in ("up-subscription-core", "up-subscription"):
                     features = pkg["features"]
@@ -571,9 +574,13 @@ def main() -> int:
                     rc.check(f"qm.{name}.direction", False,
                              f"qm path dependency {dep['name']} outside the repository ({dpath})")
                 if w == "qm" and dpath and dpath.is_relative_to(root / "safety-core"):
-                    rc.check(f"qm.{name}.core_dep.{dep['name']}.no_default_features",
+                    kind = dep.get("kind") or "normal"
+                    key = (dep["name"], kind)
+                    core_dep_counts[key] = core_dep_counts.get(key, 0) + 1
+                    suffix = "" if core_dep_counts[key] == 1 else f".{core_dep_counts[key]}"
+                    rc.check(f"qm.{name}.core_dep.{dep['name']}.{kind}{suffix}.no_default_features",
                              dep.get("uses_default_features") is False,
-                             "qm -> safety-core path dependency must set default-features = false")
+                             f"qm -> safety-core {kind} path dependency must set default-features = false")
             libs = [t for t in pkg["targets"] if {"lib", "rlib"} & set(t["kind"])]
             lib = Path(libs[0]["src_path"]) if libs else None
             if w != "qm" or facade:
@@ -658,7 +665,7 @@ def main() -> int:
                      and str(Path(p["manifest_path"]).resolve()) == facade_toml for p in metas["qm"]["packages"]),
                  f"a qm/ in up-rust must hold the facade member up-rust at {facade_toml}")
     if a.repo_role == "up-rust":
-        pb = sorted({n for n in all_names if wireish(n)} | {f"{k}->{d}" for k, ds in declared.items() for d in ds if wireish(d)})
+        pb = sorted(early_wire | {n for n in all_names if wireish(n)} | {f"{k}->{d}" for k, ds in declared.items() for d in ds if wireish(d)})
         rc.check("up-rust.zero_wire_and_protobuf_crates", not pb,
                  f"up-rust never resolves or declares (even optionally) wire repos or Protobuf crates: {pb}")
     core_decl = sorted(declared.get("up-core", set()))
