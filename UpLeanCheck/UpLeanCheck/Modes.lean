@@ -269,7 +269,7 @@ private def bannedKeywords : Array String := #[
   "opaque", "initialize", "builtin_initialize",
   "elab", "elab_rules", "macro", "macro_rules",
   "run_cmd", "run_elab", "run_tac"]
-private def bannedHashCmds : Array String := #["#eval"]
+private def bannedHashCmds : Array String := #["#eval", "#eval!"]
 private def ctorContextKeywords : Array String := #["opaque", "initialize"]
 private def bannedAttrs : Array String :=
   #["implemented_by", "extern", "cpass", "csimp", "init", "builtin_init", "export"]
@@ -419,6 +419,8 @@ private partial def collectLeanFiles (dir : FilePath) (relRev : List String := [
 
 def auditSourceDir (dir : FilePath) (workers : Nat)
     (allowExamplesEval : Bool := false) : IO (Array String) := do
+  if !(← dir.isDir) then
+    return #[s!"HYGIENE_MISSING_SRC_DIR({dir})"]
   let files := (← collectLeanFiles dir).qsort fun a b => a.1.toString < b.1.toString
   return (← parMapBounded workers files fun (p, rel) =>
     auditLeanSourceFile p (allowEval := allowExamplesEval && isUpExamplesRelPath rel)).foldl
@@ -738,13 +740,20 @@ private partial def hasLooseBVarBelow (bound : Nat) : Expr → Bool
   | .mdata _ b | .proj _ _ b => hasLooseBVarBelow bound b
   | _ => false
 
-private partial def peelDepForalls (pEnv : Environment) (genFunSet : Std.HashSet Name)
-    (e : Expr) (k : Nat := 0) : Nat × Expr :=
-  let e := whnfHead pEnv genFunSet e
-  match e with
-  | .forallE _ _ b _ =>
-    if b.hasLooseBVar 0 then peelDepForalls pEnv genFunSet b (k + 1) else (k, e)
-  | _ => (k, e)
+private partial def peelForallHyp (pEnv : Environment) (genFunSet : Std.HashSet Name)
+    (e : Expr) (k : Nat := 0) (guards : Array Expr := #[]) (fuel : Nat := 64) :
+    Nat × Array Expr × Expr :=
+  match fuel with
+  | 0 => (k, guards, e)
+  | fuel + 1 =>
+    let e := whnfHead pEnv genFunSet e
+    match e with
+    | .forallE _ d b _ =>
+      if b.hasLooseBVar 0 then
+        peelForallHyp pEnv genFunSet b (k + 1) (guards.map (·.liftLooseBVars 0 1)) fuel
+      else
+        peelForallHyp pEnv genFunSet (b.lowerLooseBVars 1 1) k (guards.push d) fuel
+    | _ => (k, guards, e)
 
 private def isPatVar (k : Nat) (e : Expr) : Bool :=
   match e.consumeMData with
@@ -795,115 +804,34 @@ private partial def matchForallPattern (k depth : Nat) (pat target : Expr)
     if s1 == s2 && i1 == i2 then matchForallPattern k depth e1 e2 env else none
   | _, _ => none
 
-private partial def matchForallHypBody (pEnv : Environment) (genFunSet : Std.HashSet Name)
-    (k : Nat) (hBody atom : Expr) (fuel : Nat := 8) : Bool :=
-  match fuel with
-  | 0 => false
-  | fuel + 1 =>
-    let (a, afn, aargs) := whnfApp pEnv genFunSet atom
-    let (h, hfn, hargs) := whnfApp pEnv genFunSet hBody
-    if h.isBVar then false
-    else if hfn.isConstOf `And && hargs.size == 2 then
-      matchForallHypBody pEnv genFunSet k hargs[0]! a fuel ||
-      matchForallHypBody pEnv genFunSet k hargs[1]! a fuel
-    else
-      let init := Array.replicate k (none : Option Expr)
-      if afn.isConstOf `Eq && aargs.size == 3 && hfn.isConstOf `Eq && hargs.size == 3 then
-        let hl := whnfHead pEnv genFunSet hargs[1]!
-        let hr := whnfHead pEnv genFunSet hargs[2]!
-        if isPatVar k hl && isPatVar k hr then false
-        else
-          let al := whnfHead pEnv genFunSet aargs[1]!
-          let ar := whnfHead pEnv genFunSet aargs[2]!
-          ((matchForallPattern k 0 hl al init).bind (matchForallPattern k 0 hr ar)).isSome ||
-          ((matchForallPattern k 0 hl ar init).bind (matchForallPattern k 0 hr al)).isSome
-      else if afn.isConstOf `HEq && aargs.size == 4 && hfn.isConstOf `HEq && hargs.size == 4 then
-        let hl := whnfHead pEnv genFunSet hargs[1]!
-        let hr := whnfHead pEnv genFunSet hargs[3]!
-        if isPatVar k hl && isPatVar k hr then false
-        else
-          let al := whnfHead pEnv genFunSet aargs[1]!
-          let ar := whnfHead pEnv genFunSet aargs[3]!
-          ((matchForallPattern k 0 hl al init).bind (matchForallPattern k 0 hr ar)).isSome ||
-          ((matchForallPattern k 0 hl ar init).bind (matchForallPattern k 0 hr al)).isSome
-      else if afn.isConstOf `Iff && aargs.size == 2 && hfn.isConstOf `Iff && hargs.size == 2 then
-        let hl := whnfHead pEnv genFunSet hargs[0]!
-        let hr := whnfHead pEnv genFunSet hargs[1]!
-        if isPatVar k hl && isPatVar k hr then false
-        else
-          let al := whnfHead pEnv genFunSet aargs[0]!
-          let ar := whnfHead pEnv genFunSet aargs[1]!
-          ((matchForallPattern k 0 hl al init).bind (matchForallPattern k 0 hr ar)).isSome ||
-          ((matchForallPattern k 0 hl ar init).bind (matchForallPattern k 0 hr al)).isSome
-      else (matchForallPattern k 0 h a init).isSome
-
-/-- True when normalized `atom` is already supplied verbatim by normalized hypothesis `hyp`
-    (including symmetric `Eq`/`HEq`/`Iff`, `And`, `Exists`, `WP.spec`/`WP.dspec`, and
-    universally quantified instances `∀ x, ...`). -/
-private partial def exprMatchesHyp (pEnv : Environment) (genFunSet : Std.HashSet Name)
-    (atom hyp : Expr) (fuel : Nat := 16) : Bool :=
-  match fuel with
-  | 0 => false
-  | fuel + 1 =>
-    let (a, afn, aargs) := whnfApp pEnv genFunSet atom
-    let (h, hfn, hargs) := whnfApp pEnv genFunSet hyp
-    if exprEqvNoMData a h then true
-    else if afn.isConstOf `And && aargs.size == 2 then
-      exprMatchesHyp pEnv genFunSet aargs[0]! h fuel &&
-      exprMatchesHyp pEnv genFunSet aargs[1]! h fuel
-    else if hfn.isConstOf `And && hargs.size == 2 then
-      exprMatchesHyp pEnv genFunSet a hargs[0]! fuel ||
-      exprMatchesHyp pEnv genFunSet a hargs[1]! fuel
-    else if h.isForall then
-      let (k, hBody) := peelDepForalls pEnv genFunSet h
-      k > 0 && matchForallHypBody pEnv genFunSet k hBody a
-    else if afn.isConstOf `Eq && aargs.size == 3 && hfn.isConstOf `Eq && hargs.size == 3 then
-      let al := whnfHead pEnv genFunSet aargs[1]!
-      let ar := whnfHead pEnv genFunSet aargs[2]!
-      let hl := whnfHead pEnv genFunSet hargs[1]!
-      let hr := whnfHead pEnv genFunSet hargs[2]!
-      (exprEqvNoMData al hl && exprEqvNoMData ar hr) ||
-      (exprEqvNoMData al hr && exprEqvNoMData ar hl)
-    else if afn.isConstOf `HEq && aargs.size == 4 && hfn.isConstOf `HEq && hargs.size == 4 then
-      let al := whnfHead pEnv genFunSet aargs[1]!
-      let ar := whnfHead pEnv genFunSet aargs[3]!
-      let hl := whnfHead pEnv genFunSet hargs[1]!
-      let hr := whnfHead pEnv genFunSet hargs[3]!
-      (exprEqvNoMData al hl && exprEqvNoMData ar hr) ||
-      (exprEqvNoMData al hr && exprEqvNoMData ar hl)
-    else if afn.isConstOf `Iff && aargs.size == 2 && hfn.isConstOf `Iff && hargs.size == 2 then
-      let al := whnfHead pEnv genFunSet aargs[0]!
-      let ar := whnfHead pEnv genFunSet aargs[1]!
-      let hl := whnfHead pEnv genFunSet hargs[0]!
-      let hr := whnfHead pEnv genFunSet hargs[1]!
-      (exprEqvNoMData al hl && exprEqvNoMData ar hr) ||
-      (exprEqvNoMData al hr && exprEqvNoMData ar hl)
-    else if afn.isConstOf `Exists && aargs.size == 2 && hfn.isConstOf `Exists && hargs.size == 2 then
-      exprMatchesHyp pEnv genFunSet
-        (extractPredBody pEnv genFunSet aargs[1]!)
-        (extractPredBody pEnv genFunSet hargs[1]!) fuel
-    else if ((afn.isConstOf `Aeneas.Std.WP.spec && hfn.isConstOf `Aeneas.Std.WP.spec) ||
-             (afn.isConstOf `Aeneas.Std.WP.dspec && hfn.isConstOf `Aeneas.Std.WP.dspec)) &&
-            aargs.size >= 3 && hargs.size >= 3 then
-      exprEqvNoMData (whnfHead pEnv genFunSet aargs[aargs.size - 2]!)
-        (whnfHead pEnv genFunSet hargs[hargs.size - 2]!) &&
-      exprMatchesHyp pEnv genFunSet
-        (extractPredBody pEnv genFunSet aargs[aargs.size - 1]!)
-        (extractPredBody pEnv genFunSet hargs[hargs.size - 1]!) fuel
-    else false
-
-private partial def matchesAnyHyp (pEnv : Environment) (genFunSet : Std.HashSet Name)
-    (hyps : Array Expr) (e : Expr) (fuel : Nat := 16) : Bool :=
-  if hyps.isEmpty then false
-  else match fuel with
-    | 0 => false
-    | fuel + 1 =>
-      let (e, fn, args) := whnfApp pEnv genFunSet e
-      if fn.isConstOf `And && args.size == 2 then
-        matchesAnyHyp pEnv genFunSet hyps args[0]! fuel &&
-        matchesAnyHyp pEnv genFunSet hyps args[1]! fuel
-      else
-        hyps.any fun h => exprMatchesHyp pEnv genFunSet e h fuel
+/-- Instantiate `k` universal pattern vars (`bvar depth..depth+k-1`) using `env` and lower outer
+    context indices (`idx >= depth + k` maps to `idx - k`). Returns `none` if any pattern var is unbound. -/
+private partial def substForallEnv (k depth : Nat) (env : Array (Option Expr)) : Expr → Option Expr
+  | .bvar idx =>
+    if idx < depth then some (.bvar idx)
+    else if idx < depth + k then
+      (env[idx - depth]!).map (·.liftLooseBVars 0 depth)
+    else some (.bvar (idx - k))
+  | .app f a => do
+    let f' ← substForallEnv k depth env f
+    let a' ← substForallEnv k depth env a
+    return .app f' a'
+  | .lam n d b bi => do
+    let d' ← substForallEnv k depth env d
+    let b' ← substForallEnv k (depth + 1) env b
+    return .lam n d' b' bi
+  | .forallE n d b bi => do
+    let d' ← substForallEnv k depth env d
+    let b' ← substForallEnv k (depth + 1) env b
+    return .forallE n d' b' bi
+  | .letE n t v b nd => do
+    let t' ← substForallEnv k depth env t
+    let v' ← substForallEnv k depth env v
+    let b' ← substForallEnv k (depth + 1) env b
+    return .letE n t' v' b' nd
+  | .mdata m b => (substForallEnv k depth env b).map (.mdata m)
+  | .proj s i b => (substForallEnv k depth env b).map (.proj s i)
+  | e => some e
 
 private def isTrivialPropInductive (pEnv : Environment) (indName : Name) : Bool :=
   match pEnv.find? indName with
@@ -1042,6 +970,133 @@ private partial def isFalseConcl (pEnv : Environment) (genFunSet : Std.HashSet N
       isFalseConcl pEnv genFunSet (extractPredBody pEnv genFunSet args[1]!) fuel)
 
 mutual
+  private partial def matchForallHypBody (pEnv : Environment) (genFunSet : Std.HashSet Name)
+      (hyps : Array Expr) (k : Nat) (guards : Array Expr) (hBody atom : Expr)
+      (fuel : Nat := 8) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel + 1 =>
+      let (a, afn, aargs) := whnfApp pEnv genFunSet atom
+      let (h, hfn, hargs) := whnfApp pEnv genFunSet hBody
+      if h.isBVar then false
+      else if hfn.isConstOf `And && hargs.size == 2 then
+        matchForallHypBody pEnv genFunSet hyps k guards hargs[0]! a fuel ||
+        matchForallHypBody pEnv genFunSet hyps k guards hargs[1]! a fuel
+      else if h.isForall then
+        let (k', guards', hBody') := peelForallHyp pEnv genFunSet h k guards
+        matchForallHypBody pEnv genFunSet hyps k' guards' hBody' a fuel
+      else
+        let guardsOk (env? : Option (Array (Option Expr))) : Bool :=
+          match env? with
+          | none => false
+          | some env =>
+            guards.all fun g =>
+              match substForallEnv k 0 env g with
+              | some g' => isTrivialConcl pEnv genFunSet hyps g' fuel
+              | none => false
+        let init := Array.replicate k (none : Option Expr)
+        if afn.isConstOf `Eq && aargs.size == 3 && hfn.isConstOf `Eq && hargs.size == 3 then
+          let hl := whnfHead pEnv genFunSet hargs[1]!
+          let hr := whnfHead pEnv genFunSet hargs[2]!
+          if isPatVar k hl && isPatVar k hr then false
+          else
+            let al := whnfHead pEnv genFunSet aargs[1]!
+            let ar := whnfHead pEnv genFunSet aargs[2]!
+            guardsOk ((matchForallPattern k 0 hl al init).bind (matchForallPattern k 0 hr ar)) ||
+            guardsOk ((matchForallPattern k 0 hl ar init).bind (matchForallPattern k 0 hr al))
+        else if afn.isConstOf `HEq && aargs.size == 4 && hfn.isConstOf `HEq && hargs.size == 4 then
+          let hl := whnfHead pEnv genFunSet hargs[1]!
+          let hr := whnfHead pEnv genFunSet hargs[3]!
+          if isPatVar k hl && isPatVar k hr then false
+          else
+            let al := whnfHead pEnv genFunSet aargs[1]!
+            let ar := whnfHead pEnv genFunSet aargs[3]!
+            guardsOk ((matchForallPattern k 0 hl al init).bind (matchForallPattern k 0 hr ar)) ||
+            guardsOk ((matchForallPattern k 0 hl ar init).bind (matchForallPattern k 0 hr al))
+        else if afn.isConstOf `Iff && aargs.size == 2 && hfn.isConstOf `Iff && hargs.size == 2 then
+          let hl := whnfHead pEnv genFunSet hargs[0]!
+          let hr := whnfHead pEnv genFunSet hargs[1]!
+          if isPatVar k hl && isPatVar k hr then false
+          else
+            let al := whnfHead pEnv genFunSet aargs[0]!
+            let ar := whnfHead pEnv genFunSet aargs[1]!
+            guardsOk ((matchForallPattern k 0 hl al init).bind (matchForallPattern k 0 hr ar)) ||
+            guardsOk ((matchForallPattern k 0 hl ar init).bind (matchForallPattern k 0 hr al))
+        else guardsOk (matchForallPattern k 0 h a init)
+
+  /-- True when normalized `atom` is already supplied verbatim by normalized hypothesis `hyp`
+      (including symmetric `Eq`/`HEq`/`Iff`, `And`, `Exists`, `WP.spec`/`WP.dspec`, implications
+      with satisfied guards, and universally quantified instances `∀ x, ...`). -/
+  private partial def exprMatchesHyp (pEnv : Environment) (genFunSet : Std.HashSet Name)
+      (hyps : Array Expr) (atom hyp : Expr) (fuel : Nat := 16) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel + 1 =>
+      let (a, afn, aargs) := whnfApp pEnv genFunSet atom
+      let (h, hfn, hargs) := whnfApp pEnv genFunSet hyp
+      if exprEqvNoMData a h then true
+      else if afn.isConstOf `And && aargs.size == 2 then
+        exprMatchesHyp pEnv genFunSet hyps aargs[0]! h fuel &&
+        exprMatchesHyp pEnv genFunSet hyps aargs[1]! h fuel
+      else if hfn.isConstOf `And && hargs.size == 2 then
+        exprMatchesHyp pEnv genFunSet hyps a hargs[0]! fuel ||
+        exprMatchesHyp pEnv genFunSet hyps a hargs[1]! fuel
+      else if h.isForall then
+        let (k, guards, hBody) := peelForallHyp pEnv genFunSet h
+        if k == 0 then
+          !guards.isEmpty &&
+          guards.all (fun g => isTrivialConcl pEnv genFunSet hyps g fuel) &&
+          exprMatchesHyp pEnv genFunSet hyps a hBody fuel
+        else
+          matchForallHypBody pEnv genFunSet hyps k guards hBody a fuel
+      else if afn.isConstOf `Eq && aargs.size == 3 && hfn.isConstOf `Eq && hargs.size == 3 then
+        let al := whnfHead pEnv genFunSet aargs[1]!
+        let ar := whnfHead pEnv genFunSet aargs[2]!
+        let hl := whnfHead pEnv genFunSet hargs[1]!
+        let hr := whnfHead pEnv genFunSet hargs[2]!
+        (exprEqvNoMData al hl && exprEqvNoMData ar hr) ||
+        (exprEqvNoMData al hr && exprEqvNoMData ar hl)
+      else if afn.isConstOf `HEq && aargs.size == 4 && hfn.isConstOf `HEq && hargs.size == 4 then
+        let al := whnfHead pEnv genFunSet aargs[1]!
+        let ar := whnfHead pEnv genFunSet aargs[3]!
+        let hl := whnfHead pEnv genFunSet hargs[1]!
+        let hr := whnfHead pEnv genFunSet hargs[3]!
+        (exprEqvNoMData al hl && exprEqvNoMData ar hr) ||
+        (exprEqvNoMData al hr && exprEqvNoMData ar hl)
+      else if afn.isConstOf `Iff && aargs.size == 2 && hfn.isConstOf `Iff && hargs.size == 2 then
+        let al := whnfHead pEnv genFunSet aargs[0]!
+        let ar := whnfHead pEnv genFunSet aargs[1]!
+        let hl := whnfHead pEnv genFunSet hargs[0]!
+        let hr := whnfHead pEnv genFunSet hargs[1]!
+        (exprEqvNoMData al hl && exprEqvNoMData ar hr) ||
+        (exprEqvNoMData al hr && exprEqvNoMData ar hl)
+      else if afn.isConstOf `Exists && aargs.size == 2 && hfn.isConstOf `Exists && hargs.size == 2 then
+        exprMatchesHyp pEnv genFunSet (liftHyps hyps 1)
+          (extractPredBody pEnv genFunSet aargs[1]!)
+          (extractPredBody pEnv genFunSet hargs[1]!) fuel
+      else if ((afn.isConstOf `Aeneas.Std.WP.spec && hfn.isConstOf `Aeneas.Std.WP.spec) ||
+               (afn.isConstOf `Aeneas.Std.WP.dspec && hfn.isConstOf `Aeneas.Std.WP.dspec)) &&
+              aargs.size >= 3 && hargs.size >= 3 then
+        exprEqvNoMData (whnfHead pEnv genFunSet aargs[aargs.size - 2]!)
+          (whnfHead pEnv genFunSet hargs[hargs.size - 2]!) &&
+        exprMatchesHyp pEnv genFunSet (liftHyps hyps 1)
+          (extractPredBody pEnv genFunSet aargs[aargs.size - 1]!)
+          (extractPredBody pEnv genFunSet hargs[hargs.size - 1]!) fuel
+      else false
+
+  private partial def matchesAnyHyp (pEnv : Environment) (genFunSet : Std.HashSet Name)
+      (hyps : Array Expr) (e : Expr) (fuel : Nat := 16) : Bool :=
+    if hyps.isEmpty then false
+    else match fuel with
+      | 0 => false
+      | fuel + 1 =>
+        let (e, fn, args) := whnfApp pEnv genFunSet e
+        if fn.isConstOf `And && args.size == 2 then
+          matchesAnyHyp pEnv genFunSet hyps args[0]! fuel &&
+          matchesAnyHyp pEnv genFunSet hyps args[1]! fuel
+        else
+          hyps.any fun h => exprMatchesHyp pEnv genFunSet hyps e h fuel
+
   private partial def collectConjAtoms (pEnv : Environment) (genFunSet : Std.HashSet Name)
       (binderStack : List Nat) (nextId : Nat) (existVars : Std.HashSet Nat)
       (hyps : Array Expr) (e : Expr) (acc : Array ConjAtom := #[]) (fuel : Nat := 512) :
@@ -1086,32 +1141,35 @@ mutual
          nextId, existVars)
 
   private partial def isAbsurdHyp (pEnv : Environment) (genFunSet : Std.HashSet Name)
-      (h : Expr) : Bool :=
-    let (_, fn, args) := whnfApp pEnv genFunSet h
-    if fn.isConstOf `False || fn.isConstOf `Empty || fn.isConstOf `PEmpty then true
-    else if fn.isConstOf `Not && args.size == 1 then isTrivialConcl pEnv genFunSet #[] args[0]!
-    else if fn.isConstOf `Eq && args.size == 3 then
-      areDistinctGroundVals pEnv genFunSet args[1]! args[2]!
-    else if fn.isConstOf `HEq && args.size == 4 then
-      exprEqvNoMData (whnfHead pEnv genFunSet args[0]!) (whnfHead pEnv genFunSet args[2]!) &&
-      areDistinctGroundVals pEnv genFunSet args[1]! args[3]!
-    else if fn.isConstOf `Nat.lt && args.size == 2 then
-      match natLitVal? pEnv genFunSet args[0]!, natLitVal? pEnv genFunSet args[1]! with
-      | some x, some y => x >= y
-      | _, _ => false
-    else if fn.isConstOf `LT.lt && args.size == 4 && args[0]!.consumeMData.isConstOf `Nat then
-      match natLitVal? pEnv genFunSet args[2]!, natLitVal? pEnv genFunSet args[3]! with
-      | some x, some y => x >= y
-      | _, _ => false
-    else if fn.isConstOf `Nat.le && args.size == 2 then
-      match natLitVal? pEnv genFunSet args[0]!, natLitVal? pEnv genFunSet args[1]! with
-      | some x, some y => x > y
-      | _, _ => false
-    else if fn.isConstOf `LE.le && args.size == 4 && args[0]!.consumeMData.isConstOf `Nat then
-      match natLitVal? pEnv genFunSet args[2]!, natLitVal? pEnv genFunSet args[3]! with
-      | some x, some y => x > y
-      | _, _ => false
-    else false
+      (h : Expr) (fuel : Nat := 64) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel + 1 =>
+      let (_, fn, args) := whnfApp pEnv genFunSet h
+      if fn.isConstOf `False || fn.isConstOf `Empty || fn.isConstOf `PEmpty then true
+      else if fn.isConstOf `Not && args.size == 1 then isTrivialConcl pEnv genFunSet #[] args[0]! fuel
+      else if fn.isConstOf `Eq && args.size == 3 then
+        areDistinctGroundVals pEnv genFunSet args[1]! args[2]!
+      else if fn.isConstOf `HEq && args.size == 4 then
+        exprEqvNoMData (whnfHead pEnv genFunSet args[0]!) (whnfHead pEnv genFunSet args[2]!) &&
+        areDistinctGroundVals pEnv genFunSet args[1]! args[3]!
+      else if fn.isConstOf `Nat.lt && args.size == 2 then
+        match natLitVal? pEnv genFunSet args[0]!, natLitVal? pEnv genFunSet args[1]! with
+        | some x, some y => x >= y
+        | _, _ => false
+      else if fn.isConstOf `LT.lt && args.size == 4 && args[0]!.consumeMData.isConstOf `Nat then
+        match natLitVal? pEnv genFunSet args[2]!, natLitVal? pEnv genFunSet args[3]! with
+        | some x, some y => x >= y
+        | _, _ => false
+      else if fn.isConstOf `Nat.le && args.size == 2 then
+        match natLitVal? pEnv genFunSet args[0]!, natLitVal? pEnv genFunSet args[1]! with
+        | some x, some y => x > y
+        | _, _ => false
+      else if fn.isConstOf `LE.le && args.size == 4 && args[0]!.consumeMData.isConstOf `Nat then
+        match natLitVal? pEnv genFunSet args[2]!, natLitVal? pEnv genFunSet args[3]! with
+        | some x, some y => x > y
+        | _, _ => false
+      else false
 
   /-- Reject tautologies (`True`, 0-field `Prop` wrappers, `x = x`, `HEq x x`, `P ↔ P`, `False ↔ _`,
       vacuous `Or`, vacuous `∃ r, fn x = r`, `WP.spec _ (fun _ => True)`) and hypothesis-restated
@@ -1122,7 +1180,7 @@ mutual
     | 0 => false
     | fuel + 1 =>
       let (e, fn, args) := whnfApp pEnv genFunSet e
-      if matchesAnyHyp pEnv genFunSet hyps e then true
+      if matchesAnyHyp pEnv genFunSet hyps e (min fuel 16) then true
       else if fn.isConstOf `True then true
       else if (match fn with | .const c _ => isTrivialPropInductive pEnv c | _ => false) then true
       else if fn.isConstOf `Eq && args.size == 3 then
@@ -1154,7 +1212,7 @@ mutual
         match e with
         | .forallE _ d b _ =>
           let nextHyps := flattenAndHyps pEnv genFunSet (d.liftLooseBVars 0 1) (liftHyps hyps 1)
-          isAbsurdHyp pEnv genFunSet d || isTrivialConcl pEnv genFunSet nextHyps b fuel
+          isAbsurdHyp pEnv genFunSet d fuel || isTrivialConcl pEnv genFunSet nextHyps b fuel
         | _ => false
       else false
 
@@ -1162,7 +1220,7 @@ mutual
       (genFunSet : Std.HashSet Name) (atoms : Array ConjAtom)
       (existVars : Std.HashSet Nat) (fuel : Nat := 512) : Array Bool := Id.run do
     let mut active : Array Bool := atoms.map fun a =>
-      !matchesAnyHyp pEnv genFunSet a.hyps a.expr &&
+      !matchesAnyHyp pEnv genFunSet a.hyps a.expr (min fuel 16) &&
       !isTrivialConcl pEnv genFunSet a.hyps a.expr fuel
     if existVars.isEmpty then return active
     let mut changed := true
@@ -1920,6 +1978,25 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
             ciChainOf := ciChainOf.insert m (m :: chain)
             ciChanged := true
             break
+  let mut upTargetsOf : Std.HashMap Name (Std.HashSet Name) := {}
+  let mut upChanged := true
+  while upChanged do
+    upChanged := false
+    for idx in [:pEnv.header.moduleNames.size] do
+      let m := pEnv.header.moduleNames[idx]!
+      if !isUpMod m && !isUpCiMod m then
+        let mut cur := upTargetsOf.getD m {}
+        let origSize := cur.size
+        for imp in pEnv.header.moduleData[idx]!.imports do
+          let d := imp.module
+          if isUpCiMod d then continue
+          else if isUpMod d then
+            cur := cur.insert d
+          else if let some targets := upTargetsOf.get? d then
+            for t in targets do cur := cur.insert t
+        if cur.size > origSize then
+          upTargetsOf := upTargetsOf.insert m cur
+          upChanged := true
   for idx in targetModIdxs do
     let mod := pEnv.header.moduleNames[idx]!
     if isUpCiMod mod then continue
@@ -1934,6 +2011,25 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
         seenClassErrs := seenClassErrs.insert e
         errs := errs.push e
     | .ok (srcL, srcR) =>
+      let checkUpEdge (edge : String) (target : Name)
+          (errs : Array String) (seenClassErrs : Std.HashSet String) :
+          Array String × Std.HashSet String :=
+        match classifyUpMod target with
+        | .error e =>
+          if seenClassErrs.contains e then (errs, seenClassErrs)
+          else (errs.push e, seenClassErrs.insert e)
+        | .ok (dstL, dstR) =>
+          let errs :=
+            if allowedRole srcR dstR then errs
+            else errs.push <|
+              s!"LAYERING_ROLE_VIOLATION({edge}: " ++
+              s!"role {roleName srcR} cannot import {roleName dstR})"
+          let errs :=
+            if allowedLayer srcL dstL then errs
+            else errs.push <|
+              s!"LAYERING_RANK_VIOLATION({edge}: " ++
+              s!"[{layerName srcL}:{layerRank srcL} -> {layerName dstL}:{layerRank dstL}])"
+          (errs, seenClassErrs)
       for imp in pEnv.header.moduleData[idx]!.imports do
         let dst := imp.module
         if !isUpCiMod dst then
@@ -1942,20 +2038,15 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
               let chain := if w == dst then s!"{dst}" else s!"{dst} ->* {w}"
               errs := errs.push s!"LAYERING_WIRE_IN_NEUTRAL({mod} -> {chain})"
           if isUpMod dst then
-            match classifyUpMod dst with
-            | .error e =>
-              if !seenClassErrs.contains e then
-                seenClassErrs := seenClassErrs.insert e
-                errs := errs.push e
-            | .ok (dstL, dstR) =>
-              if !allowedRole srcR dstR then
-                errs := errs.push <|
-                  s!"LAYERING_ROLE_VIOLATION({mod} -> {dst}: " ++
-                  s!"role {roleName srcR} cannot import {roleName dstR})"
-              if !allowedLayer srcL dstL then
-                errs := errs.push <|
-                  s!"LAYERING_RANK_VIOLATION({mod} -> {dst}: " ++
-                  s!"[{layerName srcL}:{layerRank srcL} -> {layerName dstL}:{layerRank dstL}])"
+            let (errs', seen') := checkUpEdge s!"{mod} -> {dst}" dst errs seenClassErrs
+            errs := errs'
+            seenClassErrs := seen'
+          else if let some targets := upTargetsOf.get? dst then
+            for target in targets.toArray.qsort Name.lt do
+              let (errs', seen') :=
+                checkUpEdge s!"{mod} -> {dst} ->* {target}" target errs seenClassErrs
+              errs := errs'
+              seenClassErrs := seen'
   return errs
 
 /-- Run `spec-audit` mode: load env, immediately flush `ROOTS_READY`, then run parallel kernel

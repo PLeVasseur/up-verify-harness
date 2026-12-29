@@ -267,7 +267,7 @@ def main (args : List String) : IO UInt32 := do
           return ← emitFatal opts.jsonOut opts.mode rootNames s!"CLI_ERROR(invalid --gen-prefix '{p}')"
     initEnvSearchPath extraOleanDirs opts.packagesJson?
     let workers ← resolveWorkers opts.jobs?
-    let auditSrcDirs := if !opts.srcDirs.isEmpty then opts.srcDirs else projectDirs
+    let auditSrcDirs := (projectDirs ++ opts.srcDirs).eraseDups
     let res ← if opts.mode == "proofs" then
         runProofs rootNames genPrefix? opts.nonNeutral auditSrcDirs opts.exportRoots?
           opts.emitNanodaRoots workers

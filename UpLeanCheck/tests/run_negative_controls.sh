@@ -40,8 +40,9 @@ CASES=(
   Clean Sorry Axiom Native CharLit Vacuous Wire NoBridge
   SetOptStr AttrCsimp WireE2E WireNeutral
   CircHyp CircSymm CircAnd CircForall GenuineEq
+  CircTrueImp CircImp CircImpSameConcl CircForallImp StrongIndOk
   ExistsLegit ExistsVacEta WpFakePost WpConstTrue WpRealPost
-  RawQuote InterpQuote RawInterpClean
+  RawQuote InterpQuote RawInterpClean EvalBang
 )
 mkdir -p \
   "$WORK/Aeneas/Std" \
@@ -49,9 +50,12 @@ mkdir -p \
   "$WORK/UPProtocol/Spec/Wires" \
   "$WORK/UPProtocol/Spec/Profile/Wires" \
   "$WORK/UPProtocol/Spec/Safety" \
+  "$WORK/UPProtocol/Thm/Safety" \
   "$WORK/UPProtocolCI" \
   "$WORK/ModA" "$WORK/ModB" "$WORK/ModC" \
-  "$WORK/CaseSetOptEof" "$WORK/CaseUnclosedLex"
+  "$WORK/CaseSetOptEof" "$WORK/CaseUnclosedLex" \
+  "$WORK/CaseExamplesEvalBang/UPProtocol/Examples" \
+  "$WORK/CaseExamplesEvalOk/UPProtocol/Examples"
 for c in "${CASES[@]}"; do mkdir -p "$WORK/Case$c"; done
 
 cat <<'EOF' >"$WORK/lakefile.toml"
@@ -62,6 +66,8 @@ defaultTargets = [
   "UPProtocolCI",
   "Shared",
   "SharedClean",
+  "HelperBridge",
+  "HelperOk",
   "UPProtocol",
   "CaseClean",
   "CaseSorry",
@@ -80,6 +86,11 @@ defaultTargets = [
   "CaseCircAnd",
   "CaseCircForall",
   "CaseGenuineEq",
+  "CaseCircTrueImp",
+  "CaseCircImp",
+  "CaseCircImpSameConcl",
+  "CaseCircForallImp",
+  "CaseStrongIndOk",
   "CaseExistsLegit",
   "CaseExistsVacEta",
   "CaseWpFakePost",
@@ -88,6 +99,7 @@ defaultTargets = [
   "CaseRawQuote",
   "CaseInterpQuote",
   "CaseRawInterpClean",
+  "CaseEvalBang",
 ]
 [leanOptions]
 autoImplicit = false
@@ -105,11 +117,20 @@ roots = ["Shared"]
 name = "SharedClean"
 roots = ["SharedClean"]
 [[lean_lib]]
+name = "HelperBridge"
+roots = ["HelperBridge"]
+[[lean_lib]]
+name = "HelperOk"
+roots = ["HelperOk"]
+[[lean_lib]]
 name = "UPProtocol"
 roots = [
   "UPProtocol.Spec.Core",
   "UPProtocol.Spec.Basics.IndirectCi",
   "UPProtocol.Spec.Basics.IndirectClean",
+  "UPProtocol.Spec.Basics.HelperLeak",
+  "UPProtocol.Spec.Basics.HelperOkTarget",
+  "UPProtocol.Spec.Basics.HelperClean",
   "UPProtocol.Spec.Wires.Protobuf",
   "UPProtocol.Spec.Wires",
   "UPProtocol.Spec.Wires.Profile",
@@ -120,6 +141,7 @@ roots = [
   "UPProtocol.Spec.Safety.WireLeak",
   "UPProtocol.Spec.Safety.E2ELeak",
   "UPProtocol.Spec.Safety.NeutralOk",
+  "UPProtocol.Thm.Safety.Target",
 ]
 [[lean_lib]]
 name = "ModA"
@@ -169,6 +191,42 @@ import SharedClean
 namespace UPProtocol.Spec.Basics.IndirectClean
 def okFlag : Nat := cleanFlag
 end UPProtocol.Spec.Basics.IndirectClean
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Thm/Safety/Target.lean"
+namespace UPProtocol.Thm.Safety.Target
+def safetyTarget : Nat := 1
+end UPProtocol.Thm.Safety.Target
+EOF
+
+cat <<'EOF' >"$WORK/HelperBridge.lean"
+import UPProtocol.Thm.Safety.Target
+def bridgedTarget : Nat := UPProtocol.Thm.Safety.Target.safetyTarget
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Basics/HelperLeak.lean"
+import HelperBridge
+namespace UPProtocol.Spec.Basics.HelperLeak
+def leakedViaHelper : Nat := bridgedTarget
+end UPProtocol.Spec.Basics.HelperLeak
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Basics/HelperOkTarget.lean"
+namespace UPProtocol.Spec.Basics.HelperOkTarget
+def okTarget : Nat := 2
+end UPProtocol.Spec.Basics.HelperOkTarget
+EOF
+
+cat <<'EOF' >"$WORK/HelperOk.lean"
+import UPProtocol.Spec.Basics.HelperOkTarget
+def okBridged : Nat := UPProtocol.Spec.Basics.HelperOkTarget.okTarget
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Basics/HelperClean.lean"
+import HelperOk
+namespace UPProtocol.Spec.Basics.HelperClean
+def cleanViaHelper : Nat := okBridged
+end UPProtocol.Spec.Basics.HelperClean
 EOF
 
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Core.lean"
@@ -399,6 +457,48 @@ theorem double_eq_cond (n : Nat) (h : n > 0) :
   let _ := h
   rfl
 EOF
+cat <<'EOF' >"$WORK/CaseCircTrueImp/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge_true_imp (n : Nat)
+    (h : True → ModC.actual n = UPProtocol.Spec.Core.specDouble n) :
+    ModC.actual n = UPProtocol.Spec.Core.specDouble n := h trivial
+EOF
+cat <<'EOF' >"$WORK/CaseCircImp/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge_imp (n : Nat) (hn : n > 0)
+    (h : n > 0 → ModC.actual n = UPProtocol.Spec.Core.specDouble n) :
+    ModC.actual n = UPProtocol.Spec.Core.specDouble n := h hn
+EOF
+cat <<'EOF' >"$WORK/CaseCircImpSameConcl/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge_imp_same (n : Nat)
+    (h : n > 0 → ModC.actual n = UPProtocol.Spec.Core.specDouble n) :
+    n > 0 → ModC.actual n = UPProtocol.Spec.Core.specDouble n := h
+EOF
+cat <<'EOF' >"$WORK/CaseCircForallImp/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge_forall_imp (n : Nat) (hn : n > 0)
+    (h : ∀ m, m > 0 → ModC.actual m = UPProtocol.Spec.Core.specDouble m) :
+    ModC.actual n = UPProtocol.Spec.Core.specDouble n := h n hn
+EOF
+cat <<'EOF' >"$WORK/CaseStrongIndOk/Proof.lean"
+import ModA.Funs
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem strong_ind_ok (n : Nat)
+    (ih : ∀ m, m < n → ModA.double m = Except.ok (UPProtocol.Spec.Core.specDouble m)) :
+    ModA.double n = Except.ok (UPProtocol.Spec.Core.specDouble n) := by
+  let _ := ih
+  rfl
+theorem cond_const_ok (n : Nat) (hn : n > 0) :
+    ModC.actual 1 = UPProtocol.Spec.Core.specDouble 1 := by
+  let _ := hn
+  rfl
+EOF
 cat <<'EOF' >"$WORK/CaseExistsLegit/Proof.lean"
 import ModA.Funs
 import UPProtocol.Spec.Core
@@ -469,6 +569,19 @@ theorem double_raw_ok (n : Nat) :
 EOF
 cat <<'EOF' >"$WORK/CaseUnclosedLex/Bad.lean"
 def unclosedRaw : String := r#"missing closing delimiter
+EOF
+cat <<'EOF' >"$WORK/CaseEvalBang/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+#eval! 1 + 1
+theorem double_eval_bang (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseExamplesEvalBang/UPProtocol/Examples/Demo.lean"
+#eval! 1 + 1
+EOF
+cat <<'EOF' >"$WORK/CaseExamplesEvalOk/UPProtocol/Examples/Demo.lean"
+#eval 1 + 1
 EOF
 
 if ! (cd "$WORK" && lake --no-cache build) >"$WORK/lake.log" 2>&1; then
@@ -593,6 +706,50 @@ check_fail "u2:interp_str_hide" CaseInterpQuote.Proof "$WORK/CaseInterpQuote" \
 check_pass "u3:raw_interp_ok" CaseRawInterpClean.Proof "$WORK/CaseRawInterpClean"
 check_fail "u4:unclosed_lex" CaseClean.Proof "$WORK/CaseUnclosedLex" \
   "HYGIENE_UNCLOSED_LEXICAL_STATE"
+check_fail "v1:circ_true_imp" CaseCircTrueImp.Proof "$WORK/CaseCircTrueImp" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "v2:circ_imp" CaseCircImp.Proof "$WORK/CaseCircImp" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "v3:circ_imp_same_concl" CaseCircImpSameConcl.Proof "$WORK/CaseCircImpSameConcl" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "v4:circ_forall_imp" CaseCircForallImp.Proof "$WORK/CaseCircForallImp" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_pass "v5:strong_ind_ok" CaseStrongIndOk.Proof "$WORK/CaseStrongIndOk"
+ULC_MODE=spec-audit check_fail \
+  "w1:helper_layer_leak" UPProtocol.Spec.Basics.HelperLeak "$WORK/UPProtocol/Spec/Basics" \
+  "LAYERING_ROLE_VIOLATION" "LAYERING_RANK_VIOLATION" \
+  "UPProtocol.Spec.Basics.HelperLeak -> HelperBridge ->* UPProtocol.Thm.Safety.Target"
+ULC_MODE=spec-audit check_pass \
+  "w2:helper_layer_ok" UPProtocol.Spec.Basics.HelperClean "$WORK/UPProtocol/Spec/Basics"
+check_fail "x1:eval_bang" CaseEvalBang.Proof "$WORK/CaseEvalBang" \
+  "HYGIENE_FORBIDDEN_TOKEN" "#eval!"
+ULC_MODE=spec-audit check_fail \
+  "x2:examples_eval_bang" UPProtocol.Spec.Safety.NeutralOk "$WORK/CaseExamplesEvalBang" \
+  "HYGIENE_FORBIDDEN_TOKEN" "#eval!"
+ULC_MODE=spec-audit check_pass \
+  "x3:examples_eval_ok" UPProtocol.Spec.Safety.NeutralOk "$WORK/CaseExamplesEvalOk"
+
+y_out=""
+y_rc=0
+if y_out="$("$ULC" proofs CaseClean.Proof --olean-dir "$OLEAN_DIR" \
+  --project "$WORK/CaseSetOptEof" --src-dir "$WORK/CaseClean" --jobs 2 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [y1:project_plus_src]: expected FAIL, got PASS:\n%s\n' "$y_out" >&2
+else
+  y_rc=$?
+  if grep -Fq -- "HYGIENE_FORBIDDEN_SET_OPTION" <<<"$y_out"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [y1:project_plus_src]: rejected as expected (exit %d)\n' "$y_rc"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [y1:project_plus_src]: exit %d missing HYGIENE_FORBIDDEN_SET_OPTION:\n%s\n' \
+      "$y_rc" "$y_out" >&2
+  fi
+fi
+
+check_fail "y2:missing_src_dir" CaseClean.Proof "$WORK/DoesNotExist" "HYGIENE_MISSING_SRC_DIR"
+check_pass "y3:project_plus_src_ok" CaseClean.Proof "$WORK/CaseRawInterpClean" \
+  --project "$WORK/CaseClean"
 
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
