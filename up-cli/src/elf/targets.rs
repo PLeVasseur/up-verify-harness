@@ -168,8 +168,12 @@ pub fn infer_target_for_elf(
     elf_class: u8,
     e_machine: u16,
     arm_profile: Option<char>,
+    arm_cpu_arch: Option<u64>,
 ) -> Option<&'static TargetSpec> {
     match (elf_class, e_machine) {
+        (32, EM_ARM) if arm_profile == Some('R') && arm_cpu_arch == Some(15) => {
+            find_target("armv8r-none-eabihf")
+        }
         (32, EM_ARM) if arm_profile == Some('R') => find_target("armv7r-none-eabihf"),
         (32, EM_ARM) => find_target("thumbv7em-none-eabihf"),
         (32, EM_RISCV) => find_target("riscv32imac-unknown-none-elf"),
@@ -235,21 +239,25 @@ mod tests {
     #[test]
     fn infer_target_maps_elf_headers_cleanly() {
         assert_eq!(
-            infer_target_for_elf(32, EM_ARM, Some('M')).map(|t| t.triple),
+            infer_target_for_elf(32, EM_ARM, Some('M'), Some(13)).map(|t| t.triple),
             Some("thumbv7em-none-eabihf")
         );
         assert_eq!(
-            infer_target_for_elf(32, EM_ARM, Some('R')).map(|t| t.triple),
+            infer_target_for_elf(32, EM_ARM, Some('R'), Some(10)).map(|t| t.triple),
             Some("armv7r-none-eabihf")
         );
         assert_eq!(
-            infer_target_for_elf(32, EM_RISCV, None).map(|t| t.triple),
+            infer_target_for_elf(32, EM_ARM, Some('R'), Some(15)).map(|t| t.triple),
+            Some("armv8r-none-eabihf")
+        );
+        assert_eq!(
+            infer_target_for_elf(32, EM_RISCV, None, None).map(|t| t.triple),
             Some("riscv32imac-unknown-none-elf")
         );
         assert_eq!(
-            infer_target_for_elf(64, EM_AARCH64, None).map(|t| t.triple),
+            infer_target_for_elf(64, EM_AARCH64, None, None).map(|t| t.triple),
             Some("aarch64-unknown-none-softfloat")
         );
-        assert!(infer_target_for_elf(64, 62, None).is_none());
+        assert!(infer_target_for_elf(64, 62, None, None).is_none());
     }
 }

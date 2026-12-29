@@ -14,7 +14,8 @@ use regex::Regex;
 use tempfile::TempDir;
 
 use crate::common::{
-    CliError, Failure, canonical_or, configure_warm_cargo, find_tool, fnv1a_64, run_cmd_capture,
+    CliError, Failure, canonical_or, configure_warm_cargo, find_tool, fnv1a_64, format_cmd_failure,
+    run_cmd_capture,
 };
 use crate::elf::targets::{QemuMachine, TargetSpec};
 
@@ -168,7 +169,12 @@ fn probe_rustc(ch: &str) -> Result<(PathBuf, String, String, PathBuf), CliError>
         if out.success() {
             return Ok(out.stdout);
         }
-        let m = format!("`rustc +{ch} {}` rc={}", args.join(" "), out.exit_code);
+        let (_, diag) = format_cmd_failure(&out.stderr, &out.stdout, "rustc probe failed");
+        let m = format!(
+            "`rustc +{ch} {}` rc={}: {diag}",
+            args.join(" "),
+            out.exit_code
+        );
         Err(CliError::config("RUSTC_PROBE_FAILED", m).with_next(toolchain_install_hint(ch)))
     };
     let (key, host) = parse_rustc_vv(&ask(&["-Vv"])?)
@@ -750,15 +756,12 @@ pub fn build_target(
 
     let out = run_cmd_capture(&mut cmd).map_err(|e| CliError::io(tgt.triple, e))?;
     if !out.success() {
-        let mut diag = "cargo exited non-zero";
-        for l in out.stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            diag = l;
-            if l.starts_with("error[") || l.starts_with("error:") {
-                break;
-            }
-        }
-        let (tr, rc, cd) = (tgt.triple, out.exit_code, sub.crate_dir.display());
-        let m = format!("build failed for {tr} (rc={rc}): {diag}");
+        let (_, diag) = format_cmd_failure(&out.stderr, &out.stdout, "cargo exited non-zero");
+        let tr = tgt.triple;
+        let rc = out.exit_code;
+        let cd = sub.crate_dir.display();
+        let sep = if diag.contains('\n') { "\n" } else { " " };
+        let m = format!("build failed for {tr} (rc={rc}):{sep}{diag}");
         let n = format!("up elf audit --target {tr} --crate-dir {cd}");
         return Ok(Err(Failure::new("ELF_BUILD_FAILED", m).at(tr).with_next(n)));
     }

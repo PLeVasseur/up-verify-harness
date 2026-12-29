@@ -64,7 +64,7 @@ const HELP_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "verify",
-        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan",
+        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, diagnostics",
     ),
 ];
 

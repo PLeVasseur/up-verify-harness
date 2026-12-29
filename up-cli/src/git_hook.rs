@@ -14,7 +14,10 @@ use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 use serde::Deserialize;
 
 use crate::cli::{GitHookArgs, GitHookCommand};
-use crate::common::{CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path};
+use crate::common::{
+    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path, exit_status_code,
+    format_cmd_failure,
+};
 
 const MAX_SUBJECT_CHARS: usize = 72;
 const DEFAULT_MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
@@ -82,7 +85,7 @@ pub fn run(args: &GitHookArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
         0 => CheckResult::pass(id, ms, format!("{id} clean")),
         n => CheckResult::fail(id, ms, format!("{n} violation(s)")),
     };
-    let out = RunOutcome::from_checks_no_git("git-hook", &ctx.repo, vec![chk], errs, dt);
+    let out = RunOutcome::from_checks("git-hook", &ctx.repo, vec![chk], errs, dt);
     Ok(out)
 }
 
@@ -714,8 +717,11 @@ impl Guard {
             cmd.output()?
         };
         if !out.status.success() {
-            let e = String::from_utf8_lossy(&out.stderr);
-            let m = format!("git rc={}: {}", out.status.code().unwrap_or(1), e.trim());
+            let err_s = String::from_utf8_lossy(&out.stderr);
+            let out_s = String::from_utf8_lossy(&out.stdout);
+            let (_, diag) = format_cmd_failure(&err_s, &out_s, "git command failed");
+            let rc = exit_status_code(out.status);
+            let m = format!("git rc={rc}: {diag}");
             return Err(CliError::config("GIT_COMMAND_FAILED", m));
         }
         Ok(out.stdout)

@@ -215,7 +215,7 @@ pub fn run(args: &BoundaryArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
         CheckResult::fail("boundary", ms, format!("{} error(s)", aud.errors.len()))
     };
     Ok(
-        RunOutcome::from_checks_no_git("boundary", &repo, vec![check], aud.errors, elapsed)
+        RunOutcome::from_checks("boundary", &repo, vec![check], aud.errors, elapsed)
             .with_meta("role", json!(role))
             .with_meta("profile", json!(profile_label))
             .with_meta("staged_state", json!(staged))
@@ -1915,22 +1915,28 @@ fn inside_repo(res: &Path, repo: &Path) -> bool {
     res.starts_with(repo)
         && (!res.exists() || fs::canonicalize(res).is_ok_and(|c| c.starts_with(repo)))
 }
+
 fn norm_crate(name: &str) -> String {
     name.to_ascii_lowercase().replace('_', "-")
 }
+
 fn is_symlink(p: &Path) -> bool {
     p.symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
 }
+
 fn toml_table<'a>(t: &'a Table, k: &str) -> Option<&'a Table> {
     t.get(k).and_then(TomlValue::as_table)
 }
+
 fn toml_str<'a>(t: &'a Table, k: &str) -> Option<&'a str> {
     t.get(k).and_then(TomlValue::as_str)
 }
+
 fn toml_bool2(t: &Table, k1: &str, k2: &str) -> Option<bool> {
     t.get(k1).or_else(|| t.get(k2)).and_then(TomlValue::as_bool)
 }
+
 fn toml_val_strs(v: &TomlValue) -> Vec<String> {
     v.as_array()
         .into_iter()
@@ -1939,6 +1945,7 @@ fn toml_val_strs(v: &TomlValue) -> Vec<String> {
         .map(str::to_string)
         .collect()
 }
+
 fn toml_tables<'a>(t: &'a Table, k: &str) -> Vec<&'a Table> {
     t.get(k)
         .and_then(TomlValue::as_array)
@@ -1947,6 +1954,7 @@ fn toml_tables<'a>(t: &'a Table, k: &str) -> Vec<&'a Table> {
         .filter_map(TomlValue::as_table)
         .collect()
 }
+
 fn toml_strs(t: &Table, k: &str) -> Vec<String> {
     t.get(k).map(toml_val_strs).unwrap_or_default()
 }

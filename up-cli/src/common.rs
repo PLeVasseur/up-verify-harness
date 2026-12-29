@@ -391,18 +391,14 @@ impl RunOutcome {
                 );
             }
         }
-        let sha = self
-            .tree_sha
-            .as_deref()
-            .map_or("none", |s| &s[..s.len().min(12)]);
-        let dirty = if self.dirty == Some(true) {
-            " dirty"
-        } else {
-            ""
+        let tree = match (self.tree_sha.as_deref(), self.dirty) {
+            (_, Some(true)) => "dirty",
+            (Some(s), _) => &s[..s.len().min(12)],
+            _ => "none",
         };
         let _ = writeln!(
             out,
-            "{}: {} ({}ms, tree={sha}{dirty})",
+            "{}: {} ({}ms, tree={tree})",
             self.cli_label(),
             self.verdict,
             self.duration_ms
@@ -499,14 +495,86 @@ pub(crate) fn repo_label(repo: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(crate) fn first_line(stderr: &str, stdout: &str, fallback: &str) -> String {
-    stderr
+pub(crate) fn format_cmd_failure(stderr: &str, stdout: &str, fallback: &str) -> (String, String) {
+    const NOISE_PREFIXES: [&str; 10] = [
+        "✔",
+        "Compiling ",
+        "Checking ",
+        "Fresh ",
+        "Finished ",
+        "Running ",
+        "Blocking ",
+        "Locking ",
+        "Updating ",
+        "PASS [",
+    ];
+    const ANCHORS: [&str; 18] = [
+        "error[",
+        "error:",
+        ": error:",
+        "Error:",
+        "[Error]",
+        "[Warn]",
+        "Warning:",
+        "FAIL [",
+        "Diff in ",
+        "panicked at",
+        "overflowed its stack",
+        "VERIFICATION:- FAILED",
+        "Failed Checks:",
+        "AddressSanitizer",
+        "ThreadSanitizer",
+        "Undefined Behavior",
+        "uncaught exception:",
+        "PANIC at ",
+    ];
+
+    let raw: Vec<&str> = stderr
         .lines()
         .chain(stdout.lines())
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if raw.is_empty() {
+        return (fallback.to_string(), fallback.to_string());
+    }
+
+    let is_noise = |line: &str| {
+        let trimmed = line.trim_start();
+        NOISE_PREFIXES.iter().any(|p| trimmed.starts_with(p)) || line.ends_with("... ok")
+    };
+    let filtered: Vec<&str> = raw.iter().copied().filter(|l| !is_noise(l)).collect();
+    let lines = if filtered.is_empty() { &raw } else { &filtered };
+
+    let is_wrapper = |line: &str| {
+        let trimmed = line.trim();
+        matches!(trimmed, "error: build failed" | "error: test run failed")
+            || trimmed.starts_with("error: test failed")
+            || trimmed.starts_with("error: doctest failed")
+            || trimmed.starts_with("error: process didn't exit successfully")
+    };
+    let slice = match lines
+        .iter()
+        .position(|l| !is_wrapper(l) && ANCHORS.iter().any(|tok| l.contains(tok)))
+    {
+        Some(idx) => &lines[idx..(idx + 40).min(lines.len())],
+        None => &lines[lines.len().saturating_sub(40)..],
+    };
+
+    let joined = slice.join("\n");
+    let diag = if joined.chars().count() <= 4_000 {
+        joined
+    } else {
+        format!("{}...", joined.chars().take(3_997).collect::<String>())
+    };
+    let first = diag
+        .lines()
+        .next()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .filter(|s| !s.is_empty())
         .unwrap_or(fallback)
-        .to_string()
+        .to_string();
+    (first, diag)
 }
 
 pub(crate) fn prepend_path(cmd: &mut Command, dir: Option<&Path>) {
@@ -551,6 +619,7 @@ pub fn git_head_tree_sha_and_dirty(repo: &Path) -> (Option<String>, Option<Strin
         None => (None, None),
     };
     let dirty = git(&["status", "--porcelain"]).map(|out| !out.stdout.trim().is_empty());
+    let tree_sha = tree_sha.filter(|_| dirty == Some(false));
     (head_sha, tree_sha, dirty)
 }
 
@@ -794,7 +863,7 @@ pub fn run_cmd_capture(cmd: &mut Command) -> io::Result<CmdOutput> {
     })
 }
 
-fn exit_status_code(status: ExitStatus) -> i32 {
+pub(crate) fn exit_status_code(status: ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
     }
@@ -835,8 +904,8 @@ pub fn find_tool_with<F: Fn(&str) -> Option<OsString>>(
     };
     dirs.extend(
         [
-            hsub(".local/bin"),
             dsub("XDG_DATA_HOME", ".local/share", "up/bin"),
+            hsub(".local/bin"),
             dsub("CARGO_HOME", ".cargo", "bin"),
             dsub("ELAN_HOME", ".elan", "bin"),
             Some(PathBuf::from("/usr/bin")),
@@ -1101,7 +1170,101 @@ mod tests {
         fs::write(repo.path().join("README.md"), "changed\n").unwrap();
         assert_eq!(
             git_head_tree_sha_and_dirty(repo.path()),
-            (head, tree, Some(true))
+            (head, None, Some(true))
         );
+        let dirty_out = RunOutcome::from_checks(
+            "verify",
+            repo.path(),
+            vec![],
+            vec![],
+            Duration::from_millis(1),
+        );
+        assert!(dirty_out.tree_sha.is_none());
+        assert_eq!(dirty_out.dirty, Some(true));
+        let human = dirty_out.render_human_stdout(false);
+        assert!(human.contains("tree=dirty"));
+        assert!(!human.contains("tree=none dirty"));
+    }
+
+    #[test]
+    fn find_tool_prefers_xdg_up_bin_over_local_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let xdg_up_bin = tmp.path().join("xdg/up/bin");
+        let local_bin = home.join(".local/bin");
+        fs::create_dir_all(&xdg_up_bin).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+
+        let preferred = xdg_up_bin.join("up");
+        let fallback = local_bin.join("up");
+        fs::write(&preferred, "#!/bin/sh\n").unwrap();
+        fs::write(&fallback, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&preferred, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lookup = |k: &str| match k {
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "XDG_DATA_HOME" => Some(tmp.path().join("xdg").into_os_string()),
+            _ => None,
+        };
+        assert_eq!(find_tool_with("up", lookup, None), Some(preferred));
+    }
+
+    #[test]
+    fn format_cmd_failure_merges_streams_anchors_diagnostics_and_caps() {
+        let (first, diag) = format_cmd_failure(
+            "   Compiling up-core v0.1.0\n    Finished dev\nerror: test failed, to rerun pass `--lib`\n",
+            "test a ... ok\nthread 't' panicked at src/lib.rs:12:\nboom\n",
+            "fallback",
+        );
+        assert_eq!(first, "thread 't' panicked at src/lib.rs:12:");
+        assert!(diag.contains("panicked at src/lib.rs:12:"));
+        assert!(diag.contains("boom"));
+        assert!(!diag.contains("Compiling up-core"));
+
+        let (kani_first, kani_diag) = format_cmd_failure(
+            "Running kani\n",
+            "Check 1: ok\nVERIFICATION:- FAILED\nFailed Checks: assertion failed\n",
+            "fallback",
+        );
+        assert_eq!(kani_first, "VERIFICATION:- FAILED");
+        assert!(kani_diag.contains("Failed Checks: assertion failed"));
+
+        let (fmt_first, fmt_diag) = format_cmd_failure(
+            "",
+            "Diff in /repo/src/lib.rs at line 3:\n-let x=1;\n+let x = 1;\n",
+            "fallback",
+        );
+        assert!(fmt_first.starts_with("Diff in "));
+        assert!(fmt_diag.contains("+let x = 1;"));
+
+        let (lake_first, lake_diag) = format_cmd_failure(
+            "error: build failed\n",
+            "✔ [1/8] Built A\nfile.lean:42:4: error: type mismatch\n⊢ x = 0\n",
+            "lake build failed",
+        );
+        assert!(lake_first.contains("file.lean:42:4: error:"));
+        assert!(lake_diag.contains("⊢ x = 0"));
+        assert!(!lake_diag.contains("✔ [1/8] Built A"));
+
+        let (ae_first, ae_diag) = format_cmd_failure(
+            "",
+            "[INFO] loading\n[Warn] unsupported trait\nbacktrace line 2\n",
+            "aeneas failed",
+        );
+        assert_eq!(ae_first, "[Warn] unsupported trait");
+        assert!(ae_diag.contains("backtrace line 2"));
+
+        let mut huge = String::from("file.lean:1:1: error: overflow\n");
+        for i in 0..60 {
+            let _ = writeln!(huge, "line_{i}: {}", "x".repeat(120));
+        }
+        let (_, capped) = format_cmd_failure(&huge, "", "fallback");
+        assert!(capped.lines().count() <= 40);
+        assert!(capped.chars().count() <= 4_000);
+        assert!(capped.ends_with("..."));
     }
 }

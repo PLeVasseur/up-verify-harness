@@ -4,9 +4,9 @@
 
 use crate::cli::ProofsArgs;
 use crate::common::{
-    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path, exe_dir, first_line,
-    is_executable_file, os_env, prepend_path, resolve_jobs, resolve_lean_threads_with,
-    resolve_slot_cap, run_cmd_capture, warm_target_dir,
+    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path, exe_dir,
+    exit_status_code, format_cmd_failure, is_executable_file, os_env, prepend_path, resolve_jobs,
+    resolve_lean_threads_with, resolve_slot_cap, run_cmd_capture, warm_target_dir,
 };
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -528,8 +528,16 @@ fn build_lake_packages_json(
         } else {
             "lakefile.lean"
         };
-        pkgs.push(json!({"type":"path","name":name,"scope":"","inherited":inh,
-            "configFile":cfg,"manifestFile":"lake-manifest.json","dir":c.to_string_lossy(),"copy":false}));
+        pkgs.push(json!({
+            "type": "path",
+            "name": name,
+            "scope": "",
+            "inherited": inh,
+            "configFile": cfg,
+            "manifestFile": "lake-manifest.json",
+            "dir": c.to_string_lossy(),
+            "copy": false,
+        }));
         true
     };
     if let Some(sp) = s {
@@ -1057,12 +1065,9 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
     prepend_path(&mut ch, t.charon.parent());
     let ch_out = run_cmd_capture(&mut ch)?;
     if !ch_out.success() {
+        let (_, diag) = format_cmd_failure(&ch_out.stderr, &ch_out.stdout, "command failed");
         return Ok(vec![
-            fail(
-                "CHARON_FAILED",
-                first_line(&ch_out.stderr, &ch_out.stdout, "command failed"),
-            )
-            .with_next(retry_cmd(p, false)),
+            fail("CHARON_FAILED", diag).with_next(retry_cmd(p, false)),
         ]);
     }
     let mut errors = audit_llbc(&fs::read(&llbc)?)?;
@@ -1080,24 +1085,17 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
     ])
     .arg("-dest")
     .arg(&ae_dir)
-    .arg(&llbc)
-    .env("OCAMLRUNPARAM", "s=512k,o=200");
+    .arg(&llbc);
+    apply_default_ocamlrunparam(&mut ae, &os_env);
     let ae_out = run_cmd_capture(&mut ae)?;
-    let warn = ae_out
-        .stdout
-        .lines()
-        .chain(ae_out.stderr.lines())
-        .find(|l| {
-            ["[Warn]", "[Error]", "Warning:", "Error:"]
-                .iter()
-                .any(|b| l.trim().starts_with(b))
-        });
-    if !ae_out.success() || warn.is_some() {
-        let fb = first_line(&ae_out.stderr, &ae_out.stdout, "command failed");
-        errors.push(
-            fail("AENEAS_FAILED", warn.map_or(fb.as_str(), str::trim))
-                .with_next(retry_cmd(p, false)),
-        );
+    let has_warn = ae_out.stdout.lines().chain(ae_out.stderr.lines()).any(|l| {
+        ["[Warn]", "[Error]", "Warning:", "Error:"]
+            .iter()
+            .any(|b| l.trim().starts_with(b))
+    });
+    if !ae_out.success() || has_warn {
+        let (_, diag) = format_cmd_failure(&ae_out.stderr, &ae_out.stdout, "command failed");
+        errors.push(fail("AENEAS_FAILED", diag).with_next(retry_cmd(p, false)));
         return Ok(errors);
     }
     let chome = env_path(&os_env, "CARGO_HOME")
@@ -1177,13 +1175,8 @@ fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize) -> FailRes
         );
     }
     if !out.success() {
-        errs.push(
-            fail(
-                "LAKE_BUILD_FAILED",
-                format_lake_build_failure(&out.stderr, &out.stdout),
-            )
-            .with_next(retry_cmd(p, false)),
-        );
+        let (_, diag) = format_cmd_failure(&out.stderr, &out.stdout, "lake build failed");
+        errs.push(fail("LAKE_BUILD_FAILED", diag).with_next(retry_cmd(p, false)));
     }
     Ok(errs)
 }
@@ -1265,13 +1258,8 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
             );
         }
         if ke.is_empty() {
-            ke.push(
-                fail(
-                    "UP_LEAN_CHECK_FAILED",
-                    first_line(&err_s, &lines.join("\n"), "command failed"),
-                )
-                .with_next(retry),
-            );
+            let (_, diag) = format_cmd_failure(&err_s, &lines.join("\n"), "command failed");
+            ke.push(fail("UP_LEAN_CHECK_FAILED", diag).with_next(retry));
         }
     }
     let mut checks = vec![stage_check("up-lean-check", t0, &ke, "ok")];
@@ -1286,7 +1274,8 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
     match nan_res {
         Some(Ok(c)) => checks.push(c),
         Some(Err(f)) => {
-            checks.push(CheckResult::fail("nanoda", 0, &f.message));
+            let first = f.message.lines().next().unwrap_or("nanoda failed");
+            checks.push(CheckResult::fail("nanoda", 0, first));
             ke.push(f);
         }
         None => {}
@@ -1359,14 +1348,19 @@ pub(crate) fn run_nanoda_pipe(
         return Err(fail("NANODA_NO_ROOTS", "zero nanoda roots").with_next(DOC_HINT));
     }
     let cfg_path = tmp_dir.join("nanoda.json");
-    let cfg = json!({"use_stdin":true,"permitted_axioms":["propext","Classical.choice","Quot.sound"],
-        "unpermitted_axiom_hard_error":true,"nat_extension":true,"string_extension":true,
-        "num_threads":jobs.clamp(1,4),"print_success_message":false});
+    let cfg = json!({
+        "use_stdin": true,
+        "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "unpermitted_axiom_hard_error": true,
+        "nat_extension": true,
+        "string_extension": true,
+        "num_threads": jobs.clamp(1, 4),
+        "print_success_message": false,
+    });
     fs::write(&cfg_path, cfg.to_string()).map_err(iof)?;
     let threads = jobs.max(1).to_string();
-    let mod_bytes: usize = mods.iter().map(|m| m.len() + 1).sum();
-    let max_bytes = 1_048_576usize.saturating_sub(mod_bytes).max(65_536);
-    for batch in pack_argv_batches(roots, 4096, max_bytes) {
+    let max_bytes = nanoda_argv_budget(mods);
+    for batch in pack_argv_batches(roots, max_bytes) {
         let mut ec = Command::new(leanexport);
         ec.env_remove("MIMALLOC_PURGE_DELAY")
             .envs(LEAN_ENV.iter().copied())
@@ -1388,30 +1382,31 @@ pub(crate) fn run_nanoda_pipe(
         let nan = match nc.spawn() {
             Ok(child) => child,
             Err(e) => {
+                drop(nc);
                 let _ = (exp.kill(), exp.wait());
                 return Err(iof(e));
             }
         };
+        drop(nc);
         let (n_res, e_err) = std::thread::scope(|s| {
             let h = s.spawn(move || io::read_to_string(exp_err).unwrap_or_default());
             (nan.wait_with_output(), h.join().unwrap_or_default())
         });
-        if !exp.wait().map_err(iof)?.success() {
-            return Err(fail(
-                "LEANEXPORT_FAILED",
-                first_line(&e_err, "", "leanexport failed"),
-            )
-            .with_next(DOC_HINT));
-        }
+        let e_st = exp.wait().map_err(iof)?;
         let n_out = n_res.map_err(iof)?;
         if !n_out.status.success() {
             let (e, o) = (
                 String::from_utf8_lossy(&n_out.stderr),
                 String::from_utf8_lossy(&n_out.stdout),
             );
-            return Err(
-                fail("NANODA_FAILED", first_line(&e, &o, "nanoda failed")).with_next(DOC_HINT)
-            );
+            let fb = format!("nanoda failed (rc={})", exit_status_code(n_out.status));
+            let (_, diag) = format_cmd_failure(&e, &o, &fb);
+            return Err(fail("NANODA_FAILED", diag).with_next(DOC_HINT));
+        }
+        if !e_st.success() {
+            let fb = format!("leanexport failed (rc={})", exit_status_code(e_st));
+            let (_, diag) = format_cmd_failure(&e_err, "", &fb);
+            return Err(fail("LEANEXPORT_FAILED", diag).with_next(DOC_HINT));
         }
     }
     let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1422,13 +1417,48 @@ pub(crate) fn run_nanoda_pipe(
     ))
 }
 
-fn pack_argv_batches(roots: &[String], max_items: usize, max_bytes: usize) -> Vec<&[String]> {
-    let (mut out, mut start, mut bytes) = (Vec::new(), 0usize, 0usize);
+fn apply_default_ocamlrunparam(cmd: &mut Command, env: EnvFn<'_>) {
+    if env("OCAMLRUNPARAM").is_none_or(|v| v.is_empty()) {
+        cmd.env("OCAMLRUNPARAM", "s=512k,o=200");
+    }
+}
+
+fn nanoda_argv_budget(mods: &[String]) -> usize {
+    let ptr = std::mem::size_of::<usize>();
+    let env_bytes: usize = env::vars_os()
+        .map(|(k, v)| k.len() + v.len() + 2 + ptr)
+        .sum();
+    let mod_bytes: usize = mods.iter().map(|m| m.len() + 1 + ptr).sum();
+    let platform_cap = {
+        #[cfg(target_os = "linux")]
+        {
+            let rlim = rustix::process::getrlimit(rustix::process::Resource::Stack)
+                .current
+                .unwrap_or(8 * 1024 * 1024);
+            let quarter = usize::try_from(rlim / 4).unwrap_or(usize::MAX);
+            quarter.saturating_sub(262_144).min(1_572_864)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            786_432usize
+        }
+    };
+    platform_cap
+        .saturating_sub(env_bytes.saturating_add(mod_bytes))
+        .max(65_536)
+}
+
+fn pack_argv_batches(roots: &[String], max_bytes: usize) -> Vec<&[String]> {
+    let ptr = std::mem::size_of::<usize>();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
     for (i, r) in roots.iter().enumerate() {
-        let len = r.len() + 1;
-        if i > start && (i - start >= max_items || bytes + len > max_bytes) {
+        let len = r.len() + 1 + ptr;
+        if i > start && bytes + len > max_bytes {
             out.push(&roots[start..i]);
-            (start, bytes) = (i, 0);
+            start = i;
+            bytes = 0;
         }
         bytes += len;
     }
@@ -1441,12 +1471,15 @@ fn pack_argv_batches(roots: &[String], max_items: usize, max_bytes: usize) -> Ve
 fn fail(code: &str, msg: impl Into<String>) -> Failure {
     Failure::new(code, msg).with_next("up proofs")
 }
+
 fn arr(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
+
 fn is_hex_rev(s: &str) -> bool {
     s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
 fn xdg_up(env: EnvFn<'_>, k: &str, sub: &str) -> Option<PathBuf> {
     Some(
         env_path(env, k)
@@ -1492,31 +1525,6 @@ fn lean_cmd(bin: &Path, tools: &Tools, threads: usize) -> Command {
     }
     prepend_path(&mut cmd, tools.lake.parent());
     cmd
-}
-
-/// Keep up to 40 lines / 4,000 UTF-8 chars of Lake diagnostics (`error:`, `⊢`, file:line context).
-pub(crate) fn format_lake_build_failure(stderr: &str, stdout: &str) -> String {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .chain(stdout.lines())
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('✔'))
-        .collect();
-    if lines.is_empty() {
-        return "lake build failed".into();
-    }
-    let start = lines
-        .iter()
-        .position(|l| l.contains("error:") && l.trim() != "error: build failed")
-        .or_else(|| lines.iter().position(|l| l.contains("error:")))
-        .unwrap_or(0);
-    let end = (start + 40).min(lines.len());
-    let joined = lines[start..end].join("\n");
-    if joined.chars().count() <= 4_000 {
-        joined
-    } else {
-        format!("{}...", joined.chars().take(3_997).collect::<String>())
-    }
 }
 
 fn retry_cmd(p: &Plan, update: bool) -> String {
@@ -1810,13 +1818,9 @@ mod tests {
         assert!(detect_ro_store_rebuild("[1/4] Building Mathlib.Init", "", false, true).is_some());
         assert!(detect_ro_store_rebuild("[1/4] Building UpCore.Funs", "", true, true).is_none());
         let roots: Vec<String> = (0..5).map(|i| format!("Mod.sym_{i}")).collect();
-        assert_eq!(
-            (
-                pack_argv_batches(&roots, 2, 1024).len(),
-                pack_argv_batches(&roots, 100, 20).len()
-            ),
-            (3, 3)
-        );
+        let one_item = roots[0].len() + 1 + std::mem::size_of::<usize>();
+        assert_eq!(pack_argv_batches(&roots, 1024).len(), 1);
+        assert_eq!(pack_argv_batches(&roots, one_item * 2).len(), 3);
 
         let tmp = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -1972,17 +1976,104 @@ mod tests {
     fn lake_build_failure_preserves_multiline_error_location_and_goal_context() {
         let stdout = "✔ [1/20] Built UPProtocol.Spec\n✖ [3/20] Building UpCore.Proofs\n\
             file.lean:42:4: error: tactic 'simp' failed\nunsolved goals\nx : Nat\n⊢ x + 0 = x\n✔ [4/20] Built Aux\n";
-        let diag = format_lake_build_failure("error: build failed\n", stdout);
-        assert!(diag.contains("file.lean:42:4: error:") && diag.contains("⊢ x + 0 = x"));
+        let (_, diag) = format_cmd_failure("error: build failed\n", stdout, "lake build failed");
+        assert!(diag.contains("file.lean:42:4: error:"));
+        assert!(diag.contains("⊢ x + 0 = x"));
         assert!(!diag.contains("✔ [1/20] Built"));
-        assert!(diag.lines().count() <= 40 && diag.chars().count() <= 4_000);
+        assert!(diag.lines().count() <= 40);
+        assert!(diag.chars().count() <= 4_000);
 
         let mut huge = String::from("file.lean:42:4: error: unsolved goals\n");
         for i in 0..60 {
             huge.push_str(&format!("h_{i} : {}\n", "a".repeat(120)));
         }
-        let bounded = format_lake_build_failure(&huge, "");
-        assert!(bounded.lines().count() <= 40 && bounded.chars().count() <= 4_000);
+        let (_, bounded) = format_cmd_failure(&huge, "", "lake build failed");
+        assert!(bounded.lines().count() <= 40);
+        assert!(bounded.chars().count() <= 4_000);
         assert!(bounded.contains("file.lean:42:4: error:"));
+    }
+
+    #[test]
+    fn pack_argv_batches_fits_19083_spec_roots_in_single_spawn() {
+        let roots: Vec<String> = (0..19_083)
+            .map(|i| format!("UPProtocol.Spec.Section.LongModuleName.theorem_{i:010}"))
+            .collect();
+        assert_eq!(roots[0].len(), 57);
+        let batches = pack_argv_batches(&roots, 1_572_864);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 19_083);
+
+        let mut cmd_default = Command::new("aeneas");
+        apply_default_ocamlrunparam(&mut cmd_default, &|_| None);
+        assert!(cmd_default.get_envs().any(
+            |(k, v)| k == OsStr::new("OCAMLRUNPARAM") && v == Some(OsStr::new("s=512k,o=200"))
+        ));
+
+        let mut cmd_caller = Command::new("aeneas");
+        apply_default_ocamlrunparam(&mut cmd_caller, &|k| {
+            (k == "OCAMLRUNPARAM").then(|| OsString::from("b=1"))
+        });
+        assert!(
+            !cmd_caller
+                .get_envs()
+                .any(|(k, _)| k == OsStr::new("OCAMLRUNPARAM"))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nanoda_pipe_avoids_deadlock_and_preserves_nanoda_vs_leanexport_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // >128 KiB producer + immediately failing consumer must not deadlock and must report NANODA_FAILED.
+        let big_exp = make_script(
+            "big-exp.sh",
+            "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 256 ]; do\n  printf '%01024d\\n' 0\n  i=$((i + 1))\ndone\n",
+        );
+        let bad_nan = make_script(
+            "bad-nan.sh",
+            "#!/bin/sh\necho 'error: unpermitted axiom BadAx' >&2\nexit 1\n",
+        );
+        let err = run_nanoda_pipe(
+            &["Mod".into()],
+            &["Mod.thm".into()],
+            OsStr::new(""),
+            &big_exp,
+            &bad_nan,
+            None,
+            1,
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "NANODA_FAILED");
+        assert!(err.message.contains("unpermitted axiom BadAx"));
+
+        // Failing leanexport + succeeding nanoda must report LEANEXPORT_FAILED.
+        let bad_exp = make_script(
+            "bad-exp.sh",
+            "#!/bin/sh\necho 'error: missing olean for Mod' >&2\nexit 2\n",
+        );
+        let ok_nan = make_script("ok-nan.sh", "#!/bin/sh\ncat >/dev/null\nexit 0\n");
+        let exp_err = run_nanoda_pipe(
+            &["Mod".into()],
+            &["Mod.thm".into()],
+            OsStr::new(""),
+            &bad_exp,
+            &ok_nan,
+            None,
+            1,
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert_eq!(exp_err.code, "LEANEXPORT_FAILED");
+        assert!(exp_err.message.contains("missing olean for Mod"));
     }
 }

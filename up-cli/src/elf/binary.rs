@@ -17,8 +17,8 @@ use crate::common::{CliError, Failure};
 use crate::elf::targets::{DEFAULT_RAM_LEN, DEFAULT_ROM_LEN, TargetSpec, infer_target_for_elf};
 
 const EXIDX_CANTUNWIND: u32 = 1;
-const AUDIT_ALLOC: &str = ".text .rodata .bss .data";
-const SMOKE_ALLOC: &str = ".text .rodata .bss .data .vector_table";
+const AUDIT_ALLOC: &str = ".text .rodata .srodata .bss .sbss .data .sdata";
+const SMOKE_ALLOC: &str = ".text .rodata .srodata .bss .sbss .data .sdata .vector_table";
 const BANNED_SECTIONS: &str = ".ARM.ex .eh_frame .gcc_except_table .ctors .dtors .init .fini .tdata .tbss .got .plt .dynamic .interp";
 
 fn bytes_re(pattern: &str, case_insensitive: bool) -> BytesRegex {
@@ -182,28 +182,47 @@ pub fn audit_elf_bytes(
     }
 }
 
-fn extract_arm_profile(data: &[u8]) -> Option<char> {
-    let off = data.windows(6).position(|w| w == b"aeabi\0")?;
-    let mut pos = (data.first() == Some(&b'A')).then_some(off + 6)?;
-    if pos + 5 > data.len() || data[pos] != 1 {
-        return None;
+fn extract_arm_attrs(data: &[u8]) -> (Option<char>, Option<u64>) {
+    let Some(off) = data.windows(6).position(|w| w == b"aeabi\0") else {
+        return (None, None);
+    };
+    if data.first() != Some(&b'A') {
+        return (None, None);
     }
-    let len = u32::from_le_bytes(data[pos + 1..pos + 5].try_into().ok()?) as usize;
+    let mut pos = off + 6;
+    if pos + 5 > data.len() || data[pos] != 1 {
+        return (None, None);
+    }
+    let Ok(len_bytes): Result<[u8; 4], _> = data[pos + 1..pos + 5].try_into() else {
+        return (None, None);
+    };
+    let len = u32::from_le_bytes(len_bytes) as usize;
     let end = (pos + len).min(data.len());
     pos += 5;
+    let mut profile = None;
+    let mut cpu_arch = None;
     while pos < end {
-        let tag = decode_uleb128(data, &mut pos).ok()?;
+        let Ok(tag) = decode_uleb128(data, &mut pos) else {
+            break;
+        };
         if matches!(tag, 4 | 5 | 32 | 67) || (tag >= 33 && tag % 2 == 1) {
-            if tag == 32 {
-                decode_uleb128(data, &mut pos).ok()?;
+            if tag == 32 && decode_uleb128(data, &mut pos).is_err() {
+                break;
             }
             let z = data[pos..end].iter().position(|&b| b == 0);
             pos += z.map_or(end - pos, |z| z + 1);
-        } else if decode_uleb128(data, &mut pos).ok()? == u64::from(b'R') && tag == 7 {
-            return Some('R');
+        } else {
+            let Ok(val) = decode_uleb128(data, &mut pos) else {
+                break;
+            };
+            if tag == 6 {
+                cpu_arch = Some(val);
+            } else if tag == 7 {
+                profile = u8::try_from(val).ok().map(char::from);
+            }
         }
     }
-    None
+    (profile, cpu_arch)
 }
 
 fn check_riscv_no_hw_float(data: &[u8]) -> Option<String> {
@@ -248,12 +267,13 @@ fn audit_inner<E: FileHeader<Endian = Endianness>>(
         s
     } else {
         let arm_a = Some(b".ARM.attributes".as_slice());
-        let prof = sh_tbl
+        let (prof, cpu_arch) = sh_tbl
             .enumerate()
             .find(|(_, sh)| sh_tbl.section_name(end, *sh).ok() == arm_a)
             .and_then(|(_, sh)| sh.data(end, ef.data()).ok())
-            .and_then(extract_arm_profile);
-        let Some(inf) = infer_target_for_elf(elf_class, e_machine, prof) else {
+            .map(extract_arm_attrs)
+            .unwrap_or((None, None));
+        let Some(inf) = infer_target_for_elf(elf_class, e_machine, prof, cpu_arch) else {
             let m = format!("{loc}: class={elf_class} machine={e_machine}");
             return Err(CliError::config("ELF_UNSUPPORTED_ARCH", m).at(loc));
         };
@@ -294,7 +314,13 @@ fn audit_inner<E: FileHeader<Endian = Endianness>>(
         if fsz > msz {
             err("ELF_BAD_SEGMENT", format!("PT_LOAD 0x{va:x} filesz>memsz"));
         }
-        let Some(s) = spec else { continue };
+        let Some(s) = spec else {
+            if w && fsz > 0 && !is_smoke {
+                let m = format!("audit.elf RAM PT_LOAD filesz={fsz} B");
+                err("NONZERO_DATA_SECTION", m);
+            }
+            continue;
+        };
         let (re, me) = (
             s.rom_origin + DEFAULT_ROM_LEN,
             s.ram_origin + DEFAULT_RAM_LEN,

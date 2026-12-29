@@ -25,13 +25,13 @@ use walkdir::WalkDir;
 use crate::cli::{Cli, Command as CliCommand, ElfArgs, ElfCommand, VerifyArgs};
 use crate::common::{
     CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, configure_warm_cargo, env_path,
-    find_tool, first_line, fnv1a_64, materialize_builtin_config_dir, os_env, prepend_path,
+    find_tool, fnv1a_64, format_cmd_failure, materialize_builtin_config_dir, os_env, prepend_path,
     resolve_cargo_incremental, resolve_config_dir, resolve_jobs, resolve_lean_threads,
     run_cmd_capture, warm_target_dir, write_file_atomic_if_missing,
 };
 use crate::proofs::{
-    LEAN_ENV, TIER2_HINT, check_lake_symlinks, format_lake_build_failure,
-    reject_no_nanoda_in_ci_with, resolve_pinned_lake_and_sysroot, run_nanoda_pipe,
+    LEAN_ENV, TIER2_HINT, check_lake_symlinks, reject_no_nanoda_in_ci_with,
+    resolve_pinned_lake_and_sysroot, run_nanoda_pipe,
 };
 use crate::registry::{Registry, WorkspaceProfile};
 
@@ -53,9 +53,24 @@ const JOB_VARS: [&str; 4] = [
 ];
 const MIRI_FLAGS: &str = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check \
     -Zmiri-preemption-rate=0.1 -Zmiri-provenance-gc=1000 -Zmiri-disable-leak-backtraces";
-const STAGES: [&str; 16] = [
-    "proofs", "lean", "boundary", "elf", "kani", "fmt", "clippy", "doc", "nextest", "deny", "hack",
-    "machete", "check32", "miri", "asan", "tsan",
+const STAGES: [&str; 17] = [
+    "proofs",
+    "lean",
+    "boundary",
+    "elf",
+    "kani",
+    "fmt",
+    "clippy",
+    "doc",
+    "nextest",
+    "deny",
+    "hack",
+    "machete",
+    "check32",
+    "miri",
+    "asan",
+    "tsan",
+    "diagnostics",
 ];
 
 fn parse_stage(raw: &str) -> Result<&'static str, CliError> {
@@ -212,29 +227,6 @@ fn has_no_nanoda_flag(extra: &[String]) -> bool {
         .any(|a| a == "--no-nanoda" || a.starts_with("--no-nanoda="))
 }
 
-fn format_failure_tail(stderr: &str, stdout: &str, max_lines: usize) -> String {
-    let src = if stderr.lines().any(|l| !l.trim().is_empty()) {
-        stderr
-    } else {
-        stdout
-    };
-    let ls: Vec<&str> = src
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    if ls.is_empty() {
-        return "non-zero exit".into();
-    }
-    ls[ls.len().saturating_sub(max_lines)..].join("\n")
-}
-
-fn format_lean_build_failure(stderr: &str, stdout: &str) -> (String, String) {
-    let diag = format_lake_build_failure(stderr, stdout);
-    let first = diag.lines().next().unwrap_or("lake build failed");
-    (format!("lean.build: {first}"), diag)
-}
-
 fn extract_spec_audit_failures(
     parsed: Option<&Value>,
     stderr: &str,
@@ -275,13 +267,10 @@ fn extract_spec_audit_failures(
     } else {
         &clean
     };
-    let tail = format_failure_tail(stderr, fb_out, 40);
-    let detail = format!(
-        "lean.spec-audit: {}",
-        first_line(stderr, fb_out, "non-zero exit")
-    );
-    let sep = if tail.contains('\n') { "\n" } else { " " };
-    let msg = format!("lean.spec-audit:{sep}{tail}");
+    let (first, diag) = format_cmd_failure(stderr, fb_out, "non-zero exit");
+    let detail = format!("lean.spec-audit: {first}");
+    let sep = if diag.contains('\n') { "\n" } else { " " };
+    let msg = format!("lean.spec-audit:{sep}{diag}");
     (
         detail,
         vec![Failure::new("SPEC_AUDIT_FAILED", msg).with_next("up verify --stage lean")],
@@ -305,6 +294,7 @@ enum Job<'a> {
     Core(&'a Workspace, Vec<&'static str>),
     Cargo(&'static str, &'a Workspace),
     Deny(&'a Path, String, PathBuf, String),
+    Diag(&'a str, &'a Path),
     Kani(&'a Workspace, &'static str, &'static str),
     Miri(&'a Workspace, bool),
     San(&'a Workspace, SanitizerKind),
@@ -823,17 +813,43 @@ impl Runner<'_> {
                         out.checks.push(CheckResult::skip(s, 0, "n/a"));
                     }
                 }
-                "fmt" | "hack" | "machete" => items.extend(wss.iter().map(|w| Job::Cargo(s, w))),
+                "fmt" | "hack" | "machete" => {
+                    if wss.is_empty() {
+                        out.checks
+                            .push(CheckResult::skip(s, 0, "no Rust workspace"));
+                    } else {
+                        items.extend(wss.iter().map(|w| Job::Cargo(s, w)));
+                    }
+                }
                 "clippy" | "doc" | "nextest" if !core_done => {
                     core_done = true;
-                    items.extend(wss.iter().map(|w| Job::Core(w, core.clone())));
+                    if wss.is_empty() {
+                        for &cs in &core {
+                            out.checks
+                                .push(CheckResult::skip(cs, 0, "no Rust workspace"));
+                        }
+                    } else {
+                        items.extend(wss.iter().map(|w| Job::Core(w, core.clone())));
+                    }
                 }
-                "check32" => items.extend(
-                    wss.iter()
-                        .filter(|w| w.label == "qm")
-                        .map(|w| Job::Cargo("check32", w)),
-                ),
+                "check32" => {
+                    let qm: Vec<_> = wss.iter().filter(|w| w.label == "qm").collect();
+                    if qm.is_empty() {
+                        out.checks
+                            .push(CheckResult::skip("check32", 0, "no qm workspace"));
+                    } else {
+                        items.extend(qm.into_iter().map(|w| Job::Cargo("check32", w)));
+                    }
+                }
                 "deny" => {
+                    if wss.is_empty() && lanes.is_empty() {
+                        out.checks.push(CheckResult::skip(
+                            "deny",
+                            0,
+                            "no Rust workspace or diagnostic lane",
+                        ));
+                        continue;
+                    }
                     let ws_targets = wss.iter().map(|w| {
                         let pol = if w.is_safety() {
                             DenyPolicy::Safety
@@ -863,26 +879,40 @@ impl Runner<'_> {
                     }
                 }
                 "kani" => {
-                    for w in wss.iter().filter(|w| w.is_safety()) {
-                        if workspace_has_kani(&w.dir) {
-                            items.push(Job::Kani(w, "kani-uninit", "uninit-checks"));
-                            items.push(Job::Kani(w, "kani-valid", "valid-value-checks"));
-                        } else {
-                            out.checks.push(CheckResult::skip(
-                                format!("kani.{}", w.label),
-                                0,
-                                "no kani harnesses",
-                            ));
+                    let safety: Vec<_> = wss.iter().filter(|w| w.is_safety()).collect();
+                    if safety.is_empty() {
+                        out.checks
+                            .push(CheckResult::skip("kani", 0, "no safety workspace"));
+                    } else {
+                        for w in safety {
+                            if workspace_has_kani(&w.dir) {
+                                items.push(Job::Kani(w, "kani-uninit", "uninit-checks"));
+                                items.push(Job::Kani(w, "kani-valid", "valid-value-checks"));
+                            } else {
+                                out.checks.push(CheckResult::skip(
+                                    format!("kani.{}", w.label),
+                                    0,
+                                    "no kani harnesses",
+                                ));
+                            }
                         }
                     }
                 }
                 "miri" => {
-                    for w in wss {
-                        if let Some(why) = miri_skip_reason(self.repo, w, wss) {
-                            out.checks
-                                .push(CheckResult::skip(format!("miri.{}", w.label), 0, why));
-                        } else {
-                            items.extend([Job::Miri(w, true), Job::Miri(w, false)]);
+                    if wss.is_empty() {
+                        out.checks
+                            .push(CheckResult::skip("miri", 0, "no Rust workspace"));
+                    } else {
+                        for w in wss {
+                            if let Some(why) = miri_skip_reason(self.repo, w, wss) {
+                                out.checks.push(CheckResult::skip(
+                                    format!("miri.{}", w.label),
+                                    0,
+                                    why,
+                                ));
+                            } else {
+                                items.extend([Job::Miri(w, true), Job::Miri(w, false)]);
+                            }
                         }
                     }
                 }
@@ -890,12 +920,33 @@ impl Runner<'_> {
                     if self.explicit {
                         validate_sanitizer_extra(s, self.extra)?;
                     }
-                    let k = if s == "asan" {
-                        SanitizerKind::Asan
+                    if wss.is_empty() {
+                        out.checks
+                            .push(CheckResult::skip(s, 0, "no Rust workspace"));
                     } else {
-                        SanitizerKind::Tsan
-                    };
-                    items.extend(wss.iter().map(|w| Job::San(w, k)));
+                        let k = if s == "asan" {
+                            SanitizerKind::Asan
+                        } else {
+                            SanitizerKind::Tsan
+                        };
+                        items.extend(wss.iter().map(|w| Job::San(w, k)));
+                    }
+                }
+                "diagnostics" => {
+                    out.stage_meta.insert(
+                        "diagnostics".into(),
+                        json!({"diagnostic_only": true, "qualification_credit": false}),
+                    );
+                    if lanes.is_empty() {
+                        out.checks
+                            .push(CheckResult::skip("diagnostics", 0, "no diagnostic lanes"));
+                    } else {
+                        items.extend(
+                            lanes
+                                .iter()
+                                .map(|(n, d)| Job::Diag(n.as_str(), d.as_path())),
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -912,11 +963,8 @@ impl Runner<'_> {
                 if cap.success() {
                     return Ok(cap.stdout);
                 }
-                Err(CliError::config(
-                    "NIGHTLY_TOOLCHAIN_MISSING",
-                    first_line(&cap.stderr, &cap.stdout, "non-zero exit"),
-                )
-                .with_next(TIER0_FULL_HINT))
+                let (_, diag) = format_cmd_failure(&cap.stderr, &cap.stdout, "non-zero exit");
+                Err(CliError::config("NIGHTLY_TOOLCHAIN_MISSING", diag).with_next(TIER0_FULL_HINT))
             })
             .clone()
     }
@@ -946,18 +994,10 @@ impl Runner<'_> {
                 true
             }
             Ok(cap) => {
-                let detail = format!(
-                    "{id}: {}",
-                    first_line(&cap.stderr, &cap.stdout, "non-zero exit")
-                );
-                let tail = format_failure_tail(&cap.stderr, &cap.stdout, 40);
-                let msg = if self.ctx.json {
-                    detail.clone()
-                } else if tail.contains('\n') {
-                    format!("{detail}\n{tail}")
-                } else {
-                    format!("{id}: {tail}")
-                };
+                let (first, diag) = format_cmd_failure(&cap.stderr, &cap.stdout, "non-zero exit");
+                let detail = format!("{id}: {first}");
+                let sep = if diag.contains('\n') { "\n" } else { " " };
+                let msg = format!("{id}:{sep}{diag}");
                 out.checks
                     .push(CheckResult::fail(id, cap.duration_ms, detail));
                 out.failures.push(Failure::new(code, msg).with_next(next));
@@ -1001,17 +1041,20 @@ impl Runner<'_> {
                     .args(self.extra);
                 self.exec(&mut out, &id, "DENY_FAILED", &mut c);
             }),
+            Job::Diag(name, dir) => self.run_diag(name, dir, jobs, &mut out),
             Job::Kani(ws, lane, flag) => self.run_kani(ws, lane, flag, jobs, &mut out),
             Job::Miri(ws, tb) => self.run_miri(ws, tb, jobs, &mut out),
             Job::San(ws, kind) => self.run_san(ws, kind, jobs, &mut out),
         };
         if let Err(err) = res {
             let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-            out.checks.push(CheckResult::fail(
-                "verify",
-                ms,
-                err.failure.message.as_str(),
-            ));
+            let detail = err
+                .failure
+                .message
+                .lines()
+                .next()
+                .unwrap_or(&err.failure.message);
+            out.checks.push(CheckResult::fail("verify", ms, detail));
             out.failures.push(err.failure);
         }
         out
@@ -1196,6 +1239,70 @@ impl Runner<'_> {
         Ok(())
     }
 
+    fn run_diag(
+        &self,
+        name: &str,
+        dir: &Path,
+        j: usize,
+        out: &mut StageOut,
+    ) -> Result<(), CliError> {
+        let td = warm_target_dir(self.repo, "diagnostics", name)?;
+        let mut fmt_cmd = cargo_cmd(dir, TC_HOST, None, j, false, &["fmt", "--all", "--check"]);
+        self.exec(
+            out,
+            &format!("diagnostics.{name}.fmt"),
+            "FMT_FAILED",
+            &mut fmt_cmd,
+        );
+        let mut clippy_cmd = cargo_cmd(
+            dir,
+            TC_HOST,
+            Some(&td),
+            j,
+            false,
+            &[
+                "clippy",
+                "--offline",
+                "--locked",
+                "--all-targets",
+                "--all-features",
+                "--",
+                "-D",
+                "warnings",
+                "-F",
+                "unsafe_code",
+            ],
+        );
+        self.exec(
+            out,
+            &format!("diagnostics.{name}.clippy"),
+            "CLIPPY_FAILED",
+            &mut clippy_cmd,
+        );
+        let mut test_cmd = cargo_cmd(
+            dir,
+            TC_HOST,
+            Some(&td),
+            j,
+            false,
+            &[
+                "test",
+                "--offline",
+                "--locked",
+                "--all-targets",
+                "--all-features",
+            ],
+        );
+        test_cmd.args(self.extra);
+        self.exec(
+            out,
+            &format!("diagnostics.{name}.test"),
+            "DIAGNOSTICS_FAILED",
+            &mut test_cmd,
+        );
+        Ok(())
+    }
+
     fn run_check32(&self, ws: &Workspace, j: usize, out: &mut StageOut) -> Result<(), CliError> {
         let tc_dir = home_sub("RUSTUP_HOME", ".rustup").map(|h| h.join("toolchains"));
         if let Some(dir) = tc_dir.as_deref()
@@ -1264,11 +1371,8 @@ impl Runner<'_> {
                     "RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true MIRI_SYSROOT=\"{}\" cargo {TC_NIGHTLY} miri setup",
                     hint_dir.display()
                 );
-                return Err(CliError::config(
-                    "MIRI_SETUP_FAILED",
-                    first_line(&cap.stderr, &cap.stdout, "miri setup failed"),
-                )
-                .with_next(next));
+                let (_, diag) = format_cmd_failure(&cap.stderr, &cap.stdout, "miri setup failed");
+                return Err(CliError::config("MIRI_SETUP_FAILED", diag).with_next(next));
             }
             Ok(())
         })
@@ -1434,11 +1538,15 @@ impl Runner<'_> {
                 true
             }
             Ok(cap) => {
-                let (detail, msg) = format_lean_build_failure(&cap.stderr, &cap.stdout);
-                out.checks
-                    .push(CheckResult::fail("lean.build", cap.duration_ms, detail));
+                let (first, diag) =
+                    format_cmd_failure(&cap.stderr, &cap.stdout, "lake build failed");
+                out.checks.push(CheckResult::fail(
+                    "lean.build",
+                    cap.duration_ms,
+                    format!("lean.build: {first}"),
+                ));
                 out.failures.push(
-                    Failure::new("LAKE_BUILD_FAILED", msg).with_next("up verify --stage lean"),
+                    Failure::new("LAKE_BUILD_FAILED", diag).with_next("up verify --stage lean"),
                 );
                 false
             }
@@ -2583,11 +2691,13 @@ mod tests {
                 && out_failures[0].message.contains("missing import")
         );
 
-        let (ld, lm) = format_lean_build_failure(
+        let (ld, lm) = format_cmd_failure(
             "error: build failed\n",
             "✔ [1/8] Built A\nfile.lean:42:4: error: type mismatch\n⊢ x = 0\n",
+            "lake build failed",
         );
-        assert!(ld.contains("file.lean:42:4: error:") && lm.contains("⊢ x = 0"));
+        assert!(ld.contains("file.lean:42:4: error:"));
+        assert!(lm.contains("⊢ x = 0"));
 
         let tmp = tempfile::tempdir().unwrap();
         let harness = tmp.path().join("up-verify-harness");
@@ -2630,5 +2740,139 @@ mod tests {
                 && mach_out.checks[0].status == "SKIP"
                 && mach_out.checks[0].detail.contains("WARN")
         );
+    }
+
+    #[test]
+    fn absent_target_stages_emit_explicit_skips_and_diagnostics_is_opt_in() {
+        let empty = tempfile::tempdir().unwrap();
+        let all_absent = [
+            "check32",
+            "kani",
+            "miri",
+            "deny",
+            "doc",
+            "clippy",
+            "nextest",
+            "hack",
+            "machete",
+            "fmt",
+            "asan",
+            "tsan",
+            "diagnostics",
+        ];
+        let mut args = empty_args();
+        args.stage = all_absent.iter().map(|s| (*s).to_string()).collect();
+        let out = run(&args, &Ctx::new(empty.path().to_path_buf(), false)).unwrap();
+        assert!(out.ok);
+        let skip_ids: BTreeSet<&str> = out
+            .checks
+            .iter()
+            .filter(|c| c.status == "SKIP")
+            .map(|c| c.id.as_str())
+            .collect();
+        for stage in all_absent {
+            assert!(skip_ids.contains(stage), "missing SKIP check for `{stage}`");
+        }
+        let diag_meta = &out.meta["stages"]["diagnostics"];
+        assert_eq!(diag_meta["diagnostic_only"], json!(true));
+        assert_eq!(diag_meta["qualification_credit"], json!(false));
+
+        let pure_core = tempfile::tempdir().unwrap();
+        wr(pure_core.path(), "safety-core/Cargo.toml", "[workspace]\n");
+        let pure_wss = discover_workspaces(pure_core.path());
+        let planned_pure = plan_stages(&empty_args(), pure_core.path(), &pure_wss).unwrap();
+        assert!(!planned_pure.contains(&"diagnostics"));
+        let mut check32_args = empty_args();
+        check32_args.stage = vec!["check32".into()];
+        let pure_out = run(
+            &check32_args,
+            &Ctx::new(pure_core.path().to_path_buf(), false),
+        )
+        .unwrap();
+        assert!(pure_out.ok);
+        assert_eq!(pure_out.checks.len(), 1);
+        assert_eq!(pure_out.checks[0].id, "check32");
+        assert_eq!(pure_out.checks[0].status, "SKIP");
+
+        let qm_only = tempfile::tempdir().unwrap();
+        wr(qm_only.path(), "qm/Cargo.toml", "[workspace]\n");
+        let qm_wss = discover_workspaces(qm_only.path());
+        let mut fast = empty_args();
+        fast.fast = true;
+        assert!(
+            !plan_stages(&fast, qm_only.path(), &qm_wss)
+                .unwrap()
+                .contains(&"diagnostics")
+        );
+        let mut kani_args = empty_args();
+        kani_args.stage = vec!["kani".into()];
+        let qm_out = run(&kani_args, &Ctx::new(qm_only.path().to_path_buf(), false)).unwrap();
+        assert!(qm_out.ok);
+        assert_eq!(qm_out.checks.len(), 1);
+        assert_eq!(qm_out.checks[0].id, "kani");
+        assert_eq!(qm_out.checks[0].status, "SKIP");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn json_mode_preserves_multiline_failure_message_and_one_line_detail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().to_path_buf(), true);
+        let runner = Runner {
+            repo: tmp.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: true,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &[],
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let mut stage_out = StageOut::default();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '   Compiling demo\\nerror: test failed\\n' >&2; \
+             printf 'panicked at src/lib.rs:9:\\nassertion left != right\\n'; exit 1",
+        ]);
+        let ok = runner.exec(&mut stage_out, "nextest.qm", "NEXTEST_FAILED", &mut cmd);
+        assert!(!ok);
+        assert_eq!(stage_out.checks.len(), 1);
+        assert!(!stage_out.checks[0].detail.contains('\n'));
+        assert!(
+            stage_out.checks[0]
+                .detail
+                .contains("panicked at src/lib.rs:9:")
+        );
+        assert_eq!(stage_out.failures.len(), 1);
+        assert!(
+            stage_out.failures[0]
+                .message
+                .contains("panicked at src/lib.rs:9:")
+        );
+        assert!(
+            stage_out.failures[0]
+                .message
+                .contains("assertion left != right")
+        );
+
+        let outcome = RunOutcome::from_checks_no_git(
+            "verify",
+            tmp.path(),
+            stage_out.checks,
+            stage_out.failures,
+            std::time::Duration::from_millis(5),
+        );
+        let ndjson = outcome.render_json();
+        assert!(!ndjson.contains('\n'));
+        let parsed: Value = serde_json::from_str(&ndjson).unwrap();
+        let msg = parsed["errors"][0]["message"].as_str().unwrap();
+        assert!(msg.contains("panicked at src/lib.rs:9:"));
+        assert!(msg.contains("assertion left != right"));
+        let detail = parsed["checks"][0]["detail"].as_str().unwrap();
+        assert!(!detail.contains('\n'));
     }
 }

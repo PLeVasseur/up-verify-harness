@@ -10,7 +10,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::common::{CliError, Failure, find_tool, run_cmd_capture};
+use crate::common::{
+    CliError, Failure, exit_status_code, find_tool, format_cmd_failure, run_cmd_capture,
+};
 use crate::elf::targets::{QemuMachine, TargetSpec};
 
 pub const QEMU_EVIDENCE_TAG: &str = "QEMU_EMULATED_ONLY";
@@ -97,16 +99,12 @@ pub fn parse_smoke_output(
         return Err(qerr(expected, "QEMU_SMOKE_FAILED", msg));
     }
     let Some((tgt, passed, failed, ev)) = summary else {
-        let d = stderr
-            .lines()
-            .chain(stdout.lines())
-            .map(str::trim)
-            .find(|l| !l.is_empty());
-        let d = d.unwrap_or("no output");
+        let (_, diag) = format_cmd_failure(stderr, stdout, "no output");
+        let sep = if diag.contains('\n') { "\n" } else { " " };
         return Err(qerr(
             expected,
             "QEMU_SMOKE_NO_VERDICT",
-            format!("QEMU {expected} rc={rc} missing summary ({d})"),
+            format!("QEMU {expected} rc={rc} missing summary:{sep}{diag}"),
         ));
     };
     if tgt != expected {
@@ -118,7 +116,14 @@ pub fn parse_smoke_output(
         return Err(qerr(expected, "QEMU_SMOKE_EVIDENCE_MISMATCH", msg));
     }
     if failed != 0 || passed == 0 || rc != 0 {
-        let msg = format!("QEMU {expected} failed (rc={rc}, passed={passed}, failed={failed})");
+        let mut msg = format!("QEMU {expected} failed (rc={rc}, passed={passed}, failed={failed})");
+        if !stderr.trim().is_empty() {
+            let (_, diag) = format_cmd_failure(stderr, "", "");
+            if !diag.is_empty() {
+                let sep = if diag.contains('\n') { "\n" } else { " " };
+                msg.push_str(&format!(":{sep}{diag}"));
+            }
+        }
         return Err(qerr(expected, "QEMU_SMOKE_FAILED", msg));
     }
     Ok((passed, failed))
@@ -207,17 +212,18 @@ pub fn run_qemu_smoke(
         }
     };
     let (stdout, out_capped) = out_t.join().ok().flatten().unwrap_or_default();
-    let (stderr, _) = err_t.join().ok().flatten().unwrap_or_default();
+    let (stderr, err_capped) = err_t.join().ok().flatten().unwrap_or_default();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if timed_out {
         let msg = format!("QEMU timed out after {}s ({bin})", timeout.as_secs());
         return Ok(Err(qerr(target.triple, "QEMU_TIMEOUT", msg)));
     }
-    if out_capped {
-        let msg = format!("QEMU exceeded {} MiB stdout cap", MAX_STREAM_BYTES >> 20);
+    if out_capped || err_capped {
+        let stream = if out_capped { "stdout" } else { "stderr" };
+        let msg = format!("QEMU exceeded {} MiB {stream} cap", MAX_STREAM_BYTES >> 20);
         return Ok(Err(qerr(target.triple, "QEMU_OUTPUT_CAPPED", msg)));
     }
-    let rc = status.and_then(|s| s.code()).unwrap_or(1);
+    let rc = status.map_or(1, exit_status_code);
     let (passed, _) = match parse_smoke_output(target.triple, rc, &stdout, &stderr) {
         Ok(ok) => ok,
         Err(f) => return Ok(Err(f)),
@@ -296,11 +302,30 @@ mod tests {
                 .code,
             "QEMU_SMOKE_TARGET_MISMATCH"
         );
-        assert_eq!(
-            parse_smoke_output("thumbv7em-none-eabihf", 1, "", "qemu: error")
-                .unwrap_err()
-                .code,
-            "QEMU_SMOKE_NO_VERDICT"
+        let no_verdict = parse_smoke_output(
+            "thumbv7em-none-eabihf",
+            1,
+            "PANIC at guest.rs:7\nhard fault\n",
+            "qemu: minor warning\n",
+        )
+        .unwrap_err();
+        assert_eq!(no_verdict.code, "QEMU_SMOKE_NO_VERDICT");
+        assert!(no_verdict.message.contains("PANIC at guest.rs:7"));
+        assert!(no_verdict.message.contains("hard fault"));
+
+        let nonzero = parse_smoke_output(
+            "thumbv7em-none-eabihf",
+            139,
+            ok,
+            "qemu: segfault in semihosting exit\n",
+        )
+        .unwrap_err();
+        assert_eq!(nonzero.code, "QEMU_SMOKE_FAILED");
+        assert!(nonzero.message.contains("rc=139"));
+        assert!(
+            nonzero
+                .message
+                .contains("qemu: segfault in semihosting exit")
         );
     }
 }

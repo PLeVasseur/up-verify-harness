@@ -140,7 +140,8 @@ fn run_qemu(
             } else {
                 "FAIL"
             };
-            let c = CheckResult::fail(id, 0, f.message.clone());
+            let detail = f.message.lines().next().unwrap_or(&f.message);
+            let c = CheckResult::fail(id, 0, detail);
             Ok((c, vec![f], json!({"status": st, "evidence": ev})))
         }
     }
@@ -153,7 +154,8 @@ fn audit_one(cfg: &BuildCfg<'_>, tgt: &'static TargetSpec) -> TargetRes {
         Err(f) => {
             let m =
                 json!({"target": tgt.triple, "isa": tgt.isa.as_str(), "status": "BUILD_FAILED"});
-            let c = CheckResult::fail(id, 0, f.message.clone());
+            let detail = f.message.lines().next().unwrap_or(&f.message);
+            let c = CheckResult::fail(id, 0, detail);
             return Ok((vec![c], vec![f], m));
         }
     };

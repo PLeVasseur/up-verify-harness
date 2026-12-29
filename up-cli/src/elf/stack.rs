@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-use crate::common::{CliError, Failure, run_cmd_capture};
+use crate::common::{CliError, Failure, format_cmd_failure, run_cmd_capture};
 use crate::elf::binary::{BinaryAudit, demangle_symbol};
 use crate::elf::targets::{Isa, TargetSpec};
 
@@ -30,12 +30,14 @@ pub struct StackReport {
 }
 
 const ARM_STEMS: &str = "b bl bx blx bxj cbz cbnz tbb tbh push pop ldm ldmia ldmfd ldmdb \
-    stm stmia stmdb stmfd ldr ldrb ldrh ldrd str strb strh strd add adds addw adc adcs \
+    ldmib ldmda ldmed ldmfa ldmea stm stmia stmdb stmfd stmib stmda stmed stmfa stmea \
+    ldr ldrb ldrh ldrd str strb strh strd add adds addw adc adcs \
     sub subs subw sbc sbcs rsb mov movs movw movt mvn and ands orr eor bic bics bfc bfi \
     lsl lsls lsr lsrs asr asrs ror mul mla mls cmp cmn tst teq adr udf bkpt svc hlt hvc \
     smc eret wfi nop rfe rfeia rfedb rfefd";
 const ARM_CONDS: &str = "eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al";
-const ARM_NO_DST: &str = "str strb strh strd stm stmia stmdb stmfd cmp cmn tst teq push nop";
+const ARM_NO_DST: &str = "str strb strh strd stm stmia stmdb stmfd stmib stmda stmed stmfa stmea \
+    cmp cmn tst teq push nop";
 const A64_FP: &str = "scvtf ucvtf fmov fmla fmls fnmla fnmls fcmeq fcmge fcmgt fcmle fcmlt \
     fabs fneg fadd faddp fsub fmul fmulx fnmul fdiv fsqrt fmadd fmsub fnmadd fnmsub \
     fcmp fcmpe fccmp fccmpe fcsel";
@@ -77,10 +79,11 @@ pub fn run_llvm_objdump(objdump: &Path, elf: &Path) -> Result<String, CliError> 
     if out.success() {
         return Ok(out.stdout);
     }
-    let (loc, rc, e) = (elf.display().to_string(), out.exit_code, out.stderr.trim());
+    let loc = elf.display().to_string();
+    let (_, diag) = format_cmd_failure(&out.stderr, &out.stdout, "llvm-objdump failed");
     Err(CliError::config(
         "OBJDUMP_FAILED",
-        format!("llvm-objdump rc={rc} on {loc}: {e}"),
+        format!("llvm-objdump rc={} on {loc}: {diag}", out.exit_code),
     )
     .at(loc))
 }
@@ -286,50 +289,285 @@ fn is_hw_float(isa: Isa, mn: &str, rest: &str) -> bool {
     }
 }
 
-fn is_dynamic_sp(isa: Isa, i: &Insn<'_>) -> bool {
-    let mut it = i.rest.split(',').map(str::trim);
-    let (dst, op1, op2) = (
+fn ops3(rest: &str) -> (&str, &str, &str) {
+    let mut it = rest.split(',').map(str::trim);
+    (
         it.next().unwrap_or(""),
         it.next().unwrap_or(""),
         it.next().unwrap_or(""),
-    );
-    let last = it
-        .next_back()
-        .unwrap_or(if op2.is_empty() { op1 } else { op2 });
+    )
+}
+
+fn arm_reglist_has(rest: &str, reg: u8) -> bool {
+    let Some((_, body)) = rest.split_once('{') else {
+        return false;
+    };
+    let list = body.split('}').next().unwrap_or(body);
+    list.split(',').any(|item| match item.split_once('-') {
+        Some((lo, hi)) => match (arm_reg(lo), arm_reg(hi)) {
+            (Some(a), Some(b)) => a <= reg && reg <= b,
+            _ => false,
+        },
+        None => arm_reg(item) == Some(reg),
+    })
+}
+
+fn mask_align(val: i64, is_bic: bool, bits32: bool) -> Option<u64> {
+    let cleared = if is_bic {
+        u64::try_from(val).ok()?
+    } else if bits32 {
+        if val < i64::from(i32::MIN) || val > i64::from(u32::MAX) {
+            return None;
+        }
+        u64::from(!(val as u32))
+    } else {
+        !(val as u64)
+    };
+    let align = cleared.checked_add(1)?;
+    ((2..=4096).contains(&align) && align.is_power_of_two()).then_some(align)
+}
+
+fn bfc_align(lsb: &str, width: &str) -> Option<u64> {
+    if signed_int(lsb) != Some(0) {
+        return None;
+    }
+    let w = signed_int(width)?;
+    (1..=12).contains(&w).then_some(1u64 << w)
+}
+
+fn mem_writeback_base(rest: &str) -> Option<&str> {
+    if !rest.contains("]!") && !rest.contains("],") {
+        return None;
+    }
+    let (_, after) = rest.split_once('[')?;
+    let inside = after.split(']').next()?;
+    inside.split(',').next().map(str::trim)
+}
+
+fn arm_mov_sp_align(insns: &[Insn<'_>], idx: usize, fn_start: u64, reg: u8) -> Option<u64> {
+    let mut align = 1u64;
+    for prev in insns[idx.saturating_sub(16)..idx].iter().rev() {
+        if prev.addr < fn_start {
+            break;
+        }
+        let (st, cond) = arm_stem(&prev.mn);
+        let is_br = has("b bl bx blx bxj cbz cbnz tbb tbh", st) || st.starts_with("rfe");
+        if cond || st.starts_with("it") || is_br {
+            return None;
+        }
+        let (dst, op1, op2) = ops3(prev.rest);
+        if (st == "pop" || st.starts_with("ldm")) && arm_reglist_has(prev.rest, reg) {
+            return None;
+        }
+        if (st.starts_with("ldm") || st.starts_with("stm"))
+            && dst.ends_with('!')
+            && arm_reg(dst) == Some(reg)
+        {
+            return None;
+        }
+        if mem_writeback_base(prev.rest).and_then(arm_reg) == Some(reg) {
+            return None;
+        }
+        let dual_dst = st.starts_with("ldrd")
+            || st.starts_with("umull")
+            || st.starts_with("smull")
+            || st.starts_with("umlal")
+            || st.starts_with("smlal");
+        if dual_dst && (arm_reg(dst) == Some(reg) || arm_reg(op1) == Some(reg)) {
+            return None;
+        }
+        if has(ARM_NO_DST, st) || arm_reg(dst) != Some(reg) {
+            continue;
+        }
+        match st {
+            "bfc" => {
+                align = align.max(bfc_align(op1, op2)?);
+            }
+            "bic" | "bics" | "and" | "ands" => {
+                let is_bic = matches!(st, "bic" | "bics");
+                let imm = if op2.is_empty() { op1 } else { op2 };
+                let a = mask_align(signed_int(imm)?, is_bic, true)?;
+                align = align.max(a);
+                if !op2.is_empty() {
+                    if matches!(arm_reg(op1), Some(7 | 11 | 13)) {
+                        return Some(align);
+                    }
+                    if arm_reg(op1) != Some(reg) {
+                        return None;
+                    }
+                }
+            }
+            "mov" | "movs" => {
+                if matches!(arm_reg(op1), Some(7 | 11 | 13)) {
+                    return Some(align);
+                }
+                return None;
+            }
+            "sub" | "subs" | "subw" | "add" | "adds" | "addw" => {
+                if op2.is_empty() {
+                    signed_int(op1)?;
+                } else {
+                    signed_int(op2)?;
+                    if matches!(arm_reg(op1), Some(7 | 11 | 13)) {
+                        return Some(align);
+                    }
+                    if arm_reg(op1) != Some(reg) {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn a64_from_sp(insns: &[Insn<'_>], idx: usize, fn_start: u64, reg: &str) -> bool {
+    let Some(num) = reg.strip_prefix('x') else {
+        return false;
+    };
+    let w_alias = format!("w{num}");
+    for prev in insns[idx.saturating_sub(12)..idx].iter().rev() {
+        if prev.addr < fn_start {
+            return false;
+        }
+        if is_a64_branch(&prev.mn)
+            || matches!(prev.mn.as_str(), "bl" | "ret")
+            || has(A64_IND, &prev.mn)
+        {
+            return false;
+        }
+        if mem_writeback_base(prev.rest).is_some_and(|b| b.eq_ignore_ascii_case(reg)) {
+            return false;
+        }
+        if prev.mn.starts_with("st") || has("cmp cmn tst ccmp ccmn", &prev.mn) {
+            continue;
+        }
+        let (dst, op1, op2) = ops3(prev.rest);
+        let dst_lc = dst.to_ascii_lowercase();
+        let op1_lc = op1.to_ascii_lowercase();
+        if prev.mn.starts_with("ldp") || prev.mn.starts_with("ldxp") || prev.mn.starts_with("ldnp")
+        {
+            if dst_lc == reg || dst_lc == w_alias || op1_lc == reg || op1_lc == w_alias {
+                return false;
+            }
+            continue;
+        }
+        if dst_lc == w_alias {
+            return false;
+        }
+        if dst_lc != reg {
+            continue;
+        }
+        match prev.mn.as_str() {
+            "mov" if op1_lc == "sp" => return true,
+            "sub" | "add" if signed_int(op2).is_some() => {
+                if op1_lc == "sp" {
+                    return true;
+                }
+                if op1_lc != reg {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Verify static SP adjustment; returns `Some(realign_bytes)` (`1` if none) or `None` if dynamic.
+fn check_sp_align(isa: Isa, insns: &[Insn<'_>], idx: usize, fn_start: u64) -> Option<u64> {
+    let i = &insns[idx];
+    let (dst, op1, op2) = ops3(i.rest);
     match isa {
         Isa::Thumb2 | Isa::Arm => {
             let st = arm_stem(&i.mn).0;
-            if arm_reg(dst) != Some(13) || has(ARM_NO_DST, st) {
-                return false;
+            if st == "pop" || st.starts_with("ldm") {
+                return (!arm_reglist_has(i.rest, 13)).then_some(1);
             }
-            if has("sub subs subw add adds addw bic bics and ands", st) {
-                signed_int(last).is_none()
-            } else {
-                !matches!(st, "mov" | "movs") || !matches!(arm_reg(op1), Some(7 | 11 | 13))
+            if arm_reg(dst) != Some(13) || has(ARM_NO_DST, st) {
+                return Some(1);
+            }
+            match st {
+                "sub" | "subs" | "subw" | "add" | "adds" | "addw" => {
+                    let ok = if op2.is_empty() {
+                        signed_int(op1).is_some()
+                    } else {
+                        matches!(arm_reg(op1), Some(7 | 11 | 13)) && signed_int(op2).is_some()
+                    };
+                    ok.then_some(1)
+                }
+                "bic" | "bics" | "and" | "ands" => {
+                    let is_bic = matches!(st, "bic" | "bics");
+                    if op2.is_empty() {
+                        mask_align(signed_int(op1)?, is_bic, true)
+                    } else if arm_reg(op1) == Some(13) {
+                        mask_align(signed_int(op2)?, is_bic, true)
+                    } else {
+                        None
+                    }
+                }
+                "bfc" => bfc_align(op1, op2),
+                "mov" | "movs" => match arm_reg(op1) {
+                    Some(7 | 11 | 13) => Some(1),
+                    Some(reg) => arm_mov_sp_align(insns, idx, fn_start, reg),
+                    None => None,
+                },
+                _ => None,
             }
         }
         Isa::AArch64 => {
+            if i.mn.starts_with("st")
+                || i.mn.starts_with("ld")
+                || has("cmp cmn tst ccmp ccmn", &i.mn)
+            {
+                return Some(1);
+            }
             let d = dst.trim_end_matches('!').to_ascii_lowercase();
             if d == "wsp" {
-                return true;
+                return None;
             }
-            if d != "sp" || has("stp ldp str strb strh stur cmp cmn tst", &i.mn) {
-                return false;
+            if d != "sp" {
+                return Some(1);
             }
+            let is_sp_fp = |s: &str| matches!(s.to_ascii_lowercase().as_str(), "sp" | "fp" | "x29");
             match i.mn.as_str() {
-                "sub" | "add" | "and" => signed_int(op2).is_none(),
-                "mov" => !matches!(op1.to_ascii_lowercase().as_str(), "fp" | "x29" | "sp"),
-                _ => true,
+                "sub" | "add" => (is_sp_fp(op1) && signed_int(op2).is_some()).then_some(1),
+                "and" => {
+                    let align = mask_align(signed_int(op2)?, false, false)?;
+                    let src = op1.to_ascii_lowercase();
+                    let ok = src == "sp" || a64_from_sp(insns, idx, fn_start, &src);
+                    ok.then_some(align)
+                }
+                "mov" => is_sp_fp(op1).then_some(1),
+                _ => None,
             }
         }
         Isa::Rv32Imac => {
             if rv_reg(dst) != Some(2) || has("sw sh sb c.sw c.swsp", &i.mn) || has(RV32_BR, &i.mn) {
-                return false;
+                return Some(1);
             }
-            if matches!(i.mn.as_str(), "addi" | "c.addi" | "c.addi16sp" | "andi") {
-                signed_int(last).is_none()
-            } else {
-                !matches!(i.mn.as_str(), "mv" | "c.mv") || !matches!(rv_reg(op1), Some(2 | 8))
+            match i.mn.as_str() {
+                "addi" => {
+                    let ok = matches!(rv_reg(op1), Some(2 | 8)) && signed_int(op2).is_some();
+                    ok.then_some(1)
+                }
+                "c.addi" | "c.addi16sp" => {
+                    let ok = if op2.is_empty() {
+                        signed_int(op1).is_some()
+                    } else {
+                        matches!(rv_reg(op1), Some(2 | 8)) && signed_int(op2).is_some()
+                    };
+                    ok.then_some(1)
+                }
+                "andi" => {
+                    if rv_reg(op1) != Some(2) {
+                        return None;
+                    }
+                    mask_align(signed_int(op2)?, false, true)
+                }
+                "mv" | "c.mv" => matches!(rv_reg(op1), Some(2 | 8)).then_some(1),
+                _ => None,
             }
         }
     }
@@ -355,6 +593,7 @@ fn resolve_rv32_jalr(
     let i = &insns[idx];
     let (rd, base, lo) = match i.mn.as_str() {
         "c.jr" => (0, rv_reg(i.rest)?, 0),
+        "c.jalr" => (1, rv_reg(i.rest)?, 0),
         "jr" => {
             let (b, o) = parse_rv_bo(i.rest).or_else(|| Some((rv_reg(i.rest)?, 0)))?;
             (0, b, o)
@@ -417,6 +656,7 @@ struct Graph<'a> {
     nodes: NodeMap,
     names: BTreeMap<String, u64>,
     spans: Vec<(u64, u64)>,
+    realign: BTreeMap<u64, u64>,
     errors: Vec<Failure>,
 }
 
@@ -475,8 +715,13 @@ impl Graph<'_> {
         if is_hw_float(isa, &i.mn, i.rest) {
             self.ierr("FORBIDDEN_HW_FLOAT_INSN", "HW FP/NEON", o, i);
         }
-        if is_dynamic_sp(isa, i) {
-            self.ierr("DYNAMIC_SP_ADJUSTMENT", "dynamic SP", o, i);
+        match check_sp_align(isa, insns, idx, o) {
+            Some(align) if align > 1 => {
+                let entry = self.realign.entry(o).or_insert(0);
+                *entry = (*entry).max(align);
+            }
+            Some(_) => {}
+            None => self.ierr("DYNAMIC_SP_ADJUSTMENT", "dynamic SP", o, i),
         }
         let t = branch_target(i.rest, isa);
         match isa {
@@ -491,14 +736,12 @@ impl Graph<'_> {
                     "bl" | "blx" => self.edge(t, true, span, i),
                     "b" | "cbz" | "cbnz" => self.edge(t, false, span, i),
                     "pop" | "bx" => {}
-                    "ldm" | "ldmia" | "ldmfd" | "ldmdb" => {
-                        let regs = i.rest.split('{').nth(1).unwrap_or("");
-                        let pc = regs
-                            .split([',', '-', '}', ' '])
-                            .any(|p| arm_reg(p) == Some(15));
-                        let pop =
-                            !cond && st != "ldmdb" && f.ends_with('!') && arm_reg(f) == Some(13);
-                        if pc && !pop {
+                    s if s.starts_with("ldm") => {
+                        let pop = !cond
+                            && matches!(st, "ldm" | "ldmia" | "ldmfd")
+                            && f.ends_with('!')
+                            && arm_reg(f) == Some(13);
+                        if arm_reglist_has(i.rest, 15) && !pop {
                             self.ierr(ICT, "indirect PC load", o, i);
                         }
                     }
@@ -637,7 +880,12 @@ pub fn analyze_stack_from_disasm(
     let (mut call_bytes, mut worst_chain) = (0u64, Vec::new());
     if let Some(root_addr) = root {
         let align = isa.abi_align();
-        let raw_of = |a: u64| audit.stack_sizes.get(&a).copied().unwrap_or(0);
+        let realign = std::mem::take(&mut g.realign);
+        let frame_of = |a: u64| {
+            let raw = audit.stack_sizes.get(&a).copied().unwrap_or(0);
+            let extra = realign.get(&a).copied().unwrap_or(0).saturating_sub(align);
+            (raw, align_up(raw, align).saturating_add(extra))
+        };
         let mut visit: BTreeMap<u64, Visit> = BTreeMap::new();
         let mut active: Vec<u64> = Vec::new();
         let mut stack: Vec<DfsFrame> = Vec::new();
@@ -701,7 +949,7 @@ pub fn analyze_stack_from_disasm(
                     break;
                 };
                 active.pop();
-                let frame = align_up(raw_of(done.addr), align);
+                let (_, frame) = frame_of(done.addr);
                 let (best_child, best_peak) = match done.best {
                     Some((c, p)) => (Some(c), p),
                     None => (None, 0),
@@ -719,8 +967,7 @@ pub fn analyze_stack_from_disasm(
             }
             let mut cur = Some(root_addr);
             while let Some(addr) = cur {
-                let raw_frame = raw_of(addr);
-                let aligned_frame = align_up(raw_frame, align);
+                let (raw_frame, aligned_frame) = frame_of(addr);
                 let name = g.nodes[&addr].1.clone();
                 worst_chain.push(StackFrameStep {
                     addr,
@@ -812,7 +1059,23 @@ mod tests {
                 ("leaf", 0x4000_0130, 0x08, Some(0)),
             ],
         );
-        let d = "Disassembly of section .text:\n0000000040000100 <_start>:\n40000100:\tstp x29, x30, [sp, #-0x10]!\n40000104:\tbl 0x40000120 <light>\n40000108:\tbl 0x40000110 <heavy>\n4000010c:\tret\n0000000040000110 <heavy>:\n40000110:\tsub sp, sp, #0x1, lsl #0xc\n40000114:\tbl 0x40000130 <leaf>\n40000118:\tadd sp, sp, #0x1, lsl #0xc\n4000011c:\tret\n0000000040000120 <light>:\n40000120:\tsub sp, sp, #0x80\n40000124:\tret\n0000000040000130 <leaf>:\n40000130:\tret\n";
+        let d = r#"Disassembly of section .text:
+0000000040000100 <_start>:
+40000100:	stp x29, x30, [sp, #-0x10]!
+40000104:	bl 0x40000120 <light>
+40000108:	bl 0x40000110 <heavy>
+4000010c:	ret
+0000000040000110 <heavy>:
+40000110:	sub sp, sp, #0x1, lsl #0xc
+40000114:	bl 0x40000130 <leaf>
+40000118:	add sp, sp, #0x1, lsl #0xc
+4000011c:	ret
+0000000040000120 <light>:
+40000120:	sub sp, sp, #0x80
+40000124:	ret
+0000000040000130 <leaf>:
+40000130:	ret
+"#;
         let r = analyze_stack_from_disasm(&a, d, t, 4096, "audit.elf");
         assert!(!r.ok && r.call_bytes == 4064 && r.irq_reserve == 272 && r.total_bytes == 4336);
         assert_eq!(r.errors[0].code, "STACK_BUDGET_EXCEEDED");
@@ -837,7 +1100,16 @@ mod tests {
                 ("beta", 0x110, 8, Some(16)),
             ],
         );
-        let cyc = "Disassembly of section .text:\n00000100 <_start>:\n 100:\tbl 0x108 <alpha> @ imm\n 104:\tbx lr\n00000108 <alpha>:\n 108:\tbl 0x110 <beta>\n 10c:\tbx lr\n00000110 <beta>:\n 110:\tb.w 0x108 <alpha>\n";
+        let cyc = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	bl 0x108 <alpha> @ imm
+ 104:	bx lr
+00000108 <alpha>:
+ 108:	bl 0x110 <beta>
+ 10c:	bx lr
+00000110 <beta>:
+ 110:	b.w 0x108 <alpha>
+"#;
         assert!(
             analyze_stack_from_disasm(&a, cyc, t, 4096, "a.elf")
                 .errors
@@ -846,7 +1118,14 @@ mod tests {
         );
 
         let a2 = make_audit(t, 0x100, &[("_start", 0x100, 0x20, Some(16))]);
-        let bad = "Disassembly of section .text:\n00000100 <_start>:\n 100:\tblx r0\n 104:\tvadd.f32 s0, s0, s1\n 108:\tudf #0\n 10c:\tsub sp, sp, r1\n 110:\tbx lr\n";
+        let bad = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	blx r0
+ 104:	vadd.f32 s0, s0, s1
+ 108:	udf #0
+ 10c:	sub sp, sp, r1
+ 110:	bx lr
+"#;
         let stack_res = analyze_stack_from_disasm(&a2, bad, t, 4096, "a.elf");
         let codes: BTreeSet<&str> = stack_res.errors.iter().map(|e| e.code.as_str()).collect();
         for c in [
@@ -891,15 +1170,266 @@ mod tests {
                 ("callee", 0x8000_0110, 0x10, Some(32)),
             ],
         );
-        let ok_d = "Disassembly of section .text:\n80000100 <_start>:\n80000100:\taddi sp, sp, -16\n80000104:\tauipc ra, 0x0\n80000108:\tjalr 12(ra)\n8000010c:\tret\n80000110 <callee>:\n80000110:\taddi sp, sp, -32\n80000114:\taddi sp, sp, 32\n80000118:\tret\n";
+        let ok_d = r#"Disassembly of section .text:
+80000100 <_start>:
+80000100:	addi sp, sp, -16
+80000104:	auipc ra, 0x0
+80000108:	jalr 12(ra)
+8000010c:	ret
+80000110 <callee>:
+80000110:	addi sp, sp, -32
+80000114:	addi sp, sp, 32
+80000118:	ret
+"#;
         let ok = analyze_stack_from_disasm(&a, ok_d, t, 4096, "rv32.elf");
-        assert!(ok.ok && ok.call_bytes == 48 && ok.total_bytes == 192);
-        let bad_d = "Disassembly of section .text:\n80000100 <_start>:\n80000100:\tjalr ra, 0(a0)\n80000104:\tret\n";
+        assert!(ok.ok);
+        assert_eq!(ok.call_bytes, 48);
+        assert_eq!(ok.total_bytes, 192);
+        let bad_d = r#"Disassembly of section .text:
+80000100 <_start>:
+80000100:	jalr ra, 0(a0)
+80000104:	ret
+"#;
         assert!(
             analyze_stack_from_disasm(&a, bad_d, t, 4096, "rv32.elf")
                 .errors
                 .iter()
                 .any(|e| e.code == "INDIRECT_CALL")
         );
+    }
+
+    #[test]
+    fn thumb2_static_realign_and_fp_epilogue_backwalk_add_slack() {
+        let tgt = find_target("thumbv7em-none-eabihf").unwrap();
+        let audit = make_audit(
+            tgt,
+            0x2400,
+            &[
+                ("_start", 0x2400, 0x0c, Some(8)),
+                ("exercise_bus", 0x2410, 0x40, Some(2432)),
+                ("audit_transports", 0x2f30, 0x60, Some(1400)),
+            ],
+        );
+        let disasm = r#"Disassembly of section .text:
+00002400 <_start>:
+ 2400:	bl 0x2410 <exercise_bus>
+ 2404:	bl 0x2f30 <audit_transports>
+ 2408:	bx lr
+00002410 <exercise_bus>:
+ 2410:	push {r4, r5, r6, r7, lr}
+ 2412:	add r7, sp, #0xc
+ 2414:	subw sp, sp, #0x95c
+ 2418:	mov r4, sp
+ 241a:	bfc r4, #0, #6
+ 241e:	mov sp, r4
+ 2422:	sub.w r4, r7, #0x1c
+ 2426:	mov sp, r4
+ 2428:	pop {r4, r5, r6, r7, pc}
+00002f30 <audit_transports>:
+ 2f30:	push {r4, r5, r6, r7, lr}
+ 2f32:	sub.w r4, r7, #0x1c
+ 2f36:	str.w r5, [sp, #0x51c]
+ 2f3a:	str r0, [sp, #0x3ec]
+ 2f3c:	str r0, [sp, #0x278]
+ 2f3e:	ldrb.w r0, [sp, #0x26c]
+ 2f42:	clz r0, r0
+ 2f46:	lsrs r0, r0, #0x5
+ 2f48:	str r0, [sp, #0x1fc]
+ 2f4a:	add r0, sp, #0x1fc
+ 2f4c:	mov sp, r4
+ 2f4e:	pop {r4, r5, r6, r7, pc}
+"#;
+        let rep = analyze_stack_from_disasm(&audit, disasm, tgt, 4096, "thumb.elf");
+        assert!(rep.ok, "unexpected errors: {:?}", rep.errors);
+        assert!(rep.errors.is_empty());
+        assert_eq!(rep.call_bytes, 8 + 2488);
+        assert_eq!(rep.worst_chain[1].raw_frame, 2432);
+        assert_eq!(rep.worst_chain[1].aligned_frame, 2488);
+    }
+
+    #[test]
+    fn arm32_ldm_stmib_bfc_and_cond_sub_pass_with_slack() {
+        let tgt = find_target("armv7r-none-eabihf").unwrap();
+        let audit = make_audit(
+            tgt,
+            0x3100,
+            &[
+                ("_start", 0x3100, 0x0c, Some(8)),
+                ("exercise_bus", 0x3220, 0x40, Some(2496)),
+            ],
+        );
+        let disasm = r#"Disassembly of section .text:
+00003100 <_start>:
+ 3100:	bl 0x3220 <exercise_bus>
+ 3104:	bx lr
+00003220 <exercise_bus>:
+ 3220:	add r11, sp, #28
+ 3224:	sub sp, sp, #2048
+ 3228:	bfc sp, #0, #6
+ 322c:	ldm sp, {r7, r10}
+ 3230:	stmib sp, {r6, r9}
+ 3234:	stmib sp, {r1, lr}
+ 3238:	subne sp, r11, #28
+ 323c:	mov sp, r11
+ 3240:	pop {r4, r5, r11, pc}
+"#;
+        let rep = analyze_stack_from_disasm(&audit, disasm, tgt, 4096, "arm.elf");
+        assert!(rep.ok, "unexpected errors: {:?}", rep.errors);
+        assert!(rep.errors.is_empty());
+        assert_eq!(rep.call_bytes, 8 + 2552);
+        assert_eq!(rep.worst_chain[1].raw_frame, 2496);
+        assert_eq!(rep.worst_chain[1].aligned_frame, 2552);
+    }
+
+    #[test]
+    fn aarch64_and_rv32_realign_add_48b_slack_and_allow_cmp_wsp() {
+        let a64 = find_target("aarch64-unknown-none-softfloat").unwrap();
+        let a64_audit = make_audit(
+            a64,
+            0x4000_2ba0,
+            &[("_start", 0x4000_2ba0, 0x40, Some(2560))],
+        );
+        let a64_disasm = r#"Disassembly of section .text:
+0000000040002ba0 <_start>:
+40002ba0:	stp x29, x30, [sp, #-0x50]!
+40002ba4:	sub x9, sp, #0x9b0
+40002ba8:	str x28, [sp, #0x10]
+40002bac:	mov x29, sp
+40002bb0:	stp x24, x23, [sp, #0x20]
+40002bb4:	stp x22, x21, [sp, #0x30]
+40002bb8:	stp x20, x19, [sp, #0x40]
+40002bbc:	and sp, x9, #0xffffffffffffffc0
+40002bc0:	cmp wsp, #0
+40002bc4:	mov sp, x29
+40002bc8:	ret
+"#;
+        let a64_rep = analyze_stack_from_disasm(&a64_audit, a64_disasm, a64, 4096, "a64.elf");
+        assert!(a64_rep.ok, "unexpected errors: {:?}", a64_rep.errors);
+        assert_eq!(a64_rep.call_bytes, 2608);
+        assert_eq!(a64_rep.worst_chain[0].raw_frame, 2560);
+        assert_eq!(a64_rep.worst_chain[0].aligned_frame, 2608);
+
+        let rv = find_target("riscv32imac-unknown-none-elf").unwrap();
+        let rv_audit = make_audit(
+            rv,
+            0x8000_2a40,
+            &[("_start", 0x8000_2a40, 0x30, Some(2432))],
+        );
+        let rv_disasm = r#"Disassembly of section .text:
+80002a40 <_start>:
+80002a40:	addi sp, sp, -0x7f0
+80002a44:	addi sp, sp, -0x190
+80002a48:	andi sp, sp, -0x40
+80002a4c:	addi sp, s0, -0x7f0
+80002a50:	ret
+"#;
+        let rv_rep = analyze_stack_from_disasm(&rv_audit, rv_disasm, rv, 4096, "rv.elf");
+        assert!(rv_rep.ok, "unexpected errors: {:?}", rv_rep.errors);
+        assert_eq!(rv_rep.call_bytes, 2480);
+        assert_eq!(rv_rep.worst_chain[0].raw_frame, 2432);
+        assert_eq!(rv_rep.worst_chain[0].aligned_frame, 2480);
+    }
+
+    #[test]
+    fn four_isa_fail_closed_dynamic_sp_and_ldmib_pc_negatives() {
+        let arm = find_target("armv7r-none-eabihf").unwrap();
+        let arm_cases = [
+            ("ldm sp, {sp}", "DYNAMIC_SP_ADJUSTMENT"),
+            ("ldm r0, {r4, sp}", "DYNAMIC_SP_ADJUSTMENT"),
+            ("pop {sp}", "DYNAMIC_SP_ADJUSTMENT"),
+            ("ldmib sp, {r0, pc}", "INDIRECT_CONTROL_TRANSFER"),
+            ("bfc sp, #1, #6", "DYNAMIC_SP_ADJUSTMENT"),
+            ("sub sp, r0, #16", "DYNAMIC_SP_ADJUSTMENT"),
+            ("mov sp, r4", "DYNAMIC_SP_ADJUSTMENT"),
+        ];
+        for (insn, expected_code) in arm_cases {
+            let audit = make_audit(arm, 0x100, &[("_start", 0x100, 0x20, Some(16))]);
+            let disasm = format!(
+                "Disassembly of section .text:\n00000100 <_start>:\n 100:\t{insn}\n 104:\tbx lr\n"
+            );
+            let rep = analyze_stack_from_disasm(&audit, &disasm, arm, 4096, "arm.elf");
+            assert!(
+                rep.errors.iter().any(|e| e.code == expected_code),
+                "ARM `{insn}` missed {expected_code}: {:?}",
+                rep.errors
+            );
+        }
+
+        let thumb = find_target("thumbv7em-none-eabihf").unwrap();
+        let clobber_audit = make_audit(
+            thumb,
+            0x100,
+            &[
+                ("_start", 0x100, 0x20, Some(16)),
+                ("f", 0x120, 0x08, Some(8)),
+            ],
+        );
+        let clobbered = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	mov r4, sp
+ 102:	bfc r4, #0, #6
+ 106:	ldr r4, [r0]
+ 108:	mov sp, r4
+ 10a:	bx lr
+"#;
+        let rep_clobber =
+            analyze_stack_from_disasm(&clobber_audit, clobbered, thumb, 4096, "thumb.elf");
+        assert!(
+            rep_clobber
+                .errors
+                .iter()
+                .any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT")
+        );
+
+        let post_call = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	sub.w r4, r7, #0x1c
+ 104:	bl 0x120 <f>
+ 108:	mov sp, r4
+ 10a:	bx lr
+00000120 <f>:
+ 120:	bx lr
+"#;
+        let rep_call =
+            analyze_stack_from_disasm(&clobber_audit, post_call, thumb, 4096, "thumb.elf");
+        assert!(
+            rep_call
+                .errors
+                .iter()
+                .any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT")
+        );
+
+        let a64 = find_target("aarch64-unknown-none-softfloat").unwrap();
+        for insn in [
+            "sub sp, x0, #0x10",
+            "and sp, x0, #0xffffffffffffffc0",
+            "and sp, sp, #0",
+            "add wsp, wsp, #0x10",
+        ] {
+            let audit = make_audit(a64, 0x4000_0100, &[("_start", 0x4000_0100, 0x10, Some(16))]);
+            let disasm = format!(
+                "Disassembly of section .text:\n0000000040000100 <_start>:\n40000100:\t{insn}\n40000104:\tret\n"
+            );
+            let rep = analyze_stack_from_disasm(&audit, &disasm, a64, 4096, "a64.elf");
+            assert!(
+                rep.errors.iter().any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+                "AArch64 `{insn}` missed DYNAMIC_SP_ADJUSTMENT: {:?}",
+                rep.errors
+            );
+        }
+
+        let rv = find_target("riscv32imac-unknown-none-elf").unwrap();
+        for insn in ["addi sp, a0, -16", "andi sp, sp, 0", "sub sp, sp, a1"] {
+            let audit = make_audit(rv, 0x8000_0100, &[("_start", 0x8000_0100, 0x10, Some(16))]);
+            let disasm = format!(
+                "Disassembly of section .text:\n80000100 <_start>:\n80000100:\t{insn}\n80000104:\tret\n"
+            );
+            let rep = analyze_stack_from_disasm(&audit, &disasm, rv, 4096, "rv.elf");
+            assert!(
+                rep.errors.iter().any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+                "RV32 `{insn}` missed DYNAMIC_SP_ADJUSTMENT: {:?}",
+                rep.errors
+            );
+        }
     }
 }
