@@ -505,14 +505,19 @@ unpack_atomic() {
 
 scrub_lean_ro_dir() {
   slr_dir="$1"
+  slr_keep_obj="${2:-0}"
   [ -d "${slr_dir}" ] || return 0
   chmod -R u+w -- "${slr_dir}"
   find "${slr_dir}" -name '.git' -prune -exec rm -rf -- {} +
   find "${slr_dir}" -type l -exec rm -f -- {} +
   find "${slr_dir}" -type f \
-    \( -name '*.setup.json' -o -name '*.ir.setup.json' -o -name 'build.barrel.trace' \
-    -o -name '*.c.o.export' -o -name '*.c.o.export.hash' -o -name '*.c.o.export.trace' \) \
+    \( -name '*.setup.json' -o -name '*.ir.setup.json' -o -name 'build.barrel.trace' \) \
     -exec rm -f -- {} +
+  if [ "${slr_keep_obj}" -eq 0 ]; then
+    find "${slr_dir}" -type f \
+      \( -name '*.c.o.export' -o -name '*.c.o.export.hash' -o -name '*.c.o.export.trace' \) \
+      -exec rm -f -- {} +
+  fi
   find "${slr_dir}" -type f -name '*.trace' -exec sh -eu -c '
     for trace_file do
       first=""
@@ -542,7 +547,7 @@ unpack_aeneas() {
   done
   rm -rf -- "${STAGE}/backends/coq" "${STAGE}/backends/fstar" "${STAGE}/backends/hol4"
   find "${STAGE}" -type f -name '*.tar.gz' -exec rm -f -- {} +
-  scrub_lean_ro_dir "${STAGE}/backends/lean"
+  scrub_lean_ro_dir "${STAGE}/backends/lean" 1
   chmod -R a+rX -- "${STAGE}"
   chmod 0755 -- "${STAGE}/aeneas" "${STAGE}/charon" "${STAGE}/charon-driver"
   stage_commit "$1" 1
