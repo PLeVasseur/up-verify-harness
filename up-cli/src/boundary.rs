@@ -69,9 +69,7 @@ impl RepoScan {
                 Some("Cargo.lock") => s.lockfiles.push(rel.to_path_buf()),
                 Some("config" | "config.toml") if dot => s.cargo_configs.push(rel.to_path_buf()),
                 Some("clippy.toml" | ".clippy.toml") => s.clippy_configs.push(rel.to_path_buf()),
-                _ if rel.extension() == Some(OsStr::new("rs"))
-                    && WORKSPACES.iter().any(|w| rel.starts_with(w)) =>
-                {
+                _ if rel.extension() == Some(OsStr::new("rs")) => {
                     s.rs_files.push(rel.to_path_buf())
                 }
                 _ => {}
@@ -132,6 +130,7 @@ struct Auditor<'a> {
     scan: &'a RepoScan,
     wire_crates: BTreeSet<String>,
     cli_crates: BTreeSet<String>,
+    scanned_miri: BTreeSet<PathBuf>,
     errors: Vec<Failure>,
 }
 
@@ -182,6 +181,7 @@ pub fn run(args: &BoundaryArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
         scan: &scan,
         wire_crates,
         cli_crates,
+        scanned_miri: BTreeSet::new(),
         errors: Vec::new(),
     };
     let (profile_label, staged) = if is_lean {
@@ -613,16 +613,99 @@ impl Auditor<'_> {
             );
         }
         let empty = Table::new();
-        let ws_doc = docs.get(&ws_rel).unwrap_or(&empty);
-        for rel in self.expand_members(ws, &ws_dir, ws_doc, &docs) {
-            if let Some(doc) = docs.get(&rel)
-                && let Some(pkg) = self.audit_member(ws, &ws_dir, ws_doc, &rel, doc)
-            {
-                audit.pkgs.push(pkg);
+        let ws_doc = docs.get(&ws_rel).cloned().unwrap_or(empty);
+        let diag_root = canonical_or(&self.repo.join(DIAG_DIR));
+        let other_ws_roots: Vec<PathBuf> = WORKSPACES
+            .iter()
+            .filter(|&&other| other != ws)
+            .map(|other| canonical_or(&self.repo.join(other)))
+            .collect();
+        let mut queue: VecDeque<PathBuf> = self
+            .expand_members(ws, &ws_dir, &ws_doc, &docs)
+            .into_iter()
+            .collect();
+        let mut visited: BTreeSet<PathBuf> = queue
+            .iter()
+            .map(|rel| canonical_or(&self.repo.join(rel)))
+            .collect();
+        while let Some(rel) = queue.pop_front() {
+            let doc = match docs.get(&rel).cloned() {
+                Some(d) => d,
+                None => {
+                    if rel.starts_with(ws) {
+                        continue;
+                    }
+                    let (abs, loc) = (self.repo.join(&rel), rel.display().to_string());
+                    if self.no_sym(&abs, &loc, "MANIFEST_SYMLINK_FORBIDDEN") {
+                        continue;
+                    }
+                    let Some(parsed) = self.parse_toml(&abs, &loc) else {
+                        continue;
+                    };
+                    self.check_patch_replace(&loc, &parsed);
+                    docs.insert(rel.clone(), parsed.clone());
+                    parsed
+                }
+            };
+            let Some(pkg) = self.audit_member(ws, &ws_dir, &ws_doc, &rel, &doc) else {
+                continue;
+            };
+            for dep in &pkg.deps {
+                let Some(dep_dir) = dep.path.as_deref() else {
+                    continue;
+                };
+                if !inside_repo(dep_dir, self.repo) {
+                    continue;
+                }
+                let canon_dir = canonical_or(dep_dir);
+                if canon_dir.starts_with(&diag_root)
+                    || other_ws_roots.iter().any(|o| canon_dir.starts_with(o))
+                {
+                    continue;
+                }
+                let raw_manifest = dep_dir.join("Cargo.toml");
+                let canon_manifest = canonical_or(&raw_manifest);
+                if visited.contains(&canon_manifest) || raw_manifest.symlink_metadata().is_err() {
+                    continue;
+                }
+                let Ok(dep_rel) = canon_manifest
+                    .strip_prefix(self.repo)
+                    .or_else(|_| raw_manifest.strip_prefix(self.repo))
+                else {
+                    continue;
+                };
+                let dep_rel = dep_rel.to_path_buf();
+                if !dep_rel.starts_with(ws)
+                    && self.no_sym(
+                        &raw_manifest,
+                        &dep_rel.display().to_string(),
+                        "MANIFEST_SYMLINK_FORBIDDEN",
+                    )
+                {
+                    visited.insert(canon_manifest);
+                    continue;
+                }
+                if raw_manifest.is_file() && visited.insert(canon_manifest) {
+                    queue.push_back(dep_rel);
+                }
             }
+            audit.pkgs.push(pkg);
         }
         self.audit_clippy(ws, &audit.pkgs);
-        for rel in scan.rs_files.iter().filter(|p| p.starts_with(ws)) {
+        let pkg_dirs: BTreeSet<&Path> = audit
+            .pkgs
+            .iter()
+            .filter_map(|p| p.rel.parent())
+            .filter(|d| !d.as_os_str().is_empty() && !d.starts_with(ws))
+            .collect();
+        for rel in scan
+            .rs_files
+            .iter()
+            .filter(|p| p.starts_with(ws) || pkg_dirs.iter().any(|d| p.starts_with(d)))
+        {
+            if !self.scanned_miri.insert(rel.clone()) {
+                continue;
+            }
             if let Ok(raw) = fs::read_to_string(self.repo.join(rel))
                 && raw.contains("miri")
             {
@@ -1394,24 +1477,29 @@ impl Auditor<'_> {
                 ),
             );
         }
-        let first_party: BTreeSet<&str> = self
+        let first_party: BTreeSet<String> = self
             .registry
             .all_first_party_crate_names()
             .into_iter()
+            .map(norm_crate)
             .collect();
         let ws_idx = |name: &str| WORKSPACES.iter().position(|&w| w == name).unwrap_or(2);
-        let crate_layers: BTreeMap<&str, usize> = workspaces
+        let crate_layers: BTreeMap<String, usize> = workspaces
             .iter()
             .flat_map(|a| {
                 let l = ws_idx(a.name);
-                a.pkgs.iter().map(move |p| (p.name.as_str(), l))
+                a.pkgs.iter().map(move |p| (norm_crate(&p.name), l))
             })
             .collect();
         for a in workspaces {
             let my_layer = ws_idx(a.name);
             for pkg in &a.pkgs {
                 let loc = pkg.rel.display().to_string();
-                let ce = self.entry.and_then(|e| e.crate_entry(&pkg.name));
+                let pkg_norm = norm_crate(&pkg.name);
+                let ce = self.entry.and_then(|e| {
+                    e.crate_entry(&pkg.name)
+                        .or_else(|| e.crates.iter().find(|c| norm_crate(&c.name) == pkg_norm))
+                });
                 let allow = ce
                     .map(|c| &c.allowed_first_party_dependencies)
                     .or_else(|| self.entry.map(|e| &e.allowed_first_party_dependencies));
@@ -1436,7 +1524,7 @@ impl Auditor<'_> {
                                 .position(|w| res.starts_with(self.repo.join(w)));
                         }
                     }
-                    let cl = crate_layers.get(dn).copied();
+                    let cl = crate_layers.get(&norm).copied();
                     let up = [cl, path_layer].into_iter().flatten().any(|l| l > my_layer);
                     let down = [cl, path_layer].into_iter().flatten().any(|l| l < my_layer);
                     if is_diag {
@@ -1467,14 +1555,21 @@ impl Auditor<'_> {
                         );
                         continue;
                     }
-                    if is_diag || up || dn == pkg.name {
+                    if is_diag || up || norm == pkg_norm {
                         continue;
                     }
                     let local_ok = cl.is_some_and(|l| l <= my_layer);
                     let is_cli = self.cli_crates.contains(norm.as_str());
-                    if first_party.contains(dn) || dn.starts_with("up-") || is_cli {
+                    let ext_code = if my_layer == 0 {
+                        "SAFETY_CORE_EXTERNAL_DEP_FORBIDDEN"
+                    } else {
+                        "SAFETY_BINDINGS_EXTERNAL_DEP_FORBIDDEN"
+                    };
+                    if first_party.contains(&norm) || norm.starts_with("up-") || is_cli {
                         if let Some(allowed) = allow {
-                            if !allowed.iter().any(|x| x == dn) && !(ce.is_none() && local_ok) {
+                            if !allowed.iter().any(|x| norm_crate(x) == norm)
+                                && !(ce.is_none() && local_ok)
+                            {
                                 self.err(
                                     &loc,
                                     "UNALLOWED_FIRST_PARTY_DEP",
@@ -1484,13 +1579,13 @@ impl Auditor<'_> {
                                     ),
                                 );
                             }
-                        } else if my_layer == 0 && !local_ok {
+                        } else if my_layer <= 1 && !local_ok {
                             self.err(
                                 &loc,
-                                "SAFETY_CORE_EXTERNAL_DEP_FORBIDDEN",
+                                ext_code,
                                 format!(
-                                    "`safety-core` crate `{}` cannot depend on `{dn}`",
-                                    pkg.name
+                                    "`{}` crate `{}` cannot depend on `{dn}`",
+                                    a.name, pkg.name
                                 ),
                             );
                         } else if my_layer == 2 && is_cli {
@@ -1500,13 +1595,13 @@ impl Auditor<'_> {
                                 format!("crate `{}` cannot depend on harness CLI `{dn}`", pkg.name),
                             );
                         }
-                    } else if my_layer == 0 {
+                    } else if my_layer <= 1 {
                         self.err(
                             &loc,
-                            "SAFETY_CORE_EXTERNAL_DEP_FORBIDDEN",
+                            ext_code,
                             format!(
-                                "`safety-core` crate `{}` cannot depend on external `{dn}`",
-                                pkg.name
+                                "`{}` crate `{}` cannot depend on external `{dn}`",
+                                a.name, pkg.name
                             ),
                         );
                     }
@@ -1651,7 +1746,7 @@ fn boundary_next_hint(code: &str, loc: &str) -> String {
         c if c.starts_with("BOOTSTRAP_") => format!("remove `{loc}` or switch the repository profile out of `bootstrap-only`"),
         c if c.starts_with("LEAN_") => format!("fix Lean layout at `{loc}` (root `lakefile.toml`, `lean-toolchain` = `leanprover/lean4:v4.36.0`, no Cargo manifests)"),
         c if c.contains("CLIPPY_TOML") => format!("keep a single non-empty workspace `clippy.toml` (fix `{loc}` and remove shadow configs)"),
-        c if c.starts_with("SAFETY_CORE_") || c.starts_with("SAFETY_BINDINGS_") => format!("fix safety-crate invariant in `{loc}` (`#![no_std]` library only, no `build.rs`/proc-macro/bin, zero external deps in `safety-core/`)"),
+        c if c.starts_with("SAFETY_CORE_") || c.starts_with("SAFETY_BINDINGS_") => format!("fix safety-crate invariant in `{loc}` (`#![no_std]` library only, no `build.rs`/proc-macro/bin, zero external deps in `safety-core/` and `safety-bindings/`)"),
         c if c.contains("CARGO_CONFIG") => format!("delete `{loc}` and pass Cargo configuration via environment variables or CLI flags"),
         c if c.starts_with("FORBIDDEN_CARGO_") => format!("remove `[patch]` / `[replace]` table from `{loc}`"),
         c if c.starts_with("ROOT_CARGO_") || c.contains("STRAY_CARGO") => format!("remove `{loc}` and keep Cargo manifests/lockfiles only inside sibling workspaces (`safety-core/`, `safety-bindings/`, `qm/`, or `verification/diagnostics/<lane>/`)"),
@@ -2430,5 +2525,180 @@ mod tests {
 
         let test_src = "#[cfg_attr(miri, cfg(any()))]\n#[test]\nfn hidden_from_miri() {}\n";
         assert_eq!(scan_cfg_miri(test_src, true), vec![1]);
+    }
+
+    #[test]
+    fn audits_implicit_in_repo_path_workspace_members_transitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let e2e_toml = "[package]\nname = \"up-wire-e2e\"\nversion = \"0.1.0\"\n\
+            edition.workspace = true\nrust-version.workspace = true\n\
+            [dependencies]\nup-core = { path = \"../../vendor/up-core\", default-features = false }\n";
+        mk_ws(p, "safety-core", "up-wire-e2e", e2e_toml, "#![no_std]\n");
+        wr(
+            p,
+            "safety-core/vendor/up-core/Cargo.toml",
+            "[package]\nname = \"up-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.88\"\n",
+        );
+        wr(
+            p,
+            "safety-core/vendor/up-core/src/lib.rs",
+            "pub fn args() -> usize { std::env::args().count() }\n",
+        );
+
+        let bad = run_b(p, "up-wire-e2e-rust");
+        assert_eq!(bad.verdict, "FAIL");
+        assert_at(
+            &bad,
+            "WRONG_CRATE_EDITION",
+            "safety-core/vendor/up-core/Cargo.toml",
+            "2024",
+        );
+        assert_at(
+            &bad,
+            "SAFETY_CORE_MISSING_NO_STD",
+            "safety-core/vendor/up-core/src/lib.rs",
+            "no_std",
+        );
+
+        // Passing control: compliant Edition 2021 no_std implicit path crate passes cleanly.
+        wr(
+            p,
+            "safety-core/vendor/up-core/Cargo.toml",
+            "[package]\nname = \"up-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.88\"\n",
+        );
+        wr(
+            p,
+            "safety-core/vendor/up-core/src/lib.rs",
+            "#![no_std]\npub fn ok() -> usize { 0 }\n",
+        );
+        let ok = run_b(p, "up-wire-e2e-rust");
+        assert_eq!(ok.verdict, "PASS", "unexpected errors: {:?}", ok.errors);
+    }
+
+    #[test]
+    fn audits_miri_cfg_evasion_in_implicit_path_crate_outside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        mk_dual(p);
+        wr(
+            p,
+            "safety-core/crates/up-core/Cargo.toml",
+            "[package]\nname = \"up-core\"\nversion = \"0.1.0\"\n\
+             edition.workspace = true\nrust-version.workspace = true\n\
+             [dependencies]\nup-helper = { path = \"../../../vendor/up-helper\", default-features = false }\n",
+        );
+        wr(
+            p,
+            "qm/crates/up-rust/Cargo.toml",
+            "[package]\nname = \"up-rust\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+             [dependencies]\nup-core.workspace = true\n\
+             up-helper = { path = \"../../../vendor/up-helper\", default-features = false }\n",
+        );
+        wr(
+            p,
+            "vendor/up-helper/Cargo.toml",
+            "[package]\nname = \"up-helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.88\"\n",
+        );
+        wr(
+            p,
+            "vendor/up-helper/src/lib.rs",
+            "#![no_std]\n#[cfg(miri)]\npub fn hidden() {}\n",
+        );
+        wr(
+            p,
+            "vendor/unused/src/lib.rs",
+            "#[cfg(miri)]\npub fn unreferenced() {}\n",
+        );
+
+        let out = run_b(p, "up-rust");
+        assert_at(
+            &out,
+            "MIRI_CFG_EVASION",
+            "vendor/up-helper/src/lib.rs:2",
+            "",
+        );
+        let hits = out
+            .errors
+            .iter()
+            .filter(|f| {
+                f.code == "MIRI_CFG_EVASION"
+                    && f.location.as_deref() == Some("vendor/up-helper/src/lib.rs:2")
+            })
+            .count();
+        assert_eq!(hits, 1, "expected deduplicated Miri hit: {:?}", out.errors);
+        assert!(!has_at(
+            &out,
+            "MIRI_CFG_EVASION",
+            "vendor/unused/src/lib.rs:1",
+            ""
+        ));
+    }
+
+    #[test]
+    fn safety_bindings_forbids_external_deps_allows_first_party_and_normalizes_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let bad_dma = "[package]\nname = \"up-transport-dma\"\nversion = \"0.1.0\"\n\
+            edition.workspace = true\nrust-version.workspace = true\n\
+            [dependencies]\nmemchr = { version = \"=2.8.4\", default-features = false }\n\
+            bitflags = \"2\"\n";
+        mk_ws(
+            p,
+            "safety-bindings",
+            "up-transport-dma",
+            bad_dma,
+            "#![no_std]\n",
+        );
+        let bad = run_b(p, "up-transport-dma-rust");
+        assert_eq!(bad.verdict, "FAIL");
+        assert_at(
+            &bad,
+            "SAFETY_BINDINGS_EXTERNAL_DEP_FORBIDDEN",
+            "safety-bindings/crates/up-transport-dma/Cargo.toml",
+            "memchr",
+        );
+        assert_at(
+            &bad,
+            "SAFETY_BINDINGS_EXTERNAL_DEP_FORBIDDEN",
+            "safety-bindings/crates/up-transport-dma/Cargo.toml",
+            "bitflags",
+        );
+
+        // Passing control: allowed first-party up-core in safety-bindings passes cleanly.
+        let ok_dma = "[package]\nname = \"up-transport-dma\"\nversion = \"0.1.0\"\n\
+            edition.workspace = true\nrust-version.workspace = true\n\
+            [dependencies]\nup-core = { version = \"0.1.0\", default-features = false }\n";
+        wr(
+            p,
+            "safety-bindings/crates/up-transport-dma/Cargo.toml",
+            ok_dma,
+        );
+        let ok = run_b(p, "up-transport-dma-rust");
+        assert_eq!(ok.verdict, "PASS", "unexpected errors: {:?}", ok.errors);
+
+        // Underscore-spelled first-party dependency is normalized and checked consistently.
+        let norm_tmp = tempfile::tempdir().unwrap();
+        mk_dual(norm_tmp.path());
+        wr(
+            norm_tmp.path(),
+            "qm/crates/up-rust/Cargo.toml",
+            "[package]\nname = \"up-rust\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
+             [dependencies]\nup_core = { path = \"../../../safety-core/crates/up-core\", default-features = false }\n\
+             up_streamer = \"0.1.0\"\n",
+        );
+        let norm_out = run_b(norm_tmp.path(), "up-rust");
+        assert_at(
+            &norm_out,
+            "UNALLOWED_FIRST_PARTY_DEP",
+            "qm/crates/up-rust/Cargo.toml",
+            "up_streamer",
+        );
+        assert!(!has_at(
+            &norm_out,
+            "UNALLOWED_FIRST_PARTY_DEP",
+            "qm/crates/up-rust/Cargo.toml",
+            "up_core",
+        ));
     }
 }

@@ -967,11 +967,16 @@ pub fn analyze_stack_from_disasm(
         }
     }
 
-    let root = g
-        .names
-        .get("_start")
-        .copied()
-        .or_else(|| g.nodes.contains_key(&audit.entry).then_some(audit.entry));
+    let entry_addr = if isa.is_arm_family() {
+        audit.entry & !1
+    } else {
+        audit.entry
+    };
+    let root = if audit.entry != 0 {
+        g.nodes.contains_key(&entry_addr).then_some(entry_addr)
+    } else {
+        g.names.get("_start").copied()
+    };
     let (mut call_bytes, mut worst_chain) = (0u64, Vec::new());
     if let Some(root_addr) = root {
         let align = isa.abi_align();
@@ -1077,7 +1082,11 @@ pub fn analyze_stack_from_disasm(
             }
         }
     } else {
-        let m = format!("`_start` (0x{:x}) missing in `.text`", audit.entry);
+        let m = if audit.entry != 0 {
+            format!("ELF entry 0x{entry_addr:x} missing in `.text`")
+        } else {
+            "ELF entry is 0x0 and `_start` missing in `.text`".to_string()
+        };
         g.err("MISSING_ENTRY_ROOT", m);
     }
     let total_bytes = call_bytes.saturating_add(tgt.irq_reserve);
@@ -1764,5 +1773,114 @@ mod tests {
             40000100:\tret\n";
         let ok_rep = analyze_stack_from_disasm(&audit, valid, tgt, 4096, "audit.elf");
         assert!(ok_rep.ok, "unexpected errors: {:?}", ok_rep.errors);
+    }
+
+    #[test]
+    fn elf_entry_takes_precedence_over_start_and_fails_closed_when_unresolved() {
+        let a64 = find_target("aarch64-unknown-none-softfloat").unwrap();
+        let disasm = r#"Disassembly of section .text:
+0000000000210120 <_start>:
+  210120:	ret
+0000000000210128 <Reset>:
+  210128:	sub sp, sp, #0x2, lsl #0xc
+  21012c:	add sp, sp, #0x2, lsl #0xc
+  210130:	ret
+"#;
+        // Real e_entry points to Reset (8208 B frame + 272 B IRQ = 8480 B > 4096 B),
+        // while unused _start (0 B) sits at 0x210120.
+        let overrun = make_audit(
+            a64,
+            0x21_0128,
+            &[
+                ("_start", 0x21_0120, 0x04, Some(0)),
+                ("Reset", 0x21_0128, 0x0c, Some(8208)),
+            ],
+        );
+        let rep = analyze_stack_from_disasm(&overrun, disasm, a64, 4096, "boot.elf");
+        assert!(!rep.ok);
+        assert_eq!(rep.call_bytes, 8208);
+        assert_eq!(rep.total_bytes, 8480);
+        assert_eq!(rep.worst_chain[0].name, "Reset");
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.code == "STACK_BUDGET_EXCEEDED" && e.message.contains("8480 B")),
+            "expected STACK_BUDGET_EXCEEDED (8480 B): {:?}",
+            rep.errors
+        );
+
+        // Passing control: real e_entry Reset fits within budget.
+        let fits = make_audit(
+            a64,
+            0x21_0128,
+            &[
+                ("_start", 0x21_0120, 0x04, Some(0)),
+                ("Reset", 0x21_0128, 0x0c, Some(64)),
+            ],
+        );
+        let ok_rep = analyze_stack_from_disasm(&fits, disasm, a64, 4096, "boot.elf");
+        assert!(ok_rep.ok, "unexpected errors: {:?}", ok_rep.errors);
+        assert_eq!(ok_rep.worst_chain[0].name, "Reset");
+        assert_eq!(ok_rep.call_bytes, 64);
+
+        // Fail closed: non-zero e_entry not present in .text must NOT fall back to _start.
+        let unresolved = make_audit(
+            a64,
+            0x21_0200,
+            &[
+                ("_start", 0x21_0120, 0x04, Some(0)),
+                ("Reset", 0x21_0128, 0x0c, Some(64)),
+            ],
+        );
+        let miss_rep = analyze_stack_from_disasm(&unresolved, disasm, a64, 4096, "boot.elf");
+        assert!(!miss_rep.ok);
+        assert!(
+            miss_rep
+                .errors
+                .iter()
+                .any(|e| e.code == "MISSING_ENTRY_ROOT"),
+            "expected MISSING_ENTRY_ROOT: {:?}",
+            miss_rep.errors
+        );
+
+        // Zero e_entry falls back to _start.
+        let zero_entry = make_audit(
+            a64,
+            0,
+            &[
+                ("_start", 0x21_0120, 0x04, Some(0)),
+                ("Reset", 0x21_0128, 0x0c, Some(8208)),
+            ],
+        );
+        let fb_rep = analyze_stack_from_disasm(&zero_entry, disasm, a64, 4096, "boot.elf");
+        assert!(fb_rep.ok, "unexpected errors: {:?}", fb_rep.errors);
+        assert_eq!(fb_rep.worst_chain[0].name, "_start");
+
+        // Thumb2 e_entry with Thumb bit (LSB=1) normalizes to Reset @ 0x210128.
+        let thumb = find_target("thumbv7em-none-eabihf").unwrap();
+        let thumb_disasm = r#"Disassembly of section .text:
+00210120 <_start>:
+  210120:	bx lr
+00210128 <Reset>:
+  210128:	bx lr
+"#;
+        let thumb_audit = make_audit(
+            thumb,
+            0x21_0129,
+            &[
+                ("_start", 0x21_0120, 0x04, Some(0)),
+                ("Reset", 0x21_0128, 0x04, Some(8192)),
+            ],
+        );
+        let thumb_rep = analyze_stack_from_disasm(&thumb_audit, thumb_disasm, thumb, 4096, "t.elf");
+        assert!(!thumb_rep.ok);
+        assert_eq!(thumb_rep.worst_chain[0].name, "Reset");
+        assert_eq!(thumb_rep.call_bytes, 8192);
+        assert!(
+            thumb_rep
+                .errors
+                .iter()
+                .any(|e| e.code == "STACK_BUDGET_EXCEEDED")
+        );
     }
 }

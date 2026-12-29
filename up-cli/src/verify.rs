@@ -869,6 +869,30 @@ impl Runner<'_> {
                                 .at(self.repo.join("proofs").display().to_string())
                                 .with_next("up -C \"<repo>\" verify --stage proofs"),
                         );
+                    } else if s == "lean" && self.explicit {
+                        let msg = format!(
+                            "missing lakefile.toml or lakefile.lean under `{}`",
+                            self.repo.display()
+                        );
+                        out.checks.push(CheckResult::fail(s, 0, &msg));
+                        out.failures.push(
+                            Failure::new("LEAN_MISSING_LAKEFILE", msg)
+                                .at(self.repo.display().to_string())
+                                .with_next("up -C \"<repo>\" verify --stage lean"),
+                        );
+                    } else if s == "elf" && self.explicit {
+                        let msg = format!(
+                            "missing safety-core/Cargo.toml, safety-bindings/Cargo.toml, or `-- --crate-dir` under `{}`",
+                            self.repo.display()
+                        );
+                        out.checks.push(CheckResult::fail(s, 0, &msg));
+                        out.failures.push(
+                            Failure::new("ELF_TARGET_MISSING", msg)
+                                .at(self.repo.display().to_string())
+                                .with_next(
+                                    "up -C \"<repo>\" verify --stage elf -- --crate-dir <path>",
+                                ),
+                        );
                     } else {
                         out.checks.push(CheckResult::skip(s, 0, "n/a"));
                     }
@@ -3659,6 +3683,149 @@ mod tests {
             assert_eq!(jobs.len(), 1);
             assert!(stage_out.failures.is_empty());
         }
+    }
+
+    #[test]
+    fn explicit_stage_lean_and_elf_fail_closed_when_missing_while_implicit_skip() {
+        let empty = tempfile::tempdir().unwrap();
+        wr(empty.path(), "lean-toolchain", "leanprover/lean4:v4.36.0\n");
+
+        // Explicit --stage lean without root lakefile fails closed.
+        let mut lean_args = empty_args();
+        lean_args.stage = vec!["lean".into()];
+        let lean_out = run(&lean_args, &Ctx::new(empty.path().to_path_buf(), false)).unwrap();
+        assert!(!lean_out.ok);
+        assert_ne!(lean_out.exit_code, 0);
+        assert_eq!(lean_out.checks.len(), 1);
+        assert_eq!(lean_out.checks[0].id, "lean");
+        assert_eq!(lean_out.checks[0].status, "FAIL");
+        assert_eq!(lean_out.errors.len(), 1);
+        assert_eq!(lean_out.errors[0].code, "LEAN_MISSING_LAKEFILE");
+
+        // Explicit --stage elf without safety manifest or --crate-dir fails closed.
+        let empty_safety = tempfile::tempdir().unwrap();
+        fs::create_dir_all(empty_safety.path().join("safety-core")).unwrap();
+        let mut elf_args = empty_args();
+        elf_args.stage = vec!["elf".into()];
+        let elf_out = run(
+            &elf_args,
+            &Ctx::new(empty_safety.path().to_path_buf(), false),
+        )
+        .unwrap();
+        assert!(!elf_out.ok);
+        assert_ne!(elf_out.exit_code, 0);
+        assert_eq!(elf_out.checks.len(), 1);
+        assert_eq!(elf_out.checks[0].id, "elf");
+        assert_eq!(elf_out.checks[0].status, "FAIL");
+        assert_eq!(elf_out.errors.len(), 1);
+        assert_eq!(elf_out.errors[0].code, "ELF_TARGET_MISSING");
+
+        // Implicit expand_jobs preserves SKIP for both lean and elf.
+        let ctx = Ctx::new(empty.path().to_path_buf(), false);
+        let implicit_runner = Runner {
+            repo: empty.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: false,
+            multi_ws: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &[],
+            single: false,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let mut implicit_out = StageOut::default();
+        let implicit_jobs = implicit_runner
+            .expand_jobs(&[], &[], &["lean", "elf"], 1, &mut implicit_out)
+            .unwrap();
+        assert!(implicit_jobs.is_empty());
+        assert!(implicit_out.failures.is_empty());
+        assert_eq!(implicit_out.checks.len(), 2);
+        assert_eq!(implicit_out.checks[0].id, "lean");
+        assert_eq!(implicit_out.checks[0].status, "SKIP");
+        assert_eq!(implicit_out.checks[1].id, "elf");
+        assert_eq!(implicit_out.checks[1].status, "SKIP");
+
+        // Passing controls: explicit --stage lean with lakefile schedules Job::InProc("lean").
+        for lakefile in ["lakefile.toml", "lakefile.lean"] {
+            let with_lake = tempfile::tempdir().unwrap();
+            wr(with_lake.path(), lakefile, "name = \"demo\"\n");
+            let lctx = Ctx::new(with_lake.path().to_path_buf(), false);
+            let runner = Runner {
+                repo: with_lake.path(),
+                ctx: &lctx,
+                fast: false,
+                explicit: true,
+                multi_ws: false,
+                elf_targets: None,
+                elf_targets_from_cli: false,
+                extra: &[],
+                single: true,
+                cli_jobs: Some(1),
+                nightly_vv: OnceLock::new(),
+                miri_sysroot: OnceLock::new(),
+            };
+            let mut stage_out = StageOut::default();
+            let jobs = runner
+                .expand_jobs(&[], &[], &["lean"], 1, &mut stage_out)
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert!(stage_out.failures.is_empty());
+        }
+
+        // Passing controls: explicit --stage elf with safety-core/Cargo.toml or --crate-dir schedules Job::InProc("elf").
+        let with_safety = tempfile::tempdir().unwrap();
+        wr(
+            with_safety.path(),
+            "safety-core/Cargo.toml",
+            "[workspace]\n",
+        );
+        let wss = discover_workspaces(with_safety.path());
+        let sctx = Ctx::new(with_safety.path().to_path_buf(), false);
+        let safety_runner = Runner {
+            repo: with_safety.path(),
+            ctx: &sctx,
+            fast: false,
+            explicit: true,
+            multi_ws: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &[],
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let mut safety_out = StageOut::default();
+        let safety_jobs = safety_runner
+            .expand_jobs(&wss, &[], &["elf"], 1, &mut safety_out)
+            .unwrap();
+        assert_eq!(safety_jobs.len(), 1);
+        assert!(safety_out.failures.is_empty());
+
+        let crate_extra = vec!["--crate-dir".into(), "custom".into()];
+        let crate_runner = Runner {
+            repo: empty.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: true,
+            multi_ws: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &crate_extra,
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let mut crate_out = StageOut::default();
+        let crate_jobs = crate_runner
+            .expand_jobs(&[], &[], &["elf"], 1, &mut crate_out)
+            .unwrap();
+        assert_eq!(crate_jobs.len(), 1);
+        assert!(crate_out.failures.is_empty());
     }
 
     #[test]

@@ -7,7 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::{borrow::Cow, env, ffi::OsString, fs, sync::LazyLock, time::Instant};
+use std::{
+    borrow::Cow,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    sync::LazyLock,
+    time::Instant,
+};
 
 use regex::Regex;
 use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
@@ -28,7 +35,14 @@ const DIFF_FLAGS: &str = "--no-ext-diff --no-textconv --no-color";
 type Blobs = Vec<(String, String)>;
 type Patterns = Vec<(String, BytesRegex)>;
 type Remote<'a> = (Option<&'a str>, Vec<&'a str>, Option<&'a str>, bool);
-type RepoCtx = (PathBuf, Option<String>, BTreeSet<String>);
+
+struct RepoCtx {
+    top: PathBuf,
+    strict_priv: Option<String>,
+    broad_priv: BTreeSet<String>,
+    configured_remotes: BTreeSet<String>,
+    disabled_remotes: BTreeSet<String>,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -194,7 +208,7 @@ impl Guard {
         let path = if joined.exists() { &joined } else { file };
         let (mut errs, loc) = (Vec::new(), path.display().to_string());
         let raw = fs::read_to_string(path).map_err(|e| CliError::io("msg", e).at(loc.clone()))?;
-        let ex = self.check_repo_guards(&mut errs).1.is_some();
+        let ex = self.check_repo_guards(&mut errs).strict_priv.is_some();
         let hint = if strip {
             "git commit -s"
         } else {
@@ -212,13 +226,14 @@ impl Guard {
         loc: &str,
         out: &mut Vec<Failure>,
     ) {
-        let lines: Vec<&str> = raw
+        let cleaned: Vec<&str> = raw
             .lines()
             .map(|l| l.trim_end_matches('\r'))
             .take_while(|l| !(strip && l.starts_with('#') && l.contains(">8") && l.contains("---")))
-            .filter(|l| !(strip && l.starts_with('#')) && !l.trim().is_empty())
+            .filter(|l| !(strip && l.starts_with('#')))
             .collect();
-        let Some(&subj) = lines.first() else {
+        let paragraphs = split_paragraphs(&cleaned);
+        let Some(&subj) = paragraphs.first().and_then(|p| p.first()) else {
             out.push(
                 err("COMMIT_SUBJECT_INVALID", "empty message", loc)
                     .with_next("use `type(scope): imperative summary <= 72 chars`"),
@@ -238,23 +253,35 @@ impl Guard {
                     .with_next("use `type(scope): imperative summary <= 72 chars`"),
             );
         }
+        let trailer_para_idx = (paragraphs.len() >= 2
+            && paragraphs.last().is_some_and(|p| is_trailer_block(p)))
+        .then_some(paragraphs.len() - 1);
         let (mut has_dco, mut matched_dco, mut trailers) = (false, false, BTreeSet::new());
         let exp = self.required_dco.as_deref();
-        for &line in &lines {
-            let t = line.trim();
-            if let Some((hdr, _)) = t.split_once(':') {
-                let k = hdr.trim_end();
-                for (l, key) in &self.forbidden_trailers {
-                    if k.eq_ignore_ascii_case(key) {
-                        trailers.insert(l.as_str());
+        for (p_idx, para) in paragraphs.iter().enumerate() {
+            let in_trailer_block = trailer_para_idx == Some(p_idx);
+            for (l_idx, &line) in para.iter().enumerate() {
+                let t = line.trim();
+                if let Some((hdr, _)) = t.split_once(':') {
+                    let k = hdr.trim_end();
+                    for (l, key) in &self.forbidden_trailers {
+                        if k.eq_ignore_ascii_case(key) {
+                            trailers.insert(l.as_str());
+                        }
                     }
                 }
+                let has_cont = para
+                    .get(l_idx + 1)
+                    .is_some_and(|next| next.starts_with([' ', '\t']));
+                let dco_cand = in_trailer_block && !line.starts_with([' ', '\t']) && !has_cont;
+                let dco_line = line.trim_end();
+                let is_dco = dco_cand && COMMIT_RE.dco.is_match(dco_line);
+                let ok_dco = dco_cand && exp.map_or(is_dco, |e| dco_line == e);
+                has_dco |= is_dco || ok_dco;
+                matched_dco |= ok_dco;
+                let fl = (!ok_dco && !ex, !ok_dco);
+                self.scan_content(line.as_bytes(), fl, || loc.to_string(), out);
             }
-            let is_dco = COMMIT_RE.dco.is_match(t);
-            let ok_dco = exp.map_or(is_dco, |e| t == e);
-            (has_dco, matched_dco) = (has_dco || is_dco || ok_dco, matched_dco || ok_dco);
-            let fl = (!ok_dco && !ex, !ok_dco);
-            self.scan_content(line.as_bytes(), fl, || loc.to_string(), out);
         }
         for tr in trailers {
             let m = format!("forbidden trailer `{tr}`");
@@ -281,17 +308,24 @@ impl Guard {
 
     fn pre_commit(&self) -> Result<Vec<Failure>, CliError> {
         let mut errs = Vec::new();
-        let (top, strict_priv, _) = self.check_repo_guards(&mut errs);
+        let repo_ctx = self.check_repo_guards(&mut errs);
         let diff_c = format!("diff --cached --raw -p --no-abbrev -U0 {DIFF_FLAGS}");
         let diff = self.git(&diff_c, None)?;
-        let blobs = self.scan_diff(&diff, Some(&top), strict_priv.is_some(), &mut errs);
+        let blobs = self.scan_diff(
+            &diff,
+            Some(&repo_ctx.top),
+            repo_ctx.strict_priv.is_some(),
+            &mut errs,
+        );
         self.check_blob_sizes(&blobs, &mut errs)?;
         Ok(errs)
     }
 
-    fn pre_push(&self, _remote: &str, url: &str, stdin: &str) -> Result<Vec<Failure>, CliError> {
+    fn pre_push(&self, remote: &str, url: &str, stdin: &str) -> Result<Vec<Failure>, CliError> {
         let mut errs = Vec::new();
-        let (_, strict_priv, broad_priv) = self.check_repo_guards(&mut errs);
+        let repo_ctx = self.check_repo_guards(&mut errs);
+        let strict_priv = repo_ctx.strict_priv;
+        let broad_priv = repo_ctx.broad_priv;
         if let Some(m) = self.protected_match(url) {
             errs.push(
                 err("PROTECTED_PATH_FORBIDDEN", format!("url `{m}`"), url).with_next(
@@ -374,6 +408,18 @@ impl Guard {
         }
         let ex = strict_priv.is_some() && strict_priv == target_priv;
 
+        let mut excluded_remotes: BTreeSet<&str> = repo_ctx
+            .disabled_remotes
+            .iter()
+            .map(String::as_str)
+            .filter(|name| is_valid_remote_name(name))
+            .collect();
+        if is_valid_remote_name(remote)
+            && (remote != url || repo_ctx.configured_remotes.contains(remote))
+        {
+            excluded_remotes.insert(remote);
+        }
+
         let mut commits = BTreeSet::new();
         for line in stdin.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
@@ -390,9 +436,18 @@ impl Guard {
             if is_zero_oid(lo) {
                 continue;
             }
-            let rng = format!("rev-list {ro}..{lo}");
-            let hit = (!is_zero_oid(ro)).then(|| self.git_str(&rng, None).ok());
-            let fb = || self.git_str(&format!("rev-list {lo} --not --remotes"), None);
+            let rng = format!("{ro}..{lo}");
+            let hit = (!is_zero_oid(ro)).then(|| self.git_str_args(["rev-list", &rng], None).ok());
+            let fb = || {
+                let mut args = vec!["rev-list".to_string(), lo.to_string()];
+                if !excluded_remotes.is_empty() {
+                    args.push("--not".to_string());
+                    for name in &excluded_remotes {
+                        args.push(format!("--remotes={name}"));
+                    }
+                }
+                self.git_str_args(&args, None)
+            };
             let revs = hit.flatten().map_or_else(fb, Ok)?;
             commits.extend(revs.lines().filter(|s| !s.is_empty()).map(str::to_string));
         }
@@ -536,6 +591,13 @@ impl Guard {
             );
             errs.push(err("READONLY_REPO_FORBIDDEN", m, &loc).with_next(next));
         }
+        let configured_remotes: BTreeSet<String> =
+            remotes.keys().map(|name| (*name).to_string()).collect();
+        let disabled_remotes: BTreeSet<String> = remotes
+            .iter()
+            .filter(|(_, (_, push))| push.as_slice() == ["DISABLED"])
+            .map(|(name, _)| (*name).to_string())
+            .collect();
         let strict_priv = (!self.private_repos.is_empty() && !origins.is_empty()).then(|| {
             let mut it = origins
                 .iter()
@@ -544,7 +606,13 @@ impl Guard {
                 .flatten()
                 .filter(|r| it.all(|m| m.as_ref() == Some(r)))
         });
-        (top, strict_priv.flatten(), broad_priv)
+        RepoCtx {
+            top,
+            strict_priv: strict_priv.flatten(),
+            broad_priv,
+            configured_remotes,
+            disabled_remotes,
+        }
     }
 
     fn allowed_remote(&self, (host, orgs, repo, local): &Remote<'_>) -> bool {
@@ -593,18 +661,26 @@ impl Guard {
                 (line_no, in_patch, in_hunk, file) = (1, false, false, Cow::Borrowed(""));
             } else if line.starts_with(b"diff --git ") {
                 (line_no, in_patch, in_hunk, file) = (1, true, false, Cow::Borrowed(""));
-            } else if !in_patch && let Some((mode, oid, p)) = parse_raw_entry(line) {
+            } else if !in_patch && let Some(entry) = parse_raw_entry(line) {
+                for touched in [entry.src, entry.dst].into_iter().flatten() {
+                    let path_s = String::from_utf8_lossy(touched);
+                    if let Some(m) = self.protected_match(&path_s) {
+                        let loc =
+                            commit.map_or_else(|| path_s.to_string(), |s| format!("{s}:{path_s}"));
+                        let next = format!(
+                            "revert or unstage protected path `{path_s}` (`git reset HEAD -- \"{path_s}\"` or rewrite outgoing history)"
+                        );
+                        out.push(
+                            err("PROTECTED_PATH_FORBIDDEN", format!("path `{m}`"), &loc)
+                                .with_next(next),
+                        );
+                    }
+                }
+                let Some(p) = entry.dst else {
+                    continue;
+                };
                 let dst = String::from_utf8_lossy(p);
                 let loc = commit.map_or_else(|| dst.to_string(), |s| format!("{s}:{dst}"));
-                if let Some(m) = self.protected_match(&dst) {
-                    let next = format!(
-                        "revert or unstage protected path `{dst}` (`git reset HEAD -- \"{dst}\"` or rewrite outgoing history)"
-                    );
-                    out.push(
-                        err("PROTECTED_PATH_FORBIDDEN", format!("path `{m}`"), &loc)
-                            .with_next(next),
-                    );
-                }
                 for (pat, re) in self.active_pats(!ex, true) {
                     if re.is_match(dst.as_bytes()) {
                         let next = format!(
@@ -617,7 +693,7 @@ impl Guard {
                     }
                 }
                 if let Some(top) = top
-                    && mode == "120000"
+                    && entry.mode == "120000"
                     && fs::metadata(top.join(&*dst)).is_err()
                 {
                     let next = format!(
@@ -625,8 +701,8 @@ impl Guard {
                     );
                     out.push(err("DANGLING_SYMLINK", "dangling symlink", &dst).with_next(next));
                 }
-                if mode != "160000" && !is_zero_oid(oid) {
-                    blobs.push((oid.to_string(), loc));
+                if entry.mode != "160000" && !is_zero_oid(entry.oid) {
+                    blobs.push((entry.oid.to_string(), loc));
                 }
             } else if !in_hunk && let Some(rest) = line.strip_prefix(b"+++ ") {
                 let t = rest.strip_suffix(b"\t").unwrap_or(rest);
@@ -696,17 +772,33 @@ impl Guard {
         }
     }
 
-    fn git(&self, args: &str, sin: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
+    fn git_args<I, S>(&self, args: I, sin: Option<&[u8]>) -> Result<Vec<u8>, CliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let mut cmd = Command::new("git");
         let base = "--no-optional-locks -c core.quotepath=false -c diff.mnemonicPrefix=false -c diff.noprefix=false -C";
         cmd.args(base.split(' ')).arg(&self.repo);
-        cmd.args(args.split(' ')).env("GIT_TERMINAL_PROMPT", "0");
+        cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
         cmd.env_remove("MIMALLOC_PURGE_DELAY");
         run_git_cmd(&mut cmd, sin)
     }
 
+    fn git(&self, args: &str, sin: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
+        self.git_args(args.split(' '), sin)
+    }
+
     fn git_str(&self, args: &str, sin: Option<&[u8]>) -> Result<String, CliError> {
         Ok(String::from_utf8_lossy(&self.git(args, sin)?).into_owned())
+    }
+
+    fn git_str_args<I, S>(&self, args: I, sin: Option<&[u8]>) -> Result<String, CliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        Ok(String::from_utf8_lossy(&self.git_args(args, sin)?).into_owned())
     }
 }
 
@@ -764,21 +856,118 @@ fn is_zero_oid(oid: &str) -> bool {
     !oid.is_empty() && oid.bytes().all(|b| b == b'0')
 }
 
+fn is_valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock"))
+        && !name.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '*' | '?' | '[' | ']' | '\\' | ':' | '~' | '^')
+        })
+}
+
 fn split_byte(s: &[u8], b: u8) -> Option<(&[u8], &[u8])> {
     let i = s.iter().position(|&x| x == b)?;
     Some((&s[..i], &s[i + 1..]))
 }
 
-fn parse_raw_entry(line: &[u8]) -> Option<(&str, &str, &[u8])> {
+fn split_paragraphs<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut paragraphs: Vec<Vec<&'a str>> = Vec::new();
+    for &line in lines {
+        if line.trim().is_empty() {
+            if paragraphs.last().is_some_and(|p| !p.is_empty()) {
+                paragraphs.push(Vec::new());
+            }
+        } else {
+            if paragraphs.is_empty() {
+                paragraphs.push(Vec::new());
+            }
+            if let Some(cur) = paragraphs.last_mut() {
+                cur.push(line);
+            }
+        }
+    }
+    if paragraphs.last().is_some_and(Vec::is_empty) {
+        paragraphs.pop();
+    }
+    paragraphs
+}
+
+fn is_trailer_header(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    bytes.get(i) == Some(&b':') && matches!(bytes.get(i + 1), Some(b' ' | b'\t'))
+}
+
+fn is_git_generated_trailer(line: &str) -> bool {
+    line.starts_with("(cherry picked from commit ") && line.ends_with(')')
+}
+
+fn is_trailer_block(para: &[&str]) -> bool {
+    if para.is_empty() {
+        return false;
+    }
+    let mut saw_header = false;
+    for &line in para {
+        if is_trailer_header(line) || is_git_generated_trailer(line) {
+            saw_header = true;
+        } else if saw_header && line.starts_with([' ', '\t']) {
+            // RFC-822 folded continuation line inside a trailer value.
+        } else {
+            return false;
+        }
+    }
+    saw_header
+}
+
+struct RawEntry<'a> {
+    mode: &'a str,
+    oid: &'a str,
+    src: Option<&'a [u8]>,
+    dst: Option<&'a [u8]>,
+}
+
+fn parse_raw_entry(line: &[u8]) -> Option<RawEntry<'_>> {
     let (meta, rest) = split_byte(line.strip_prefix(b":")?, b'\t')?;
     let mut it = std::str::from_utf8(meta).ok()?.split_whitespace();
-    let (_, mode, _, oid, st) = (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
-    let dst = match st {
-        "D" => return None,
-        s if s.starts_with(['R', 'C']) => split_byte(rest, b'\t')?.1,
-        _ => rest,
+    let _src_mode = it.next()?;
+    let mode = it.next()?;
+    let _src_oid = it.next()?;
+    let oid = it.next()?;
+    let status = it.next()?;
+    let (src, dst) = if status == "D" {
+        (Some(rest), None)
+    } else if status.starts_with(['R', 'C']) {
+        let (old_path, new_path) = split_byte(rest, b'\t')?;
+        (Some(old_path), Some(new_path))
+    } else {
+        (None, Some(rest))
     };
-    Some((mode, oid, dst))
+    Some(RawEntry {
+        mode,
+        oid,
+        src,
+        dst,
+    })
 }
 
 fn parse_commit_oid(line: &[u8]) -> Option<&str> {
@@ -817,7 +1006,9 @@ fn parse_host(auth: &str, port: bool) -> Option<&str> {
 
 fn parse_remote_url(raw: &str) -> Remote<'_> {
     let t = raw.trim().trim_end_matches('/');
-    let schemes = ["http", "https", "ssh", "git", "ftp", "ftps"];
+    let schemes = [
+        "http", "https", "ssh", "git", "git+ssh", "ssh+git", "ftp", "ftps",
+    ];
     let net = |s: &str| schemes.iter().any(|x| s.eq_ignore_ascii_case(x));
     let scp = |h: &str, r: &str| {
         h.len() > 1 && !h.contains(['/', '\\']) && !r.is_empty() && !r.starts_with(':')
@@ -1619,5 +1810,291 @@ mod tests {
                 .message
                 .contains("up-nonexistent-git-probe-stdin")
         );
+    }
+
+    #[test]
+    fn commit_msg_rejects_dco_in_prose_body_and_accepts_trailing_trailer_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "required_dco = \"Your Name <you@example.com>\"\n\
+                    forbidden_trailers = [\"Co-Authored-By:\"]\n";
+        let guard = load_toml(&repo, &cfg, toml);
+        let msg = repo.join("COMMIT_EDITMSG");
+
+        // Mid-body prose example must NOT satisfy DCO.
+        let prose_mid = "docs: illustrate sign-off syntax\n\n\
+            Example from our contributing guide\n\
+            Signed-off-by: Your Name <you@example.com>\n\n\
+            Add this to the docs.\n";
+        fs::write(&msg, prose_mid).unwrap();
+        has(
+            &guard.commit_msg(&msg, false).unwrap(),
+            "COMMIT_MISSING_DCO",
+        );
+
+        // Prose line mixed into the final paragraph with Signed-off-by is not a valid trailer block.
+        let prose_tail = "docs: illustrate sign-off syntax\n\n\
+            Example from our contributing guide\n\
+            Signed-off-by: Your Name <you@example.com>\n";
+        fs::write(&msg, prose_tail).unwrap();
+        has(
+            &guard.commit_msg(&msg, false).unwrap(),
+            "COMMIT_MISSING_DCO",
+        );
+
+        // Signed-off-by directly on line 2 with no blank line after subject is not a trailer block.
+        let no_blank = "docs: illustrate sign-off syntax\n\
+            Signed-off-by: Your Name <you@example.com>\n";
+        fs::write(&msg, no_blank).unwrap();
+        has(
+            &guard.commit_msg(&msg, false).unwrap(),
+            "COMMIT_MISSING_DCO",
+        );
+
+        // Moving Signed-off-by into its own trailing trailer paragraph passes cleanly.
+        let valid_trailer = "docs: illustrate sign-off syntax\n\n\
+            Example from our contributing guide.\n\n\
+            Signed-off-by: Your Name <you@example.com>\n";
+        fs::write(&msg, valid_trailer).unwrap();
+        assert!(guard.commit_msg(&msg, false).unwrap().is_empty());
+
+        // Forbidden trailer in body is still caught even when trailing DCO trailer is valid.
+        let body_coauthor = "docs: illustrate sign-off syntax\n\n\
+            Co-Authored-By: Bot <bot@example.com>\n\n\
+            Signed-off-by: Your Name <you@example.com>\n";
+        fs::write(&msg, body_coauthor).unwrap();
+        let errs = guard.commit_msg(&msg, false).unwrap();
+        has(&errs, "COMMIT_FORBIDDEN_TRAILER");
+        lacks(&errs, "COMMIT_MISSING_DCO");
+    }
+
+    #[test]
+    fn pre_push_blocks_protected_path_deletion_and_rename_but_allows_unprotected_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare_dir = tmp.path().join("origin.git");
+        fs::create_dir_all(&bare_dir).unwrap();
+        test_git(&bare_dir, &["init", "--bare"]);
+        let bare = bare_dir.to_str().unwrap().to_string();
+
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        test_git(&repo, &["remote", "add", "origin", &bare]);
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "required_dco = \"Jane Dev <jane@example.org>\"\n\
+                    protected_paths = [\"bin/check-proofs\"]\n";
+        let g = load_toml(&repo, &cfg, toml);
+
+        let ok_msg = "chore: seed files\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        fs::create_dir_all(repo.join("bin")).unwrap();
+        fs::write(repo.join("bin/check-proofs"), "#!/bin/sh\n").unwrap();
+        fs::write(repo.join("notes.txt"), "hello\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "--no-verify", "-m", ok_msg]);
+        let base = test_git(&repo, &["rev-parse", "HEAD"]);
+        test_git(&repo, &["push", "origin", "HEAD:refs/heads/main"]);
+
+        // Deleting a protected path must fail pre-push with PROTECTED_PATH_FORBIDDEN.
+        test_git(&repo, &["rm", "bin/check-proofs"]);
+        let del_prot_msg = "chore: remove script\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        test_git(&repo, &["commit", "--no-verify", "-m", del_prot_msg]);
+        let del_prot_sha = test_git(&repo, &["rev-parse", "HEAD"]);
+        let del_prot_in = format!("refs/heads/main {del_prot_sha} refs/heads/main {base}\n");
+        let del_prot_errs = push(&g, "origin", &bare, &del_prot_in);
+        has(&del_prot_errs, "PROTECTED_PATH_FORBIDDEN");
+        assert!(del_prot_errs.iter().any(|e| {
+            e.location
+                .as_deref()
+                .is_some_and(|l| l.ends_with(":bin/check-proofs"))
+        }));
+
+        // Renaming a protected path (old path -> unprotected destination) must also fail.
+        let rename_diff = b"0123456789abcdef0123456789abcdef01234567\n\
+            :100644 100644 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb R100\tbin/check-proofs\tbin/renamed.sh\n";
+        let mut rename_errs = Vec::new();
+        let _ = g.scan_diff(rename_diff, None, false, &mut rename_errs);
+        has(&rename_errs, "PROTECTED_PATH_FORBIDDEN");
+
+        // Deleting an unprotected file passes cleanly.
+        test_git(&repo, &["reset", "--hard", &base]);
+        test_git(&repo, &["rm", "notes.txt"]);
+        let del_ok_msg = "chore: drop notes\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        test_git(&repo, &["commit", "--no-verify", "-m", del_ok_msg]);
+        let del_ok_sha = test_git(&repo, &["rev-parse", "HEAD"]);
+        let del_ok_in = format!("refs/heads/main {del_ok_sha} refs/heads/main {base}\n");
+        assert!(push(&g, "origin", &bare, &del_ok_in).is_empty());
+    }
+
+    #[test]
+    fn pre_push_new_branch_scans_other_remote_commits_but_excludes_target_and_disabled_upstream() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upstream_bare = tmp.path().join("upstream.git");
+        let origin_bare = tmp.path().join("origin.git");
+        let priv_bare = tmp.path().join("priv.git");
+        for bare in [&upstream_bare, &origin_bare, &priv_bare] {
+            fs::create_dir_all(bare).unwrap();
+            test_git(bare, &["init", "--bare"]);
+        }
+        let upstream_str = upstream_bare.to_str().unwrap().to_string();
+        let origin_str = origin_bare.to_str().unwrap().to_string();
+        let priv_str = priv_bare.to_str().unwrap().to_string();
+
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        test_git(&repo, &["remote", "add", "upstream", &upstream_str]);
+        test_git(&repo, &["remote", "add", "origin", &origin_str]);
+        test_git(&repo, &["remote", "add", "priv", &priv_str]);
+
+        // Seed upstream history (legacy commit without DCO), push once, then disable upstream push.
+        let up_base = commit_file(&repo, "upstream.txt", "upstream\n", "legacy upstream base");
+        test_git(&repo, &["push", "upstream", "HEAD:refs/heads/main"]);
+        test_git(
+            &repo,
+            &["remote", "set-url", "--push", "upstream", "DISABLED"],
+        );
+
+        // Seed origin history (legacy commit without DCO) so refs/remotes/origin/main exists.
+        let origin_base = commit_file(&repo, "origin.txt", "origin\n", "legacy origin base");
+        test_git(&repo, &["push", "origin", "HEAD:refs/heads/main"]);
+
+        // Create a leaky commit without DCO and push it to `priv` so refs/remotes/priv/main exists.
+        let ghp = concat!("ghp_", "0123456789abcdefghij1234567890abcdef");
+        let home = concat!("/ho", "me/alice/ws");
+        let leaky = commit_file(
+            &repo,
+            "leak.txt",
+            &format!("{ghp}\n{home}\n"),
+            "wip leaky commit without dco",
+        );
+        test_git(&repo, &["push", "priv", "HEAD:refs/heads/main"]);
+
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "required_dco = \"Jane Dev <jane@example.org>\"\n";
+        let g = load_toml(&repo, &cfg, toml);
+        let z = "0".repeat(40);
+
+        // Pushing a new branch with `leaky` to `origin` must STILL scan and reject it.
+        let leak_in = format!("refs/heads/new-leak {leaky} refs/heads/new-leak {z}\n");
+        let leak_errs = push(&g, "origin", &origin_str, &leak_in);
+        has(&leak_errs, "SECRET_LEAK");
+        has(&leak_errs, "HOME_PATH_LEAK");
+        has(&leak_errs, "COMMIT_MISSING_DCO");
+        has(&leak_errs, "COMMIT_SUBJECT_INVALID");
+
+        // A wildcard remote argument must never act as a glob to exclude other remotes.
+        let glob_errs = push(&g, "*", &origin_str, &leak_in);
+        has(&glob_errs, "SECRET_LEAK");
+        has(&glob_errs, "COMMIT_MISSING_DCO");
+
+        // New branch rooted on `origin/main` excludes legacy commits on `refs/remotes/origin/*`.
+        let ok_msg = "feat: clean follow-up\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        test_git(&repo, &["checkout", "-b", "from-origin", &origin_base]);
+        let clean_from_origin = commit_file(&repo, "clean_origin.txt", "ok\n", ok_msg);
+        let origin_in =
+            format!("refs/heads/from-origin {clean_from_origin} refs/heads/from-origin {z}\n");
+        assert!(push(&g, "origin", &origin_str, &origin_in).is_empty());
+
+        // New branch rooted on push-disabled `upstream/main` excludes `refs/remotes/upstream/*`.
+        test_git(&repo, &["checkout", "-b", "from-upstream", &up_base]);
+        let clean_from_up = commit_file(&repo, "clean_up.txt", "ok\n", ok_msg);
+        let up_in =
+            format!("refs/heads/from-upstream {clean_from_up} refs/heads/from-upstream {z}\n");
+        assert!(push(&g, "origin", &origin_str, &up_in).is_empty());
+    }
+
+    #[test]
+    fn pre_push_and_repo_guards_catch_git_ssh_and_ssh_git_schemes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+
+        // With ONLY forbidden_push_orgs configured, git+ssh:// and ssh+git:// must be caught.
+        let forbid_cfg = tmp.path().join("forbid.toml");
+        let forbid_only = load_toml(
+            &repo,
+            &forbid_cfg,
+            "forbidden_push_orgs = [\"upstream-org\"]\n",
+        );
+        for bad_url in [
+            "git+ssh://git@github.com/upstream-org/example-repo.git",
+            "ssh+git://git@github.com:22/upstream-org/example-repo.git",
+            "GIT+SSH://git@github.com/upstream-org/example-repo.git",
+        ] {
+            has(
+                &push(&forbid_only, "origin", bad_url, ""),
+                "FORBIDDEN_PUSH_TARGET",
+            );
+        }
+        for ok_url in [
+            "git+ssh://git@github.com/example-org/example-repo.git",
+            "ssh+git://git@github.com/example-org/example-repo.git",
+        ] {
+            assert!(
+                push(&forbid_only, "origin", ok_url, "").is_empty(),
+                "unexpected failure for {ok_url}"
+            );
+        }
+
+        // Repo-level FORBIDDEN_REMOTE_PUSH_ENABLED must also catch git+ssh:// and ssh+git://.
+        test_git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "up-a",
+                "git+ssh://git@github.com/upstream-org/example-repo.git",
+            ],
+        );
+        test_git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "up-b",
+                "ssh+git://git@github.com/upstream-org/example-repo.git",
+            ],
+        );
+        let guard_errs = forbid_only.pre_commit().unwrap();
+        has(&guard_errs, "FORBIDDEN_REMOTE_PUSH_ENABLED");
+        assert!(
+            guard_errs
+                .iter()
+                .any(|e| e.location.as_deref() == Some("remote.up-a.pushurl"))
+        );
+        assert!(
+            guard_errs
+                .iter()
+                .any(|e| e.location.as_deref() == Some("remote.up-b.pushurl"))
+        );
+        test_git(&repo, &["remote", "set-url", "--push", "up-a", "DISABLED"]);
+        test_git(&repo, &["remote", "set-url", "--push", "up-b", "DISABLED"]);
+        assert!(forbid_only.pre_commit().unwrap().is_empty());
+
+        // With allowed_push_orgs configured, allowed org passes and disallowed org/host fails.
+        let allow_cfg = tmp.path().join("allow.toml");
+        let allow_g = load_toml(
+            &repo,
+            &allow_cfg,
+            "allowed_push_orgs = [\"example-org\"]\nforbidden_push_orgs = [\"upstream-org\"]\n",
+        );
+        for ok_url in [
+            "git+ssh://git@github.com/example-org/example-repo.git",
+            "ssh+git://git@github.com:22/example-org/example-repo.git",
+        ] {
+            assert!(
+                push(&allow_g, "origin", ok_url, "").is_empty(),
+                "unexpected failure for {ok_url}"
+            );
+        }
+        for bad_url in [
+            "git+ssh://git@github.com/other-org/example-repo.git",
+            "ssh+git://git@evil.example/example-org/example-repo.git",
+        ] {
+            has(
+                &push(&allow_g, "origin", bad_url, ""),
+                "FORBIDDEN_PUSH_TARGET",
+            );
+        }
     }
 }

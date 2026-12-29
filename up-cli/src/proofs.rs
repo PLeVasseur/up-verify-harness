@@ -64,20 +64,18 @@ pub const AENEAS_TIER3_NAMES: [&str; 12] = [
 ];
 
 // Regexes compiled once with unicode-perl/unicode-case disabled (zero runtime panic).
-static RE: LazyLock<(Regex, Regex, Regex, Regex, Regex)> = LazyLock::new(|| {
-    let asc = |p: &str| RegexBuilder::new(p).unicode(false).build().expect("re");
-    let u8r = |p: &str| Regex::new(p).expect("re");
-    (
-        u8r(r"(?-u:\b)cfg!(?-u:\s)*\([^)]*(?-u:\b)charon(?-u:\b)"),
-        u8r(
-            r"#!?\[(?-u:\s)*(cfg_attr|cfg)(?-u:\s)*\(([^\]]*(?-u:\b)charon(?-u:\b)[^\]]*)\)(?-u:\s)*\]",
-        ),
-        asc(r"^not\s*\(\s*charon\s*\)\s*,\s*(?:(?:derive|deny|allow|expect|warn)\s*\(|default\b)"),
-        u8r(
-            r"^impl(?:(?-u:\s)*<.*?>)?(?-u:\s)+(?:(?-u:\w)+::)*((?-u:\w)+)(?:(?-u:\s)*<.*?>)?(?-u:\s)+for(?-u:\b)",
-        ),
-        asc(r"\bBuilding[ \t]+(?:(UPProtocol)|Aeneas|Mathlib)\b"),
+static IMPL_TRAIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^impl(?:(?-u:\s)*<.*?>)?(?-u:\s)+(?:(?-u:\w)+::)*((?-u:\w)+)(?:(?-u:\s)*<.*?>)?(?-u:\s)+for(?-u:\b)",
     )
+    .expect("re")
+});
+
+static RO_STORE_REBUILD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"\b(?:Building|Built)[ \t]+(?:(UPProtocol)|Aeneas|Mathlib)\b")
+        .unicode(false)
+        .build()
+        .expect("re")
 });
 
 struct Plan {
@@ -709,13 +707,16 @@ fn reject_ci_dev_flag_with(
     env: EnvFn<'_>,
     next: &str,
 ) -> Result<(), CliError> {
-    let on = |k: &str| {
-        env(k)?
-            .into_string()
-            .ok()
-            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    let is_ci_enabled = |k: &str| {
+        env(k).is_some_and(|v| {
+            let s = v.to_string_lossy();
+            !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "no" | "off"
+            )
+        })
     };
-    if enabled && (on("CI") == Some(true) || on("GITHUB_ACTIONS") == Some(true)) {
+    if enabled && (is_ci_enabled("CI") || is_ci_enabled("GITHUB_ACTIONS")) {
         return Err(CliError::config(
             code,
             format!("`{flag}` is forbidden when CI or GITHUB_ACTIONS is enabled"),
@@ -935,54 +936,319 @@ fn check_local_upprotocol_shadow(
     }
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_ascii_word(hay: &str, word: &str) -> bool {
+    let b = hay.as_bytes();
+    hay.match_indices(word).any(|(s, _)| {
+        let e = s + word.len();
+        (s == 0 || !is_ident_byte(b[s - 1])) && (e == b.len() || !is_ident_byte(b[e]))
+    })
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_char_literal(b: &[u8], i: usize) -> Option<usize> {
+    if b.get(i) != Some(&b'\'') {
+        return None;
+    }
+    match b.get(i + 1) {
+        Some(&b'\\') => {
+            let mut j = (i + 3).min(b.len());
+            let limit = (i + 16).min(b.len());
+            while j < limit {
+                if b[j] == b'\'' {
+                    return Some(j + 1);
+                }
+                if b[j] == b'\n' {
+                    return None;
+                }
+                j += 1;
+            }
+            None
+        }
+        Some(&c) if c != b'\'' && c != b'\n' && b.get(i + 2) == Some(&b'\'') => Some(i + 3),
+        _ => None,
+    }
+}
+
+fn find_matching_delim(b: &[u8], open: usize) -> Option<usize> {
+    let close = match *b.get(open)? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut stack = vec![close];
+    let mut i = open + 1;
+    while i < b.len() {
+        if let Some(next) = skip_char_literal(b, i) {
+            i = next;
+            continue;
+        }
+        match b[i] {
+            b'(' => stack.push(b')'),
+            b'[' => stack.push(b']'),
+            b'{' => stack.push(b'}'),
+            c @ (b')' | b']' | b'}') => {
+                if stack.pop() != Some(c) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Option<Vec<&str>> {
+    let b = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut stack = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if let Some(next) = skip_char_literal(b, i) {
+            i = next;
+            continue;
+        }
+        match b[i] {
+            b'(' => stack.push(b')'),
+            b'[' => stack.push(b']'),
+            b'{' => stack.push(b'}'),
+            c @ (b')' | b']' | b'}') => {
+                if stack.pop() != Some(c) {
+                    return None;
+                }
+            }
+            b',' if stack.is_empty() => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    parts.push(&s[start..]);
+    Some(parts)
+}
+
+fn cfg_attr_kind(head: &str) -> Option<&'static str> {
+    let compact: String = head.split_whitespace().collect();
+    if !compact.bytes().all(|b| is_ident_byte(b) || b == b':') {
+        return None;
+    }
+    match compact.rsplit("::").next()? {
+        "cfg" => Some("cfg"),
+        "cfg_attr" => Some("cfg_attr"),
+        _ => None,
+    }
+}
+
+fn is_allowed_cfg_attr_item(item: &str, is_inner: bool) -> bool {
+    let t = item.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if !is_inner && t == "default" {
+        return true;
+    }
+    let Some(open) = t.find('(') else {
+        return false;
+    };
+    let head = t[..open].trim();
+    let ok_name = if is_inner {
+        matches!(head, "deny" | "allow" | "expect" | "warn")
+    } else {
+        matches!(head, "derive" | "deny" | "allow" | "expect" | "warn")
+    };
+    if !ok_name {
+        return false;
+    }
+    let Some(close) = find_matching_delim(t.as_bytes(), open) else {
+        return false;
+    };
+    t[close + 1..].trim().is_empty()
+}
+
+fn is_allowed_cfg_attr_args(inner_args: &str, is_inner: bool) -> bool {
+    let Some(mut parts) = split_top_level_commas(inner_args) else {
+        return false;
+    };
+    if parts.len() > 2 && parts.last().is_some_and(|p| p.trim().is_empty()) {
+        parts.pop();
+    }
+    if parts.len() < 2 {
+        return false;
+    }
+    let pred: String = parts[0].split_whitespace().collect();
+    if pred != "not(charon)" {
+        return false;
+    }
+    parts[1..]
+        .iter()
+        .all(|item| is_allowed_cfg_attr_item(item, is_inner))
+}
+
+fn next_item_header(clean: &str, mut pos: usize) -> String {
+    let b = clean.as_bytes();
+    loop {
+        pos = skip_ws(b, pos);
+        if b.get(pos) == Some(&b'#') {
+            let after_hash = skip_ws(b, pos + 1);
+            if b.get(after_hash) == Some(&b'[')
+                && let Some(close) = find_matching_delim(b, after_hash)
+            {
+                pos = close + 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let mut end = pos;
+    let mut depth = 0usize;
+    while end < b.len() {
+        if let Some(next) = skip_char_literal(b, end) {
+            end = next;
+            continue;
+        }
+        match b[end] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'{' | b';' if depth == 0 => break,
+            _ => {}
+        }
+        end += 1;
+    }
+    clean[pos..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn check_cfg_charon_source(rel: &str, src: &str, errors: &mut Vec<Failure>) {
     const COLD: &str =
         " Display Debug Error Hash PartialOrd Ord Default Write LowerHex UpperHex PartialEq Eq ";
     let clean = strip_rust_comments_and_strings(src);
-    let lines: Vec<&str> = clean.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        let loc = format!("{rel}:{}", i + 1);
-        if RE.0.is_match(line) {
-            errors.push(fail("CHARON_CFG_MACRO_FORBIDDEN", "cfg!(charon)").at(&loc));
+    let b = clean.as_bytes();
+    let mut line = 1usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
         }
-        for c in RE.1.captures_iter(line) {
-            if &c[1] == "cfg_attr" {
-                if !RE.2.is_match(c[2].trim()) {
-                    errors.push(fail("CHARON_CFG_FORBIDDEN", c[2].trim()).at(&loc));
+        if let Some(next) = skip_char_literal(b, i) {
+            i = next;
+            continue;
+        }
+        if b[i] == b'c'
+            && clean[i..].starts_with("cfg")
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && !b.get(i + 3).is_some_and(|&c| is_ident_byte(c))
+        {
+            let bang = skip_ws(b, i + 3);
+            if b.get(bang) == Some(&b'!') {
+                let open = skip_ws(b, bang + 1);
+                if matches!(b.get(open), Some(b'(' | b'[' | b'{')) {
+                    let close = find_matching_delim(b, open).unwrap_or(b.len());
+                    if has_ascii_word(&clean[open + 1..close], "charon") {
+                        let loc = format!("{rel}:{line}");
+                        errors.push(fail("CHARON_CFG_MACRO_FORBIDDEN", "cfg!(charon)").at(&loc));
+                    }
                 }
-                continue;
             }
-            let norm: String = c[2].split_whitespace().collect();
-            if norm != "not(charon)" {
-                errors.push(fail("CHARON_CFG_FORBIDDEN", &norm).at(&loc));
-                continue;
-            }
-            let tail = &line[c.get(0).map_or(line.len(), |m| m.end())..];
-            let raw: Vec<_> = once(tail)
-                .chain(lines[i + 1..].iter().copied())
-                .map(str::trim)
-                .filter(|t| !t.is_empty() && !t.starts_with("#["))
-                .take(4)
-                .collect();
-            let h = raw.join(" ");
-            let h = h.split(['{', ';']).next().unwrap_or("").trim();
-            let is_mod = h == "mod cold" || h.starts_with("mod cold ");
-            let is_fmt =
-                h.starts_with("fn ") && (h.contains("Formatter") || h.contains("fmt::Result"));
-            let is_cold = is_mod
-                || is_fmt
-                || RE
-                    .3
-                    .captures(h)
-                    .is_some_and(|m| COLD.contains(&format!(" {} ", &m[1])));
-            if h.starts_with("pub ") || h.starts_with("pub(") || !is_cold {
-                let msg = format!(
-                    "`#[cfg(not(charon))]` is not allowed on `{h}` (only private `mod cold`, `fmt` helpers, or cold trait impls)"
-                );
-                let hint = "keep logic visible to Charon, or move private non-extracted helpers into `#[cfg(not(charon))] mod cold` (direct allowlist: private `mod cold`, `fmt` helpers, and Display/Debug/Error/Hash/PartialOrd/Ord/Default/Write/LowerHex/UpperHex/PartialEq/Eq impls)";
-                errors.push(fail("CHARON_SCOPE_ESCAPE", msg).at(&loc).with_next(hint));
+            i += 1;
+            continue;
+        }
+        if b[i] == b'#' {
+            let after_hash = skip_ws(b, i + 1);
+            let (is_inner, open_bracket) = if b.get(after_hash) == Some(&b'!') {
+                (true, skip_ws(b, after_hash + 1))
+            } else {
+                (false, after_hash)
+            };
+            if b.get(open_bracket) == Some(&b'[') {
+                let close_bracket = find_matching_delim(b, open_bracket).unwrap_or(b.len());
+                let attr_body = clean[open_bracket + 1..close_bracket].trim();
+                if let Some(open_paren) = attr_body.find('(')
+                    && let Some(kind) = cfg_attr_kind(&attr_body[..open_paren])
+                {
+                    let loc = format!("{rel}:{line}");
+                    match find_matching_delim(attr_body.as_bytes(), open_paren) {
+                        Some(close_paren) if attr_body[close_paren + 1..].trim().is_empty() => {
+                            let inner_args = &attr_body[open_paren + 1..close_paren];
+                            if has_ascii_word(inner_args, "charon") {
+                                if kind == "cfg_attr" {
+                                    if !is_allowed_cfg_attr_args(inner_args, is_inner) {
+                                        errors.push(
+                                            fail("CHARON_CFG_FORBIDDEN", inner_args.trim())
+                                                .at(&loc),
+                                        );
+                                    }
+                                } else if is_inner {
+                                    let msg = format!(
+                                        "inner `#![cfg({})]` is forbidden",
+                                        inner_args.trim()
+                                    );
+                                    errors.push(fail("CHARON_CFG_FORBIDDEN", msg).at(&loc));
+                                } else {
+                                    let norm: String = inner_args.split_whitespace().collect();
+                                    if norm != "not(charon)" {
+                                        errors.push(fail("CHARON_CFG_FORBIDDEN", &norm).at(&loc));
+                                    } else {
+                                        let h = next_item_header(&clean, close_bracket + 1);
+                                        let is_mod = h == "mod cold" || h.starts_with("mod cold ");
+                                        let is_fmt = h.starts_with("fn ")
+                                            && (h.contains("Formatter")
+                                                || h.contains("fmt::Result"));
+                                        let is_cold = is_mod
+                                            || is_fmt
+                                            || IMPL_TRAIT_RE.captures(&h).is_some_and(|m| {
+                                                COLD.contains(&format!(" {} ", &m[1]))
+                                            });
+                                        if h.starts_with("pub ")
+                                            || h.starts_with("pub(")
+                                            || !is_cold
+                                        {
+                                            let msg = format!(
+                                                "`#[cfg(not(charon))]` is not allowed on `{h}` (only private `mod cold`, `fmt` helpers, or cold trait impls)"
+                                            );
+                                            let hint = "keep logic visible to Charon, or move private non-extracted helpers into `#[cfg(not(charon))] mod cold` (direct allowlist: private `mod cold`, `fmt` helpers, and Display/Debug/Error/Hash/PartialOrd/Ord/Default/Write/LowerHex/UpperHex/PartialEq/Eq impls)";
+                                            errors.push(
+                                                fail("CHARON_SCOPE_ESCAPE", msg)
+                                                    .at(&loc)
+                                                    .with_next(hint),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ if has_ascii_word(attr_body, "charon") => {
+                            errors.push(fail("CHARON_CFG_FORBIDDEN", attr_body).at(&loc));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
+        i += 1;
     }
 }
 
@@ -1195,7 +1461,8 @@ fn detect_ro_store_rebuild(out: &str, err: &str, spec_ro: bool, pkgs_ro: bool) -
         .chain(err.lines())
         .map(str::trim)
         .find(|l| {
-            RE.4.captures(l)
+            RO_STORE_REBUILD_RE
+                .captures(l)
                 .is_some_and(|c| spec_ro || c.get(1).is_none())
         })
         .map(str::to_string)
@@ -1894,7 +2161,7 @@ mod tests {
 
     #[test]
     fn cfg_charon_allows_cold_and_rejects_escapes() {
-        let _ = &*RE;
+        let _ = (&*IMPL_TRAIT_RE, &*RO_STORE_REBUILD_RE);
         let ok_src = "/* multi-line UTF-8 — #[cfg(charon)] */\n\
             #![cfg_attr(not(charon), deny(missing_debug_implementations))]\n\
             #[cfg_attr(not(charon), derive(Debug, Default))]\n\
@@ -3000,5 +3267,134 @@ mod tests {
             assert!(argv.contains(&"UpDemo.SingleMod"));
             assert!(!forbidden_sentinel.exists());
         }
+    }
+
+    #[test]
+    fn cfg_charon_blocks_multiline_multi_attr_and_inner_module_bypasses() {
+        // 1. Multi-line #[cfg(\n not(charon)\n)] on non-cold item & #[cfg(\n charon\n)]
+        let multiline_not = "#[cfg(\n    not(charon)\n)]\npub fn sneaky() -> u32 { 1 }\n";
+        let mut errs = Vec::new();
+        check_cfg_charon_source("ml.rs", multiline_not, &mut errs);
+        assert_eq!(errs.len(), 1, "got {errs:?}");
+        assert_eq!(errs[0].code, "CHARON_SCOPE_ESCAPE");
+        assert_eq!(errs[0].location.as_deref(), Some("ml.rs:1"));
+
+        let multiline_wrapped = "#[cfg(\n    charon\n)]\nfn a() {}\n\
+            #[cfg(all(\n    not(charon),\n    not(feature = \"extra\")\n))]\nfn b() {}\n";
+        let mut wrap_errs = Vec::new();
+        check_cfg_charon_source("wrap.rs", multiline_wrapped, &mut wrap_errs);
+        assert_eq!(wrap_errs.len(), 2, "got {wrap_errs:?}");
+        assert!(wrap_errs.iter().all(|e| e.code == "CHARON_CFG_FORBIDDEN"));
+        assert_eq!(wrap_errs[0].location.as_deref(), Some("wrap.rs:1"));
+        assert_eq!(wrap_errs[1].location.as_deref(), Some("wrap.rs:5"));
+
+        // 2. Multi-line cfg!(\n charon\n)
+        let multiline_macro =
+            "pub fn f() -> u32 {\n    if cfg!(\n        charon\n    ) { 0 } else { 1 }\n}\n";
+        let mut mac_errs = Vec::new();
+        check_cfg_charon_source("mac.rs", multiline_macro, &mut mac_errs);
+        assert_eq!(mac_errs.len(), 1, "got {mac_errs:?}");
+        assert_eq!(mac_errs[0].code, "CHARON_CFG_MACRO_FORBIDDEN");
+        assert_eq!(mac_errs[0].location.as_deref(), Some("mac.rs:2"));
+
+        // 3. Multi-attribute cfg_attr smuggled path= and cfg(false)
+        for bad_attr in [
+            "#[cfg_attr(not(charon), allow(dead_code), path = \"x.rs\")]\nmod inner;\n",
+            "#[cfg_attr(not(charon), allow(dead_code), cfg(false))]\npub fn gone() {}\n",
+            "#[cfg_attr(\n    not(charon),\n    allow(dead_code),\n    path = \"hidden.rs\"\n)]\nmod inner;\n",
+            "#![cfg_attr(not(charon), allow(dead_code), cfg(false))]\n",
+            "#![cfg_attr(not(charon), derive(Debug))]\n",
+        ] {
+            let mut attr_errs = Vec::new();
+            check_cfg_charon_source("attr.rs", bad_attr, &mut attr_errs);
+            assert_eq!(
+                attr_errs.len(),
+                1,
+                "expected 1 error for {bad_attr:?}: {attr_errs:?}"
+            );
+            assert_eq!(attr_errs[0].code, "CHARON_CFG_FORBIDDEN");
+        }
+
+        // 4. Inner #![cfg(not(charon))] followed by mod cold {} must unconditionally fail
+        let inner_escape = "#![cfg(not(charon))]\nmod cold {}\npub fn unverified() -> u32 { 7 }\n";
+        let mut inner_errs = Vec::new();
+        check_cfg_charon_source("inner.rs", inner_escape, &mut inner_errs);
+        assert_eq!(inner_errs.len(), 1, "got {inner_errs:?}");
+        assert_eq!(inner_errs[0].code, "CHARON_CFG_FORBIDDEN");
+        assert_eq!(inner_errs[0].location.as_deref(), Some("inner.rs:1"));
+
+        // 5. Passing controls: multi-attr allowlisted outer cfg_attr + pure-lint inner cfg_attr
+        let ok_src = "#![cfg_attr(not(charon), allow(dead_code), warn(unused))]\n\
+            #[cfg_attr(not(charon), derive(Debug), allow(dead_code))]\n\
+            #[cfg_attr(\n    not(charon),\n    derive(Clone, PartialEq),\n    expect(clippy::all),\n)]\n\
+            pub struct Good(u32);\n\
+            #[cfg(\n    not(charon)\n)]\n\
+            mod cold {}\n";
+        let mut ok_errs = Vec::new();
+        check_cfg_charon_source("ok.rs", ok_src, &mut ok_errs);
+        assert!(ok_errs.is_empty(), "unexpected errors: {ok_errs:?}");
+    }
+
+    #[test]
+    fn detect_ro_store_rebuild_catches_lake5_built_and_ignores_local_modules() {
+        // Lake 5.0 completed Built lines for external spec trigger when spec_ro=true
+        assert!(
+            detect_ro_store_rebuild("✔ [3/7] Built UPProtocol.Spec.Basics", "", true, false)
+                .is_some()
+        );
+        // Same UPProtocol Built line ignored when spec_ro=false (spec_dir absent)
+        assert!(
+            detect_ro_store_rebuild("✔ [3/7] Built UPProtocol.Spec.Basics", "", false, true)
+                .is_none()
+        );
+        // Local UpCore Built line never false-positives
+        assert!(detect_ro_store_rebuild("✔ [1/4] Built UpCore.Types", "", true, true).is_none());
+        // Mathlib and Aeneas Built lines trigger when ro_pkgs=true
+        assert!(detect_ro_store_rebuild("✔ [2/5] Built Mathlib.Init", "", false, true).is_some());
+        assert!(detect_ro_store_rebuild("", "✔ [2/5] Built Aeneas.Std", false, true).is_some());
+        // Disabled when neither store is read-only
+        assert!(
+            detect_ro_store_rebuild("✔ [3/7] Built UPProtocol.Spec.Basics", "", false, false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ci_dev_flag_guards_reject_affirmative_values_and_allow_explicit_false() {
+        for (var, val) in [
+            ("CI", "yes"),
+            ("CI", "YES"),
+            ("CI", "on"),
+            ("CI", "1"),
+            ("CI", "true"),
+            ("GITHUB_ACTIONS", "yes"),
+            ("GITHUB_ACTIONS", "on"),
+            ("GITHUB_ACTIONS", "true"),
+        ] {
+            let lk = |k: &str| (k == var).then(|| OsString::from(val));
+            let no_nan = reject_no_nanoda_in_ci_with(true, &lk, "up proofs").unwrap_err();
+            assert_eq!(no_nan.exit_code, 2, "{var}={val} --no-nanoda");
+            assert_eq!(no_nan.failure.code, "NANODA_REQUIRED_IN_CI");
+
+            let ext_only = reject_extract_only_in_ci_with(true, &lk, "up proofs").unwrap_err();
+            assert_eq!(ext_only.exit_code, 2, "{var}={val} --extract-only");
+            assert_eq!(ext_only.failure.code, "EXTRACT_ONLY_FORBIDDEN_IN_CI");
+
+            let lake_only = reject_lake_only_in_ci_with(true, &lk, "up proofs").unwrap_err();
+            assert_eq!(lake_only.exit_code, 2, "{var}={val} --lake-only");
+            assert_eq!(lake_only.failure.code, "LAKE_ONLY_FORBIDDEN_IN_CI");
+        }
+
+        for val in ["0", "false", "FALSE", "no", "NO", "off", "OFF", "", "   "] {
+            let lk = |k: &str| (k == "CI").then(|| OsString::from(val));
+            assert!(reject_no_nanoda_in_ci_with(true, &lk, "up proofs").is_ok());
+            assert!(reject_extract_only_in_ci_with(true, &lk, "up proofs").is_ok());
+            assert!(reject_lake_only_in_ci_with(true, &lk, "up proofs").is_ok());
+        }
+
+        let unset = |_: &str| None;
+        assert!(reject_no_nanoda_in_ci_with(true, &unset, "up proofs").is_ok());
+        assert!(reject_extract_only_in_ci_with(true, &unset, "up proofs").is_ok());
+        assert!(reject_lake_only_in_ci_with(true, &unset, "up proofs").is_ok());
     }
 }
