@@ -217,8 +217,15 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
   --argjson cli_branch "${CLI_BRANCH}" --arg spec_pin "${SPEC_COMMIT}" --arg only_csv "${ONLY_CSV}" '
   def rtrim: sub("/+$"; "");
   def norm_path:
-    ltrimstr("./")
-    | if . == "/" then "/" else rtrim end;
+    if . == "" then ""
+    elif startswith("/") then
+      "/" + (split("/") | map(select(. != "" and . != ".")) | join("/"))
+    else
+      (split("/") | map(select(. != "" and . != ".")) | join("/"))
+      | if . == "" then "." else . end
+    end;
+  ($dest | norm_path) as $droot |
+  (if $droot == "/" then "/" else ($droot + "/") end) as $dpre |
   ((if $fork_base != "" then $fork_base
     elif (.fork_base // "") != "" then .fork_base
     elif (.owner_namespace // "") != "" then "https://github.com/" + .owner_namespace
@@ -226,7 +233,19 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
   (if $def_branch != "" then $def_branch else (.default_branch // "") end) as $br0 |
   (.upstream_pushurl // "") as $top_push |
   ([(.readonly_repos // [])[], (.skip_repos // [])[]]
-   | map(select(type == "string" and length > 0) | norm_path)) as $skip |
+   | map(
+       select(type == "string" and length > 0)
+       | norm_path
+       | select(length > 0)
+       | . as $s
+       | (
+           $s,
+           (if ($s | startswith("/")) then empty else (($dpre + $s) | norm_path) end),
+           (if ($s | startswith($dpre)) then ($s | ltrimstr($dpre) | norm_path) else empty end)
+         )
+       | select(length > 0)
+     )
+   | unique) as $skip |
   (if (((.repos // {} | length) + (.lean // {} | length)) > 0) then
      ((.repos // {}) | to_entries | map({name: .key, kind: "repo", v: (.value // {})})) +
      ((.lean // {}) | to_entries | map({name: .key, kind: "lean", v: (.value // {})}))
@@ -249,9 +268,9 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
       (.v // {}) as $v
       | (($v.local_path // "") | norm_path) as $lp
       | (
-          if $lp == "" then ($dest + "/" + .name)
+          if $lp == "" then ($dpre + .name)
           elif ($lp | startswith("/")) then $lp
-          else ($dest + "/" + $lp) end
+          else ($dpre + $lp) end
         | norm_path) as $dir
       | {
           name, kind, lp: $lp, dir: $dir,
@@ -275,8 +294,16 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
     )
   | map(
       select(
-        ([.name, (if .lp != "" then .lp else empty end), .dir, .base]
-         | any(. as $k | ($skip | index($k)) != null)) | not
+        (if (.dir | startswith($dpre)) then (.dir | ltrimstr($dpre) | norm_path) else "" end) as $rel
+        | [
+            .name,
+            (if .lp != "" then .lp else empty end),
+            .dir,
+            (if $rel != "" then $rel else empty end),
+            .base
+          ]
+        | any(. as $k | ($skip | index($k)) != null)
+        | not
       )
     ) as $rows |
   if $only_csv != "" then
