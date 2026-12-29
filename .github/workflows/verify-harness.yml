@@ -108,7 +108,9 @@ jobs:
           fi
 
           # G2: POSIX dash syntax, UP_VER/toolchain parity, pack-lean-spec round-trip
-          dash -n scripts/*.sh git-hooks/*
+          for f in scripts/*.sh git-hooks/*; do
+            dash -n "$f"
+          done
           pkg_ver="v$(taplo get -f up-cli/Cargo.toml package.version)"
           bs_ver="$(sed -n 's/^UP_VER=//p' scripts/bootstrap.sh)"
           if [ "$bs_ver" != "$pkg_ver" ]; then

@@ -91,14 +91,14 @@ jobs:
         run: |
           set -euo pipefail
           need_apt=0
-          for b in zstd strings file; do
+          for b in jq zstd strings file; do
             if ! command -v "$b" >/dev/null 2>&1; then
               need_apt=1
             fi
           done
           if [ "$need_apt" -eq 1 ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends zstd binutils file
+            sudo apt-get install -y --no-install-recommends jq zstd binutils file
           fi
 
           targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
@@ -123,6 +123,70 @@ jobs:
           allowed_orgs+='|jdx|clap-rs|serde-rs|tokio-rs|dtolnay|BurntSushi'
           leak_pat='/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+'
           leak_pat+='|@gmail\.com|@users\.noreply\.github\.com|GNU MP|__gmpn_'
+
+          write_third_party_licenses() {
+            local manifest="$1" target="$2" out="$3" bin_name="$4"
+            local meta_tsv="$tmp/licenses-${bin_name}-${target}.tsv"
+            local name ver lic lfile repo mpath dir lf found=0
+            local -a lic_files=()
+            cargo "+${RUST_VERSION}" metadata --offline --locked --format-version 1 \
+              --filter-platform "$target" --manifest-path "$manifest" \
+              | jq -er '
+                  .packages
+                  | map(select(.source != null))
+                  | sort_by(.name, .version)[]
+                  | [
+                      .name,
+                      .version,
+                      (.license // "see license file"),
+                      (.license_file // "-"),
+                      (.repository // "n/a"),
+                      .manifest_path
+                    ]
+                  | @tsv
+                ' >"$meta_tsv"
+            {
+              printf 'Third-Party Licenses for %s (%s)\n' "$bin_name" "$target"
+              printf 'Generated from Cargo.lock via cargo metadata.\n'
+              while IFS=$'\t' read -r name ver lic lfile repo mpath; do
+                dir="${mpath%/Cargo.toml}"
+                if [ ! -d "$dir" ]; then
+                  echo "::error::Missing crate directory for ${name} ${ver}" >&2
+                  exit 1
+                fi
+                lfile="${lfile#./}"
+                printf '\n%s\n' "========================================================================"
+                printf 'Crate:      %s %s\n' "$name" "$ver"
+                printf 'License:    %s\n' "$lic"
+                printf 'Repository: %s\n' "$repo"
+                mapfile -t lic_files < <(
+                  {
+                    if [ "$lfile" != "-" ] && [ -f "$dir/$lfile" ]; then
+                      printf '%s\n' "$dir/$lfile"
+                    fi
+                    find "$dir" -maxdepth 1 -type f \
+                      \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'UNLICENSE*' \
+                        -o -iname 'COPYING*' -o -iname 'NOTICE*' \) \
+                      -print
+                  } | LC_ALL=C sort -u
+                )
+                if [ "${#lic_files[@]}" -eq 0 ]; then
+                  printf '\n(no bundled license file in crate archive)\n'
+                else
+                  for lf in "${lic_files[@]}"; do
+                    found=1
+                    printf '\n--- %s ---\n' "${lf#"$dir"/}"
+                    cat -- "$lf"
+                    printf '\n'
+                  done
+                fi
+              done <"$meta_tsv"
+            } >"$out"
+            if [ "$found" -eq 0 ]; then
+              echo "::error::No third-party license texts extracted for $bin_name ($target)"
+              exit 1
+            fi
+          }
 
           for target in "${targets[@]}"; do
             cargo "+${RUST_VERSION}" build --offline --release --locked \
@@ -156,6 +220,9 @@ jobs:
             mkdir -p "$stage/bin"
             install -m 0755 -- "$bin" "$stage/bin/up"
             install -m 0644 -- LICENSE NOTICE "$stage/"
+            write_third_party_licenses up-cli/Cargo.toml "$target" \
+              "$stage/THIRD-PARTY-LICENSES.txt" up
+            chmod 0644 -- "$stage/THIRD-PARTY-LICENSES.txt"
             tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
               -C "$stage" -I "zstd -T2 -19" -cf "dist/up-${REL_TAG}-${target}.tar.zst" .
             zstd -tq -- "dist/up-${REL_TAG}-${target}.tar.zst"
@@ -218,6 +285,9 @@ jobs:
             install -m 0755 -- "$nbin" "$nstage/nanoda_bin"
             install -m 0644 -- "$nanoda_src/LICENSE" "$nstage/LICENSE"
             install -m 0644 -- NOTICE "$nstage/NOTICE"
+            write_third_party_licenses "$nanoda_src/Cargo.toml" "$target" \
+              "$nstage/THIRD-PARTY-LICENSES.txt" nanoda_bin
+            chmod 0644 -- "$nstage/THIRD-PARTY-LICENSES.txt"
             tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
               -C "$nstage" -I "zstd -T2 -19" \
               -cf "dist/nanoda-v${NANODA_VERSION}-${target}.tar.zst" .
@@ -254,11 +324,14 @@ jobs:
           notes="$(mktemp)"
           trap 'rm -f "$notes"' EXIT
           cat <<'EOF' >"$notes"
-          Pure Apache-2.0 static musl `up` CLI and `nanoda_bin` external Lean 4
-          kernel binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`)
-          and LF-only `SHA256SUMS`.
-          Zero LGPL or GMP binaries are included in this release (`UpLeanCheck`
-          builds from Apache-2.0 source against the user's Lean 4 toolchain).
+          Permissive Apache-2.0/MIT/Unlicense-only static musl `up` CLI and
+          `nanoda_bin` external Lean 4 kernel binaries
+          (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) with
+          bundled `LICENSE`, `NOTICE`, and `THIRD-PARTY-LICENSES.txt`, plus
+          LF-only `SHA256SUMS`.
+          Zero GPL, LGPL, MPL, EPL, or GMP binaries are included in this release
+          (`UpLeanCheck` builds from Apache-2.0 source against the user's Lean 4
+          toolchain).
 
           ### Mandatory Scope & Safety Disclosures
           - `PRODUCTION = NO-GO`

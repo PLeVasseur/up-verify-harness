@@ -494,6 +494,70 @@ stage_commit() {
   rm_rw "${sc_old}"
 }
 
+spec_has_olean() {
+  [ -f "$1/.lake/build/lib/lean/UPProtocol/Spec/Prelude.olean" ] ||
+    [ -f "$1/.lake/build/lib/lean/UPProtocol.olean" ]
+}
+
+is_managed_path() {
+  imp_path="$1"
+  if [ ! -e "${imp_path}" ] || [ -L "${imp_path}" ]; then
+    return 1
+  fi
+  imp_real="$(readlink -f -- "${imp_path}" 2>/dev/null)" || return 1
+  if [ -d "${UP_DATA}" ]; then
+    imp_data="$(readlink -f -- "${UP_DATA}" 2>/dev/null || true)"
+    if [ -n "${imp_data}" ] && [ "${imp_data}" != "/" ]; then
+      case "${imp_real}" in
+        "${imp_data}/"?*)
+          return 0
+          ;;
+      esac
+    fi
+  fi
+  if [ -d "${XDG_CACHE}/up" ]; then
+    imp_cache="$(readlink -f -- "${XDG_CACHE}/up" 2>/dev/null || true)"
+    if [ -n "${imp_cache}" ] && [ "${imp_cache}" != "/" ]; then
+      case "${imp_real}" in
+        "${imp_cache}/"?*)
+          return 0
+          ;;
+      esac
+    fi
+  fi
+  return 1
+}
+
+guard_custom_dest() {
+  gcd_var="$1"
+  gcd_dest="$2"
+  gcd_need="$3"
+  if [ ! -e "${gcd_dest}" ] && [ ! -L "${gcd_dest}" ]; then
+    return 0
+  fi
+  if is_managed_path "${gcd_dest}"; then
+    return 0
+  fi
+  if [ -d "${gcd_dest}" ] && [ ! -L "${gcd_dest}" ]; then
+    gcd_real="$(readlink -f -- "${gcd_dest}" 2>/dev/null || true)"
+    if [ -n "${gcd_real}" ]; then
+      gcd_entry="$(
+        find "${gcd_real}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null ||
+          printf 'err'
+      )"
+      if [ -z "${gcd_entry}" ]; then
+        return 0
+      fi
+    fi
+    gcd_msg="refusing to overwrite non-empty ${gcd_var} (${gcd_dest}) missing ${gcd_need};"
+    gcd_msg="${gcd_msg} build it first, pass an empty/new path, or unset ${gcd_var}"
+    die "${gcd_msg}" 1
+  fi
+  gcd_msg="refusing to overwrite existing ${gcd_var} (${gcd_dest}) missing ${gcd_need};"
+  gcd_msg="${gcd_msg} pass an empty/new path or unset ${gcd_var}"
+  die "${gcd_msg}" 1
+}
+
 unpack_atomic() {
   stage_init "$1"
   extract_arc "$3" "${STAGE}"
@@ -741,6 +805,16 @@ if [ "${SKIP_TIER0}" -eq 0 ] && [ -n "${MIRROR}" ] &&
     die "missing up-${REL_VER}-${MUSL}.tar.zst / up-${MUSL}.tar.zst in mirror: ${MIRROR}" 1
   fi
   UP_ARC="${ARC}"
+fi
+
+# Fail closed before mutating $HOME if custom Tier-2 dirs would be overwritten.
+if [ "${NEED_TIER2}" -eq 1 ]; then
+  if [ -n "${UP_LAKE_PACKAGES_DIR}" ] && [ ! -d "${UP_LAKE_PACKAGES_DIR}/mathlib" ]; then
+    guard_custom_dest UP_LAKE_PACKAGES_DIR "${UP_LAKE_PACKAGES_DIR}" "mathlib"
+  fi
+  if [ -n "${UP_SPEC_DIR}" ] && ! spec_has_olean "${UP_SPEC_DIR}"; then
+    guard_custom_dest UP_SPEC_DIR "${UP_SPEC_DIR}" "compiled UPProtocol .olean files"
+  fi
 fi
 
 if [ "${ONLY_NANODA}" -eq 1 ]; then
@@ -1006,6 +1080,9 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
 
   pkgs_dest="${UP_LAKE_PACKAGES_DIR:-${UP_DATA}/lean-packages-${LEAN_VER}}"
   if [ ! -d "${pkgs_dest}/mathlib" ]; then
+    if [ -n "${UP_LAKE_PACKAGES_DIR}" ]; then
+      guard_custom_dest UP_LAKE_PACKAGES_DIR "${pkgs_dest}" "mathlib"
+    fi
     if fetch_any \
       "lean-packages-${LEAN_VER}.tar.zst" \
       "lean-template-packages-${LEAN_VER}.tar.zst" \
@@ -1020,8 +1097,10 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
   fi
 
   spec_dest="${UP_SPEC_DIR:-${XDG_CACHE}/up/spec-${SPEC_SHA12}}"
-  if [ ! -f "${spec_dest}/.lake/build/lib/lean/UPProtocol/Spec/Prelude.olean" ] &&
-    [ ! -f "${spec_dest}/.lake/build/lib/lean/UPProtocol.olean" ]; then
+  if ! spec_has_olean "${spec_dest}"; then
+    if [ -n "${UP_SPEC_DIR}" ]; then
+      guard_custom_dest UP_SPEC_DIR "${spec_dest}" "compiled UPProtocol .olean files"
+    fi
     spec_z="up-spec-lean4-${SPEC_SHA12}.tar.zst"
     spec_g="up-spec-lean4-${SPEC_SHA12}.tar.gz"
     if [ -n "${MIRROR}" ]; then
@@ -1034,8 +1113,7 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
     else
       build_spec_from_source "${spec_dest}"
     fi
-    if [ ! -f "${spec_dest}/.lake/build/lib/lean/UPProtocol/Spec/Prelude.olean" ] &&
-      [ ! -f "${spec_dest}/.lake/build/lib/lean/UPProtocol.olean" ]; then
+    if ! spec_has_olean "${spec_dest}"; then
       die "spec store missing compiled UPProtocol .olean files: ${spec_dest}" 1
     fi
   fi
