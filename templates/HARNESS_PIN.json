@@ -1,7 +1,0 @@
-{
-  "schema": "up-verify-harness-pin-v1",
-  "harness_repo": "https://github.com/PLeVasseur/up-verify-harness",
-  "harness_commit": "0000000000000000000000000000000000000000",
-  "slice_manifest": "verification/slices/<slice-id>.json",
-  "note": "Replace harness_commit with the reviewed, tagged up-verify-harness commit (40-hex). The shim refuses the all-zero placeholder."
-}
