@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+name = "up-lean-check"
+version = "0.1.0"
+defaultTargets = ["up-lean-check"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+linter.unusedVariables = true
+
+[[lean_lib]]
+name = "UpLeanCheck"
+roots = ["UpLeanCheck.Kernel", "UpLeanCheck.Modes"]
+
+[[lean_exe]]
+name = "up-lean-check"
+root = "UpLeanCheck.Main"
+supportInterpreter = false
+moreLinkArgs = ["-linitialize_minimal", "-Wl,--gc-sections", "-Wl,--strip-all"]
