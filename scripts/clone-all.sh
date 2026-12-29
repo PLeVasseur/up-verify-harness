@@ -218,11 +218,19 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
   def rtrim: sub("/+$"; "");
   def norm_path:
     if . == "" then ""
-    elif startswith("/") then
-      "/" + (split("/") | map(select(. != "" and . != ".")) | join("/"))
     else
-      (split("/") | map(select(. != "" and . != ".")) | join("/"))
-      | if . == "" then "." else . end
+      startswith("/") as $abs
+      | reduce (split("/")[] | select(. != "" and . != ".")) as $seg (
+          [];
+          if $seg == ".." then
+            if (length > 0) and (.[-1] != "..") then .[:-1]
+            elif $abs then .
+            else . + [$seg] end
+          else . + [$seg] end
+        )
+      | if $abs then "/" + join("/")
+        elif length == 0 then "."
+        else join("/") end
     end;
   ($dest | norm_path) as $droot |
   (if $droot == "/" then "/" else ($droot + "/") end) as $dpre |
@@ -233,19 +241,21 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
   (if $def_branch != "" then $def_branch else (.default_branch // "") end) as $br0 |
   (.upstream_pushurl // "") as $top_push |
   ([(.readonly_repos // [])[], (.skip_repos // [])[]]
+   | map(select(type == "string" and length > 0))) as $raw_skip |
+  ($raw_skip
    | map(
-       select(type == "string" and length > 0)
-       | norm_path
-       | select(length > 0)
-       | . as $s
-       | (
-           $s,
-           (if ($s | startswith("/")) then empty else (($dpre + $s) | norm_path) end),
-           (if ($s | startswith($dpre)) then ($s | ltrimstr($dpre) | norm_path) else empty end)
-         )
-       | select(length > 0)
+       rtrim
+       | select(length > 0 and (contains("/") | not))
      )
-   | unique) as $skip |
+   | unique) as $skip_names |
+  ($raw_skip
+   | map(
+       rtrim
+       | select(length > 0 and contains("/"))
+       | if startswith("/") then norm_path
+         else (($dpre + .) | norm_path) end
+     )
+   | unique) as $skip_paths |
   (if (((.repos // {} | length) + (.lean // {} | length)) > 0) then
      ((.repos // {}) | to_entries | map({name: .key, kind: "repo", v: (.value // {})})) +
      ((.lean // {}) | to_entries | map({name: .key, kind: "lean", v: (.value // {})}))
@@ -294,15 +304,11 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
     )
   | map(
       select(
-        (if (.dir | startswith($dpre)) then (.dir | ltrimstr($dpre) | norm_path) else "" end) as $rel
-        | [
-            .name,
-            (if .lp != "" then .lp else empty end),
-            .dir,
-            (if $rel != "" then $rel else empty end),
-            .base
-          ]
-        | any(. as $k | ($skip | index($k)) != null)
+        .dir as $d
+        | (
+            ([.name, .base] | any(. as $k | ($skip_names | index($k)) != null))
+            or (($skip_paths | index($d)) != null)
+          )
         | not
       )
     ) as $rows |
