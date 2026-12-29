@@ -126,7 +126,7 @@ case "${JOBS}" in
     ;;
 esac
 
-for req in git jq xargs tr; do
+for req in git jq xargs tr mktemp; do
   command -v "${req}" >/dev/null 2>&1 || die "missing prereq: ${req}" 1
 done
 
@@ -216,39 +216,69 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
   --argjson cli_fork "${CLI_FORK_BASE}" --arg def_branch "${DEFAULT_BRANCH}" \
   --argjson cli_branch "${CLI_BRANCH}" --arg spec_pin "${SPEC_COMMIT}" --arg only_csv "${ONLY_CSV}" '
   def rtrim: sub("/+$"; "");
+  def norm_path:
+    ltrimstr("./")
+    | if . == "/" then "/" else rtrim end;
   ((if $fork_base != "" then $fork_base
     elif (.fork_base // "") != "" then .fork_base
     elif (.owner_namespace // "") != "" then "https://github.com/" + .owner_namespace
     else $def_up end) | rtrim) as $fb |
   (if $def_branch != "" then $def_branch else (.default_branch // "") end) as $br0 |
   (.upstream_pushurl // "") as $top_push |
-  ([(.readonly_repos // [])[], (.skip_repos // [])[]]) as $skip |
+  ([(.readonly_repos // [])[], (.skip_repos // [])[]]
+   | map(select(type == "string" and length > 0) | norm_path)) as $skip |
   (if (((.repos // {} | length) + (.lean // {} | length)) > 0) then
-     ((.repos // {}) | to_entries | map({name: .key, kind: "repo", v: .value})) +
-     ((.lean // {}) | to_entries | map({name: .key, kind: "lean", v: .value}))
+     ((.repos // {}) | to_entries | map({name: .key, kind: "repo", v: (.value // {})})) +
+     ((.lean // {}) | to_entries | map({name: .key, kind: "lean", v: (.value // {})}))
    else
-     ([(.repositories // [])[] | if type == "string" then . else .name // empty end] +
-      [(.lean_repos // [])[] | if type == "string" then . else .name // empty end])
-     | unique | map(select(. as $n | ($skip | index($n)) | not))
-     | map({name: ., kind: (if . == "up-spec-lean4" then "lean" else "repo" end), v: {}})
+     ([(.lean_repos // [])[]
+       | if type == "string" then
+           {name: ., kind: "lean", v: {}}
+         elif (.name // "") != "" then
+           {name: .name, kind: "lean", v: .}
+         else empty end] +
+      [(.repositories // [])[]
+       | if type == "string" then
+           {name: ., kind: (if . == "up-spec-lean4" then "lean" else "repo" end), v: {}}
+         elif (.name // "") != "" then
+           {name: .name, kind: (if .name == "up-spec-lean4" then "lean" else "repo" end), v: .}
+         else empty end])
+     | unique_by(.name)
    end)
-  | map(.v as $v | ($v.local_path // "") as $lp | {
-      name, kind,
-      dir: (
-        if $lp == "" then ($dest + "/" + .name)
-        elif ($lp | startswith("/")) then $lp
-        else ($dest + "/" + $lp) end
-      ),
-      url: (
-        if $cli_fork == 1 or (($v.origin_url // "") == "") then
-          ($fb + "/" + .name + ".git")
-        else $v.origin_url end
-      ),
-      branch: (if $cli_branch == 1 then $br0 else ($v.active_branch // $br0) end),
-      up: ($v.upstream // ""),
-      up_push: (if ($v.upstream // "") == "" then "" else ($v.upstream_pushurl // $top_push) end),
-      pin: ($v.pinned_commit // (if .kind == "lean" or .name == "up-spec-lean4" then $spec_pin else "" end))
-    }) as $rows |
+  | map(
+      (.v // {}) as $v
+      | (($v.local_path // "") | norm_path) as $lp
+      | (
+          if $lp == "" then ($dest + "/" + .name)
+          elif ($lp | startswith("/")) then $lp
+          else ($dest + "/" + $lp) end
+        | norm_path) as $dir
+      | {
+          name, kind, lp: $lp, dir: $dir,
+          base: ($dir | split("/") | last),
+          url: (
+            if $cli_fork == 1 or (($v.origin_url // "") == "") then
+              ($fb + "/" + .name + ".git")
+            else $v.origin_url end
+          ),
+          branch: (if $cli_branch == 1 then $br0 else ($v.active_branch // $br0) end),
+          up: ($v.upstream // ""),
+          up_push: (
+            if ($v.upstream // "") == "" then ""
+            else ($v.upstream_pushurl // $top_push) end
+          ),
+          pin: (
+            $v.pinned_commit
+            // (if .kind == "lean" or .name == "up-spec-lean4" then $spec_pin else "" end)
+          )
+        }
+    )
+  | map(
+      select(
+        ([.name, (if .lp != "" then .lp else empty end), .dir, .base]
+         | any(. as $k | ($skip | index($k)) != null)) | not
+      )
+    ) as $rows |
   if $only_csv != "" then
     ($only_csv | split(",") | map(gsub("^\\s+|\\s+$"; ""))) as $want |
     if any($want[]; . == "") then error("empty repository name in --only") else . end |
@@ -293,20 +323,42 @@ xargs -0 -P "${JOBS}" -n 1 sh -eu -c '
   pin="${rec#*"${sep}"}"
 
   safe="$(printf "%s" "${name}" | tr "/" "_")"
+  tmp_stage=""
+  cleanup_tmp() {
+    if [ -n "${tmp_stage}" ] && [ -e "${tmp_stage}" ]; then
+      rm -rf -- "${tmp_stage}"
+    fi
+    tmp_stage=""
+  }
+  on_sig() {
+    cleanup_tmp
+    exit 130
+  }
+  trap cleanup_tmp EXIT
+  trap on_sig INT TERM
+
   cloned=0
   if [ ! -e "${dir}/.git" ]; then
+    if [ -e "${dir}" ] || [ -L "${dir}" ]; then
+      printf "clone-all.sh: ERROR: destination exists and is not a git repo: %s\n" "${dir}" >&2
+      exit 1
+    fi
     if [ "${CLONE_DRY_RUN}" -eq 1 ]; then
       printf "[DRY-RUN] clone %s -> %s (branch=%s)\n" "${url}" "${dir}" "${branch:-default}"
       exit 0
     fi
-    mkdir -p -- "${dir%/*}"
+    dest_parent="${dir%/*}"
+    dest_parent="${dest_parent:-/}"
+    mkdir -p -- "${dest_parent}"
+    tmp_stage="$(mktemp -d "${dest_parent}/.${safe}.clone.XXXXXX")"
+    tmp_dest="${tmp_stage}/repo"
     clone_rc=0
     err_f="${CLONE_STATUS_DIR}/${safe}.err"
     if [ "${CLONE_BEST_EFFORT}" -eq 1 ]; then
-      git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${dir}" 2>"${err_f}" ||
+      git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${tmp_dest}" 2>"${err_f}" ||
         clone_rc=$?
       if [ "${clone_rc}" -ne 0 ]; then
-        rm -rf -- "${dir}"
+        cleanup_tmp
         not_found_pat="(not found|could not read Username|404|does not appear to be a git repository)"
         if grep -Eqi "${not_found_pat}" "${err_f}"; then
           printf "[SKIP] %s (unavailable/404: %s)\n" "${name}" "${url}" >&2
@@ -318,8 +370,25 @@ xargs -0 -P "${JOBS}" -n 1 sh -eu -c '
         exit "${clone_rc}"
       fi
     else
-      git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${dir}"
+      git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${tmp_dest}"
     fi
+    if [ "${kind}" = "lean" ] && [ -n "${pin}" ]; then
+      want="$(git -C "${tmp_dest}" rev-parse --verify --quiet "${pin}^{commit}")" || want=""
+      if [ -z "${want}" ]; then
+        cleanup_tmp
+        printf "clone-all.sh: ERROR: %s failed pin %s\n" "${name}" "${pin}" >&2
+        exit 1
+      fi
+      git -C "${tmp_dest}" checkout --quiet --detach "${want}"
+    fi
+    if [ -e "${dir}" ] || [ -L "${dir}" ]; then
+      cleanup_tmp
+      printf "clone-all.sh: ERROR: destination appeared during clone: %s\n" "${dir}" >&2
+      exit 1
+    fi
+    mv -- "${tmp_dest}" "${dir}"
+    rmdir -- "${tmp_stage}"
+    tmp_stage=""
     cloned=1
     printf "cloned\n" >"${CLONE_STATUS_DIR}/${safe}.status"
     printf "[CLONE] %s\n" "${name}"
@@ -347,22 +416,13 @@ xargs -0 -P "${JOBS}" -n 1 sh -eu -c '
     fi
   fi
 
-  if [ "${kind}" = "lean" ] && [ -n "${pin}" ]; then
+  if [ "${kind}" = "lean" ] && [ -n "${pin}" ] && [ "${cloned}" -eq 0 ]; then
     want="$(git -C "${dir}" rev-parse --verify --quiet "${pin}^{commit}")" || want=""
-    if [ "${cloned}" -eq 1 ]; then
-      if [ -z "${want}" ]; then
-        rm -rf -- "${dir}"
-        printf "clone-all.sh: ERROR: %s failed pin %s\n" "${name}" "${pin}" >&2
-        exit 1
-      fi
-      git -C "${dir}" checkout --quiet --detach "${want}"
+    cur="$(git -C "${dir}" rev-parse HEAD)"
+    if [ "${cur}" = "${want}" ]; then
+      printf "[SKIP] %s (at pin)\n" "${name}"
     else
-      cur="$(git -C "${dir}" rev-parse HEAD)"
-      if [ "${cur}" = "${want}" ]; then
-        printf "[SKIP] %s (at pin)\n" "${name}"
-      else
-        printf "[WARN] %s HEAD=%s != pin %s\n" "${name}" "${cur}" "${pin}" >&2
-      fi
+      printf "[WARN] %s HEAD=%s != pin %s\n" "${name}" "${cur}" "${pin}" >&2
     fi
   fi
 

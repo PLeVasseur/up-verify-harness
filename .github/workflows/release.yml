@@ -129,12 +129,29 @@ jobs:
             local meta_tsv="$tmp/licenses-${bin_name}-${target}.tsv"
             local name ver lic lfile repo mpath dir lf found=0
             local -a lic_files=()
+            local forbidden_lic='(?i)(^|[^A-Za-z0-9])'
+            forbidden_lic+='(GPL|LGPL|AGPL|MPL|EPL|EUPL|SSPL|CC-BY-NC|Proprietary)'
+            forbidden_lic+='([^A-Za-z0-9]|v[0-9]|$)'
             cargo "+${RUST_VERSION}" metadata --offline --locked --format-version 1 \
               --filter-platform "$target" --manifest-path "$manifest" \
-              | jq -er '
+              | jq -er --arg forbidden "$forbidden_lic" '
                   .packages
                   | map(select(.source != null))
-                  | sort_by(.name, .version)[]
+                  | sort_by(.name, .version)
+                  | (
+                      map(
+                        select(
+                          (.license // "") != ""
+                          and (.license | test($forbidden))
+                        )
+                        | "\(.name) \(.version): \(.license)"
+                      ) as $bad
+                      | if ($bad | length) > 0 then
+                          error("forbidden crate license(s): " + ($bad | join(", ")))
+                        else
+                          .
+                        end
+                    )[]
                   | [
                       .name,
                       .version,
@@ -324,11 +341,12 @@ jobs:
           notes="$(mktemp)"
           trap 'rm -f "$notes"' EXIT
           cat <<'EOF' >"$notes"
-          Permissive Apache-2.0/MIT/Unlicense-only static musl `up` CLI and
-          `nanoda_bin` external Lean 4 kernel binaries
-          (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) with
-          bundled `LICENSE`, `NOTICE`, and `THIRD-PARTY-LICENSES.txt`, plus
-          LF-only `SHA256SUMS`.
+          Static musl `up` CLI and `nanoda_bin` external Lean 4 kernel binaries
+          (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) under
+          permissive open-source licenses documented in
+          `THIRD-PARTY-LICENSES.txt` (`Apache-2.0`, `MIT`, `Unlicense`,
+          `Unicode-3.0`, `LLVM-exception`), with bundled `LICENSE`, `NOTICE`,
+          and `THIRD-PARTY-LICENSES.txt`, plus LF-only `SHA256SUMS`.
           Zero GPL, LGPL, MPL, EPL, or GMP binaries are included in this release
           (`UpLeanCheck` builds from Apache-2.0 source against the user's Lean 4
           toolchain).
