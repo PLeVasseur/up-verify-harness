@@ -74,12 +74,27 @@ for req in jq tar zstd sha256sum grep sed; do
   command -v "${req}" >/dev/null 2>&1 || die "missing prereq: ${req}" 1
 done
 
-if [ "${MODE}" = "spec" ] && [ "${NO_BUILD}" -eq 0 ]; then
-  command -v lake >/dev/null 2>&1 || die "missing prereq: lake" 1
-fi
 [ -d "$1" ] || die "input dir not found: $1" 2
 
 SRC_DIR="$(readlink -f -- "$1")"
+LAKE_BIN=""
+if [ "${MODE}" = "spec" ] && [ "${NO_BUILD}" -eq 0 ]; then
+  [ -f "${SRC_DIR}/lean-toolchain" ] || die "missing lean-toolchain in ${SRC_DIR}" 1
+  lean_tc="$(tr -d '[:space:]' <"${SRC_DIR}/lean-toolchain")"
+  [ -n "${lean_tc}" ] || die "empty lean-toolchain in ${SRC_DIR}" 1
+  lean_key="$(printf '%s' "${lean_tc}" | sed 's|/|--|g; s|:|---|g')"
+  elan_lake="${ELAN_HOME:-${HOME}/.elan}/toolchains/${lean_key}/bin/lake"
+  up_lake="${XDG_DATA_HOME:-${HOME}/.local/share}/up/bin/lake"
+  if [ -x "${elan_lake}" ]; then
+    LAKE_BIN="${elan_lake}"
+  elif [ -x "${up_lake}" ]; then
+    LAKE_BIN="${up_lake}"
+  elif LAKE_BIN="$(command -v lake 2>/dev/null)" && [ -x "${LAKE_BIN}" ]; then
+    :
+  else
+    die "missing prereq: lake (expected ${elan_lake})" 1
+  fi
+fi
 OUT_DIR="$(dirname -- "$2")"
 mkdir -p -- "${OUT_DIR}"
 OUT_DIR="$(readlink -f -- "${OUT_DIR}")"
@@ -107,11 +122,12 @@ if [ "${MODE}" = "spec" ]; then
     fi
     (
       cd "${SRC_DIR}"
-      env -u MIMALLOC_PURGE_DELAY \
+      env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+        -u LAKE_OVERRIDE_LEAN -u LEAN \
         LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
         LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
         LEAN_NUM_THREADS="${lean_jobs}" \
-        lake --no-cache --wfail build UPProtocol UPProtocol.Proof.Platform.AeneasBridge
+        "${LAKE_BIN}" --no-cache --wfail build UPProtocol UPProtocol.Proof.Platform.AeneasBridge
     )
   fi
   if [ -f "${SRC_DIR}/lakefile.toml" ]; then
@@ -134,6 +150,49 @@ if [ "${MODE}" = "spec" ]; then
   chmod -R u+w -- "${STAGE}"
   symlinks="$(find "${STAGE}" -type l)"
   [ -z "${symlinks}" ] || die "staged spec tree contains forbidden symlinks: ${symlinks}" 1
+  if [ ! -f "${STAGE}/.lake/build/lib/lean/UPProtocol.olean" ] &&
+    [ ! -f "${STAGE}/.lake/build/lib/lean/UPProtocol/Spec/Prelude.olean" ]; then
+    die "missing compiled UPProtocol .olean files in ${SRC_DIR}/.lake/build" 1
+  fi
+  if [ -f "${STAGE}/SPEC_PIN.json" ] &&
+    jq -e '(.commit // .spec_pin.commit) | type == "string" and test("^[0-9a-fA-F]{12,}$")' \
+      "${STAGE}/SPEC_PIN.json" >/dev/null 2>&1; then
+    :
+  else
+    spec_commit=""
+    spec_tag=""
+    if [ -e "${SRC_DIR}/.git" ] && command -v git >/dev/null 2>&1 &&
+      spec_commit="$(git -C "${SRC_DIR}" rev-parse --verify HEAD 2>/dev/null)"; then
+      spec_tag="$(git -C "${SRC_DIR}" describe --tags --exact-match HEAD 2>/dev/null || true)"
+    fi
+    if [ -z "${spec_commit}" ] && [ -f "${SRC_DIR}/SPEC_SEAL.json" ]; then
+      spec_commit="$(
+        jq -er '(.commit // .spec_pin.commit // .spec_rev)
+          | select(type == "string" and test("^[0-9a-fA-F]{12,}$"))' \
+          "${SRC_DIR}/SPEC_SEAL.json" 2>/dev/null || true
+      )"
+    fi
+    if [ -z "${spec_commit}" ] && [ -n "${UP_SPEC_REV:-}" ]; then
+      spec_commit="${UP_SPEC_REV}"
+    fi
+    if [ -z "${spec_commit}" ]; then
+      base_name="$(basename -- "${SRC_DIR}")"
+      case "${base_name}" in
+        spec-*)
+          spec_commit="${base_name#spec-}"
+          ;;
+      esac
+    fi
+    if ! printf '%s\n' "${spec_commit}" | grep -Eq '^[0-9a-fA-F]{12,}$'; then
+      die "cannot determine spec commit for SPEC_PIN.json (set UP_SPEC_REV or pack from git checkout)" 1
+    fi
+    spec_tc="$(tr -d '[:space:]' <"${SRC_DIR}/lean-toolchain")"
+    [ -n "${spec_tc}" ] || die "empty lean-toolchain in ${SRC_DIR}" 1
+    jq -n --arg c "${spec_commit}" --arg t "${spec_tag}" --arg tc "${spec_tc}" \
+      '{schema: "up-verify-harness-spec-pin-v2", commit: $c, tag: $t, lean_toolchain: $tc}' \
+      >"${STAGE}/SPEC_PIN.json"
+    chmod 0644 -- "${STAGE}/SPEC_PIN.json"
+  fi
 else
   [ ! -L "$1" ] || die "packages dir must not be a symlink: $1" 1
   copied=0

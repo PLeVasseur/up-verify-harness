@@ -89,7 +89,7 @@ runs:
           inputs.repo-dir || inputs.harness-dir)) }}
         restore-keys: "up-cargo-${{ runner.os }}-${{ runner.arch }}-${{ inputs.lane }}-"
 
-    - name: Cache Lean and formal RO stores
+    - name: Cache Lean and formal tools
       if: inputs.lane == 'lean' || inputs.lane == 'proofs'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -98,18 +98,27 @@ runs:
           ~/.local/share/up/toolchains/up-lean-check
           ~/.local/share/up/toolchains/aeneas
           ~/.local/share/up/toolchains/nanoda
-          ~/.local/share/up/current
           ~/.local/share/up/lean-packages-*
-          ~/.cache/up/spec-*
         key: >-
           up-${{ inputs.lane }}-tools-${{ runner.os }}-${{ runner.arch }}-${{
           inputs.lean-toolchain }}-${{ inputs.require-nanoda }}-${{
+          hashFiles(format('{0}/lean-toolchain', inputs.repo-dir || inputs.harness-dir),
+          format('{0}/proofs/lean-toolchain', inputs.repo-dir || inputs.harness-dir),
+          format('{0}/UpLeanCheck/**', inputs.harness-dir),
+          format('{0}/scripts/bootstrap.sh', inputs.harness-dir)) }}
+
+    - name: Cache prebuilt Lean spec RO store
+      if: inputs.lane == 'proofs'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/up/spec-*
+          ~/.local/share/up/current
+        key: >-
+          up-spec-${{ runner.os }}-${{ runner.arch }}-${{
           env.UP_SPEC_PIN != '' && (hashFiles(env.UP_SPEC_PIN) || 'env-pin') ||
           hashFiles(format('{0}/proofs/SPEC_PIN.json', inputs.repo-dir || inputs.harness-dir),
-          format('{0}/lean-toolchain', inputs.repo-dir || inputs.harness-dir),
-          format('{0}/registry/SPEC_PIN.json', inputs.harness-dir)) }}-${{
-          hashFiles(format('{0}/UpLeanCheck/**', inputs.harness-dir),
-          format('{0}/scripts/bootstrap.sh', inputs.harness-dir)) }}
+          format('{0}/registry/SPEC_PIN.json', inputs.harness-dir)) }}
 
     - name: Validate inputs and delegate setup to bootstrap.sh
       shell: bash
@@ -140,8 +149,7 @@ runs:
           echo "::error::Invalid harness-repo"
           exit 1
         fi
-        if ! [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ ]] ||
-          [ "$RELEASE_TAG" = "." ] || [ "$RELEASE_TAG" = ".." ]; then
+        if ! [[ "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
           echo "::error::Invalid release-tag"
           exit 1
         fi
@@ -196,6 +204,7 @@ runs:
           "LAKE_NO_CACHE=1" \
           "LAKE_ARTIFACT_CACHE=false" \
           "LAKE_RESTORE_ARTIFACTS=false" \
+          "LAKE_CACHE_DIR=" \
           "RUSTUP_AUTO_INSTALL=0" \
           "ELAN_AUTO_INSTALL=0" \
           "UV_USE_IO_URING=0" \
@@ -209,10 +218,11 @@ runs:
           printf 'UP_REGISTRY=%s\n' "$hdir/registry/repo-profiles.json" >>"$GITHUB_ENV"
         fi
 
-        printf '%s\n' "$HOME/.local/share/up/bin" "$HOME/.local/bin" "$HOME/.cargo/bin" \
+        printf '%s\n' "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.local/share/up/bin" \
           >>"$GITHUB_PATH"
-        up_path="$HOME/.local/share/up/bin:$HOME/.local/bin"
-        up_path+=":$HOME/.local/share/up/toolchains/mise/bin:$HOME/.cargo/bin:$HOME/.elan/bin"
+        up_path="$HOME/.local/share/up/bin:$HOME/.local/share/up/toolchains/nanoda"
+        up_path+=":$HOME/.local/share/up/toolchains/mise/bin:$HOME/.cargo/bin"
+        up_path+=":$HOME/.elan/bin:$HOME/.local/bin"
         export PATH="${up_path}:$PATH"
 
         if [ "$LANE" = "lean" ]; then
@@ -269,8 +279,9 @@ runs:
             elan toolchain install "$LEAN_TC"
           fi
           elan default "$LEAN_TC"
-          printf '%s\n' "$HOME/.elan/bin" "$lean_dir/bin" >>"$GITHUB_PATH"
-          for bin in lean lake leanexport nanoda_bin; do
+          printf '%s\n' "$HOME/.elan/bin" "$lean_dir/bin" "$HOME/.local/share/up/bin" \
+            >>"$GITHUB_PATH"
+          for bin in lean lake leanexport; do
             if [ -x "$lean_dir/bin/$bin" ]; then
               ln -sfn -- "$lean_dir/bin/$bin" "$HOME/.local/bin/$bin"
             fi
@@ -279,9 +290,8 @@ runs:
             echo "::error::leanexport missing in $lean_dir/bin"
             exit 1
           fi
-          if [ "$REQUIRE_NANODA" = "true" ] && [ ! -x "$HOME/.local/bin/nanoda_bin" ]; then
-            echo "::error::nanoda_bin missing in $lean_dir/bin"
-            exit 1
+          if [ "$REQUIRE_NANODA" = "true" ]; then
+            "$hdir/scripts/bootstrap.sh" --only-nanoda --harness-dir "$hdir" --link-local-bin
           fi
           exit 0
         fi
@@ -336,6 +346,16 @@ runs:
         if [ -d "$HOME/.elan/bin" ]; then
           printf '%s\n' "$HOME/.elan/bin" >>"$GITHUB_PATH"
         fi
+        if [ -n "${UP_SPEC_PIN:-}" ] && [ -f "${UP_SPEC_PIN}" ]; then
+          pin_tc="$(jq -r '.lean_toolchain // empty' "${UP_SPEC_PIN}" 2>/dev/null || true)"
+          if [ -n "$pin_tc" ]; then
+            pin_key="$(printf '%s' "$pin_tc" | sed 's|/|--|g; s|:|---|g')"
+            if [ -d "$HOME/.elan/toolchains/${pin_key}/bin" ]; then
+              printf '%s\n' "$HOME/.elan/toolchains/${pin_key}/bin" >>"$GITHUB_PATH"
+            fi
+          fi
+        fi
+        printf '%s\n' "$HOME/.local/share/up/bin" >>"$GITHUB_PATH"
 
         if [ -n "$REPO_DIR" ] && [ "$CARGO_CACHE_HIT" != "true" ]; then
           for mf in "$REPO_DIR/safety-core/Cargo.toml" "$REPO_DIR/safety-bindings/Cargo.toml"; do

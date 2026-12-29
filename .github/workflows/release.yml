@@ -16,6 +16,9 @@ concurrency:
 
 env:
   RUST_VERSION: "1.100.1"
+  NANODA_VERSION: "0.4.31"
+  NANODA_REPO: "https://github.com/ammkrn/nanoda_lib"
+  NANODA_REV: "8de7e0c4ed3052745a7f8725164efd9e76d84c56"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_RELEASE_DEBUG: "0"
   RUSTUP_AUTO_INSTALL: "0"
@@ -87,7 +90,13 @@ jobs:
           REL_TAG: "${{ steps.meta.outputs.tag }}"
         run: |
           set -euo pipefail
-          if ! command -v zstd strings file gh >/dev/null; then
+          need_apt=0
+          for b in zstd strings file; do
+            if ! command -v "$b" >/dev/null 2>&1; then
+              need_apt=1
+            fi
+          done
+          if [ "$need_apt" -eq 1 ]; then
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends zstd binutils file
           fi
@@ -152,11 +161,76 @@ jobs:
             zstd -tq -- "dist/up-${REL_TAG}-${target}.tar.zst"
           done
 
+          nanoda_src="$tmp/nanoda_src"
+          mkdir -p "$nanoda_src"
+          git -C "$nanoda_src" init -q
+          git -C "$nanoda_src" fetch --depth 1 "$NANODA_REPO" "$NANODA_REV"
+          git -C "$nanoda_src" checkout --quiet --detach FETCH_HEAD
+          nanoda_pkg_ver="$(
+            awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$nanoda_src/Cargo.toml"
+          )"
+          if [ "$nanoda_pkg_ver" != "$NANODA_VERSION" ]; then
+            echo "::error::Pinned nanoda_lib version ($nanoda_pkg_ver) != $NANODA_VERSION"
+            exit 1
+          fi
+
+          nanoda_flags="${musl_flags} --remap-path-prefix=${nanoda_src}=/build-nanoda"
+          nanoda_flags+=" --remap-path-prefix=${tmp}=/build-tmp"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$nanoda_flags"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$nanoda_flags"
+          cargo "+${RUST_VERSION}" fetch --locked --manifest-path "$nanoda_src/Cargo.toml"
+
+          for target in "${targets[@]}"; do
+            cargo "+${RUST_VERSION}" build --offline --release --locked \
+              --target "$target" --bin nanoda_bin \
+              --manifest-path "$nanoda_src/Cargo.toml"
+            nbin="${nanoda_src}/target/${target}/release/nanoda_bin"
+            if ! grep -Eq 'static(-pie)? linked' < <(file "$nbin"); then
+              echo "::error::Non-static binary: $nbin"
+              exit 1
+            fi
+            if [ "$target" = "x86_64-unknown-linux-musl" ]; then
+              nver="$("$nbin" --help | sed -n '1s/^nanoda_bin \([0-9][0-9.]*\).*/\1/p')"
+              if [ "$nver" != "$NANODA_VERSION" ]; then
+                echo "::error::Unexpected nanoda_bin version: ${nver:-unknown}"
+                exit 1
+              fi
+            fi
+
+            strings "$nbin" >"$tmp/nanoda-${target}.strings"
+            nbad="$(
+              grep -oE 'github\.com[/:][A-Za-z0-9._-]+' "$tmp/nanoda-${target}.strings" \
+                | grep -Ev "^github\.com[/:](${allowed_orgs}|ammkrn)\$" \
+                | sort -u || true
+            )"
+            if [ -n "$nbad" ]; then
+              printf '::error::Unexpected GitHub org in %s:\n%s\n' "$nbin" "$nbad"
+              exit 1
+            fi
+            if sed 's|"[/]Users/user/file\.txt"||g' "$tmp/nanoda-${target}.strings" \
+              | grep -En "(${leak_pat}|GNU MP|__gmpn_|libleanshared)"; then
+              echo "::error::Forbidden string leaked into $nbin"
+              exit 1
+            fi
+
+            nstage="$tmp/nanoda-stage-${target}"
+            mkdir -p "$nstage"
+            install -m 0755 -- "$nbin" "$nstage/nanoda_bin"
+            install -m 0644 -- "$nanoda_src/LICENSE" "$nstage/LICENSE"
+            install -m 0644 -- NOTICE "$nstage/NOTICE"
+            tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+              -C "$nstage" -I "zstd -T2 -19" \
+              -cf "dist/nanoda-v${NANODA_VERSION}-${target}.tar.zst" .
+            zstd -tq -- "dist/nanoda-v${NANODA_VERSION}-${target}.tar.zst"
+          done
+
           (
             cd dist
             LC_ALL=C sha256sum \
               "up-${REL_TAG}-${targets[0]}.tar.zst" \
-              "up-${REL_TAG}-${targets[1]}.tar.zst" >SHA256SUMS
+              "up-${REL_TAG}-${targets[1]}.tar.zst" \
+              "nanoda-v${NANODA_VERSION}-${targets[0]}.tar.zst" \
+              "nanoda-v${NANODA_VERSION}-${targets[1]}.tar.zst" >SHA256SUMS
             sha256sum -c --strict SHA256SUMS
           )
 
@@ -166,6 +240,7 @@ jobs:
         with:
           subject-path: |
             dist/up-*.tar.zst
+            dist/nanoda-*.tar.zst
             dist/SHA256SUMS
 
       - name: Publish GitHub Release
@@ -179,10 +254,11 @@ jobs:
           notes="$(mktemp)"
           trap 'rm -f "$notes"' EXIT
           cat <<'EOF' >"$notes"
-          Pure Apache-2.0 static musl `up` CLI binaries (`x86_64-unknown-linux-musl`,
-          `aarch64-unknown-linux-musl`) and LF-only `SHA256SUMS`.
-          Zero LGPL binaries are included in this release (`UpLeanCheck` builds from
-          Apache-2.0 source against the user's Lean 4 toolchain).
+          Pure Apache-2.0 static musl `up` CLI and `nanoda_bin` external Lean 4
+          kernel binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`)
+          and LF-only `SHA256SUMS`.
+          Zero LGPL or GMP binaries are included in this release (`UpLeanCheck`
+          builds from Apache-2.0 source against the user's Lean 4 toolchain).
 
           ### Mandatory Scope & Safety Disclosures
           - `PRODUCTION = NO-GO`
@@ -191,7 +267,10 @@ jobs:
           - `QEMU_EMULATED_ONLY`
           - `PRODUCT_QUALIFICATION_PASS = false`
           EOF
-          gh release create "$REL_TAG" dist/up-"$REL_TAG"-*.tar.zst dist/SHA256SUMS \
+          gh release create "$REL_TAG" \
+            dist/up-"$REL_TAG"-*.tar.zst \
+            dist/nanoda-v"$NANODA_VERSION"-*.tar.zst \
+            dist/SHA256SUMS \
             --verify-tag --title "up-verify-harness ${REL_TAG}" --notes-file "$notes"
 
       - name: Record mandatory disclosures

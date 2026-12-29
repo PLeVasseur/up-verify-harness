@@ -186,7 +186,12 @@ jobs:
           fi
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-misc
-          command -v qemu-system-arm qemu-system-aarch64 qemu-system-riscv32 >/dev/null
+          for b in qemu-system-arm qemu-system-aarch64 qemu-system-riscv32; do
+            if ! command -v "$b" >/dev/null 2>&1; then
+              echo "::error::Missing required binary: $b"
+              exit 1
+            fi
+          done
           up verify --repo repo --stage elf --elf-targets "$ELF_TARGETS" \
             -- --qemu --stack-budget 4096
 

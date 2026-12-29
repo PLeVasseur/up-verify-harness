@@ -148,9 +148,16 @@ if [ -n "${MANIFEST_FILE}" ]; then
       SOURCE_JSON="${MANIFEST_FILE}"
       ;;
     *)
-      command -v taplo >/dev/null 2>&1 ||
+      xdg_data="${XDG_DATA_HOME:-${HOME:+${HOME}/.local/share}}"
+      TAPLO_BIN=""
+      if [ -n "${xdg_data}" ] && [ -x "${xdg_data}/up/bin/taplo" ]; then
+        TAPLO_BIN="${xdg_data}/up/bin/taplo"
+      elif TAPLO_BIN="$(command -v taplo 2>/dev/null)" && [ -x "${TAPLO_BIN}" ]; then
+        :
+      else
         die "taplo required for TOML manifest: ${MANIFEST_FILE}" 1
-      taplo get -f "${MANIFEST_FILE}" -o json >"${TMP_DIR}/manifest.json" ||
+      fi
+      "${TAPLO_BIN}" get -f "${MANIFEST_FILE}" -o json >"${TMP_DIR}/manifest.json" ||
         die "invalid TOML manifest: ${MANIFEST_FILE}" 2
       SOURCE_JSON="${TMP_DIR}/manifest.json"
       ;;
@@ -285,14 +292,6 @@ xargs -0 -P "${JOBS}" -n 1 sh -eu -c '
   up_push="${rec%%"${sep}"*}"
   pin="${rec#*"${sep}"}"
 
-  if [ "${dir}" = "${CLONE_HARNESS_DIR}" ]; then
-    hooks_val="git-hooks"
-  elif [ "${dir%/*}" = "${CLONE_HARNESS_DIR%/*}" ]; then
-    hooks_val="../${CLONE_HARNESS_DIR##*/}/git-hooks"
-  else
-    hooks_val="${CLONE_HOOKS_DIR}"
-  fi
-
   safe="$(printf "%s" "${name}" | tr "/" "_")"
   cloned=0
   if [ ! -e "${dir}/.git" ]; then
@@ -368,6 +367,10 @@ xargs -0 -P "${JOBS}" -n 1 sh -eu -c '
   fi
 
   if [ "${CLONE_INSTALL_HOOKS}" -ne 0 ]; then
+    hooks_val="$(
+      realpath --relative-to="${dir}" "${CLONE_HOOKS_DIR}" 2>/dev/null ||
+        printf "%s" "${CLONE_HOOKS_DIR}"
+    )"
     if [ -f "${dir}/.git" ]; then
       wt_cfg="$(git -C "${dir}" config --bool --get extensions.worktreeConfig 2>/dev/null)" ||
         wt_cfg=""

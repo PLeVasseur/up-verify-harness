@@ -84,9 +84,66 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends shfmt
           fi
-          shellcheck -S style scripts/* git-hooks/*
+          shellcheck -S style scripts/* git-hooks/* UpLeanCheck/tests/*.sh
           shfmt -d -i 2 -ci scripts/*.sh git-hooks/* UpLeanCheck/tests/*.sh
           taplo check config/*.toml .mise.toml REUSE.toml
+
+          # G1: REUSE 3.3 license files + .gitignore SPDX headers
+          while IFS= read -r lic_id; do
+            if [ ! -s "LICENSES/${lic_id}.txt" ]; then
+              echo "::error::Missing REUSE license text: LICENSES/${lic_id}.txt"
+              exit 1
+            fi
+          done < <(
+            taplo get -f REUSE.toml -o json \
+              | jq -er '[.annotations[]? | .["SPDX-License-Identifier"] // empty] | unique | .[]'
+          )
+          bad_gi="$(
+            git ls-files '.gitignore' '**/.gitignore' \
+              | xargs -r grep -L 'SPDX-License-Identifier:' || true
+          )"
+          if [ -n "$bad_gi" ]; then
+            printf '::error::Missing SPDX header in .gitignore:\n%s\n' "$bad_gi"
+            exit 1
+          fi
+
+          # G2: POSIX dash syntax, UP_VER/toolchain parity, pack-lean-spec round-trip
+          dash -n scripts/*.sh git-hooks/*
+          pkg_ver="v$(taplo get -f up-cli/Cargo.toml package.version)"
+          bs_ver="$(sed -n 's/^UP_VER=//p' scripts/bootstrap.sh)"
+          if [ "$bs_ver" != "$pkg_ver" ]; then
+            echo "::error::bootstrap.sh UP_VER ($bs_ver) != Cargo.toml ($pkg_ver)"
+            exit 1
+          fi
+          pin_tc="$(jq -er '.lean_toolchain' registry/SPEC_PIN.json)"
+          ulc_tc="$(tr -d '[:space:]' <UpLeanCheck/lean-toolchain)"
+          rs_tc="$(
+            sed -n 's/^pub const PINNED_LEAN_TOOLCHAIN: &str = "\([^"]*\)";$/\1/p' \
+              up-cli/src/proofs.rs
+          )"
+          if [ "$pin_tc" != "$ulc_tc" ] || [ "$pin_tc" != "$rs_tc" ]; then
+            echo "::error::Lean toolchain drift: pin=$pin_tc ulc=$ulc_tc rs=$rs_tc"
+            exit 1
+          fi
+          pack_tmp="$(mktemp -d)"
+          s="$(mktemp)"
+          trap 'rm -rf -- "$pack_tmp" "$s"' EXIT
+          mkdir -p "$pack_tmp/src/UPProtocol" "$pack_tmp/src/.lake/build/lib/lean" "$pack_tmp/out"
+          printf '%s\n' "$pin_tc" >"$pack_tmp/src/lean-toolchain"
+          printf 'name = "up-spec-lean4"\n' >"$pack_tmp/src/lakefile.toml"
+          printf '{}\n' >"$pack_tmp/src/lake-manifest.json"
+          printf 'stub\n' >"$pack_tmp/src/.lake/build/lib/lean/UPProtocol.olean"
+          UP_SPEC_REV="0123456789abcdef0123456789abcdef01234567" \
+            scripts/pack-lean-spec.sh --no-build \
+            "$pack_tmp/src" "$pack_tmp/out/up-spec-lean4-0123456789ab.tar.zst"
+          (cd "$pack_tmp/out" && sha256sum -c --strict SHA256SUMS)
+          mkdir -p "$pack_tmp/ext"
+          tar -I 'zstd -d' -xf "$pack_tmp/out/up-spec-lean4-0123456789ab.tar.zst" -C "$pack_tmp/ext"
+          jq -er --arg tc "$pin_tc" \
+            '.schema == "up-verify-harness-spec-pin-v2"
+            and .commit == "0123456789abcdef0123456789abcdef01234567"
+            and .lean_toolchain == $tc' \
+            "$pack_tmp/ext/SPEC_PIN.json" >/dev/null
 
           cargo +1.88.0 check --manifest-path up-cli/Cargo.toml --locked --all-targets
           cargo +1.100.1 fetch --locked --manifest-path up-cli/Cargo.toml
@@ -97,8 +154,6 @@ jobs:
             cargo +1.100.1 build --release --locked --manifest-path up-cli/Cargo.toml
           up-cli/target/release/up --help >/dev/null
 
-          s="$(mktemp)"
-          trap 'rm -f "$s"' EXIT
           strings up-cli/target/release/up >"$s"
           allowed_orgs='eclipse-uprotocol|eclipse-score|example-org'
           allowed_orgs+='|rust-lang|rust-lang-nursery|rustsec|leanprover'
@@ -172,10 +227,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd UpLeanCheck && lake --no-cache build up-lean-check)
+          (
+            cd UpLeanCheck
+            env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+              -u LAKE_OVERRIDE_LEAN -u LEAN \
+              LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+              LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+              lake --no-cache build up-lean-check
+          )
           ulc_bin="${PWD}/UpLeanCheck/.lake/build/bin/up-lean-check"
           "$ulc_bin" --version
-          UP_LEAN_CHECK="$ulc_bin" ./UpLeanCheck/tests/run_negative_controls.sh "$ulc_bin"
+          ./UpLeanCheck/tests/run_negative_controls.sh "$ulc_bin"
 
       - name: Record mandatory disclosures
         if: always()

@@ -94,20 +94,47 @@ CARGO_BIN="${CARGO_HOME:-${HOME}/.cargo}/bin"
 UP_DATA="${XDG_DATA}/up"
 
 LEAN_TC="leanprover/lean4:v4.36.0"
-SPEC_PIN="${HARNESS_DIR}/registry/SPEC_PIN.json"
+MISE_MIN_VER=2026.12.18
+NANODA_MIN_VER=0.4.31
+SPEC_COMMIT=""
+SPEC_SHA12=""
+SPEC_PIN_MISSING=0
+if [ -n "${UP_SPEC_PIN:-}" ]; then
+  SPEC_PIN="${UP_SPEC_PIN}"
+  if [ ! -f "${SPEC_PIN}" ]; then
+    SPEC_PIN_MISSING=1
+  fi
+elif [ -n "${REPO_DIR:-}" ] && [ -f "${REPO_DIR}/proofs/SPEC_PIN.json" ]; then
+  SPEC_PIN="${REPO_DIR}/proofs/SPEC_PIN.json"
+else
+  SPEC_PIN="${HARNESS_DIR}/registry/SPEC_PIN.json"
+fi
 if [ -f "${SPEC_PIN}" ] && command -v jq >/dev/null 2>&1; then
   pin_tc="$(jq -r '.lean_toolchain // empty' "${SPEC_PIN}" 2>/dev/null)" || pin_tc=""
   if [ -n "${pin_tc}" ]; then
     LEAN_TC="${pin_tc}"
   fi
+  pin_commit="$(
+    jq -r '(.commit // .spec_pin.commit) // empty' "${SPEC_PIN}" 2>/dev/null |
+      tr 'A-F' 'a-f' || true
+  )"
+  if [ -n "${pin_commit}" ]; then
+    SPEC_COMMIT="${pin_commit}"
+    SPEC_SHA12="$(printf '%.12s' "${SPEC_COMMIT}")"
+  fi
 fi
 LEAN_VER="${LEAN_TC##*:}"
 LEAN_KEY="$(printf '%s' "${LEAN_TC}" | sed 's|/|--|g; s|:|---|g')"
 LEAN_BIN="${ELAN_HOME:-${HOME}/.elan}/toolchains/${LEAN_KEY}/bin"
-KANI_BIN="${KANI_HOME:-${HOME}/.kani}/kani-0.69.0/bin"
+KANI_DIR="${KANI_HOME:-${HOME}/.kani}/kani-0.69.0"
+KANI_BIN="${KANI_DIR}/bin"
 
 ORIG_PATH="${PATH:-}"
-PATH="${UP_DATA}/bin:${LOCAL_BIN}:${UP_DATA}/toolchains/up/bin:${CARGO_BIN}:${LEAN_BIN}:${KANI_BIN}:${PATH}"
+doc_path="${UP_DATA}/bin:${UP_DATA}/toolchains/up/bin:${UP_DATA}/toolchains/nanoda"
+doc_path="${doc_path}:${UP_DATA}/toolchains/up-lean-check:${UP_DATA}/toolchains/aeneas"
+doc_path="${doc_path}:${UP_DATA}/toolchains/mise/bin:${CARGO_BIN}:${LEAN_BIN}:${KANI_BIN}"
+doc_path="${doc_path}:${LOCAL_BIN}"
+PATH="${doc_path}:${PATH}"
 export PATH
 
 ok() {
@@ -250,14 +277,31 @@ check_rust() {
 
 up_bin_dir="${UP_DATA}/bin"
 up_bin_real="$(readlink -f -- "${up_bin_dir}" 2>/dev/null || printf '%s' "${up_bin_dir}")"
+elan_bin_dir="${ELAN_HOME:-${HOME}/.elan}/bin"
 case ":${ORIG_PATH}:" in
   *":${up_bin_dir}:"* | *":${up_bin_real}:"*)
-    ok "PATH" "${up_bin_dir}"
+    pre_up="${ORIG_PATH%%"${up_bin_dir}"*}"
+    if [ "${pre_up}" = "${ORIG_PATH}" ]; then
+      pre_up="${ORIG_PATH%%"${up_bin_real}"*}"
+    fi
+    case ":${pre_up}:" in
+      *":${LOCAL_BIN}:"* | *":${elan_bin_dir}:"*)
+        miss "PATH" "${LOCAL_BIN} or ${elan_bin_dir} precedes ${up_bin_dir}" 0 \
+          "export PATH=\"${up_bin_dir}:\$PATH\""
+        ;;
+      *)
+        ok "PATH" "${up_bin_dir}"
+        ;;
+    esac
     ;;
   *)
     miss "PATH" "${up_bin_dir} not on PATH" 0 "export PATH=\"${up_bin_dir}:\$PATH\""
     ;;
 esac
+
+if [ "${SPEC_PIN_MISSING}" -eq 1 ]; then
+  miss "UP_SPEC_PIN" "file not found: ${SPEC_PIN}" 1 "unset UP_SPEC_PIN or fix path"
+fi
 
 check_rust 1.100.1 1 0 c:rustfmt c:clippy c:llvm-tools c:rust-src \
   "${MUSL}" i686-unknown-linux-gnu powerpc-unknown-linux-gnu
@@ -296,7 +340,22 @@ pool_cfg="${UP_POOL_CONFIG:-${XDG_CONFIG}/up/pool.toml}"
 check_opt_toml "pool.toml" "${pool_cfg}" pool \
   "mkdir -p ${pool_cfg%/*} && cp ${HARNESS_DIR}/config/pool.example.toml ${pool_cfg}"
 
-for bin in mise just shellcheck taplo cargo-nextest cargo-hack cargo-deny cargo-machete; do
+if found="$(command -v mise 2>/dev/null)" && [ -f "${found}" ] && [ -x "${found}" ]; then
+  mise_v="$(
+    "${found}" --version 2>/dev/null |
+      grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' |
+      head -n 1 || true
+  )"
+  min_v="$(printf '%s\n%s\n' "${MISE_MIN_VER}" "${mise_v}" | sort -V | head -n 1)"
+  if [ -n "${mise_v}" ] && [ "${min_v}" = "${MISE_MIN_VER}" ]; then
+    ok "mise" "${found} (v${mise_v})"
+  else
+    miss "mise" "${found} (v${mise_v:-unknown} < ${MISE_MIN_VER})" 1 "${BOOT} --tier 1"
+  fi
+else
+  miss "mise" "not found" 1 "${BOOT} --tier 1"
+fi
+for bin in just shellcheck taplo cargo-nextest cargo-hack cargo-deny cargo-machete; do
   chk "${bin}" 1 "${BOOT} --tier 1"
 done
 
@@ -305,9 +364,25 @@ if [ -x "${LEAN_BIN}/lean" ] && [ -x "${LEAN_BIN}/lake" ]; then
 else
   miss "lean ${LEAN_VER}" "missing ${LEAN_BIN}/{lean,lake}" "${FULL}" "${BOOT} --tier 2"
 fi
-for bin in leanexport up-lean-check charon aeneas nanoda_bin; do
+for bin in leanexport up-lean-check charon charon-driver aeneas; do
   chk "${bin}" "${FULL}" "${BOOT} --tier 2"
 done
+if found="$(command -v nanoda_bin 2>/dev/null)" && [ -f "${found}" ] && [ -x "${found}" ]; then
+  nanoda_v="$(
+    "${found}" --help 2>/dev/null |
+      sed -n '1s/^nanoda_bin \([0-9][0-9.]*\).*/\1/p' || true
+  )"
+  min_v="$(printf '%s\n%s\n' "${NANODA_MIN_VER}" "${nanoda_v}" | sort -V | head -n 1)"
+  if [ -n "${nanoda_v}" ] && [ "${min_v}" = "${NANODA_MIN_VER}" ]; then
+    ok "nanoda_bin" "${found} (v${nanoda_v})"
+  else
+    miss "nanoda_bin" \
+      "${found} (v${nanoda_v:-unknown} < ${NANODA_MIN_VER}; lacks stack_size_bytes)" \
+      "${FULL}" "${BOOT} --tier 2"
+  fi
+else
+  miss "nanoda_bin" "not found" "${FULL}" "${BOOT} --tier 2"
+fi
 
 pkgs_dir="${UP_LAKE_PACKAGES_DIR:-${UP_DATA}/lean-packages-${LEAN_VER}}"
 if [ -d "${pkgs_dir}/mathlib" ]; then
@@ -319,12 +394,63 @@ fi
 spec_dir="${UP_SPEC_DIR:-${UP_DATA}/current/spec}"
 if [ -f "${spec_dir}/.lake/build/lib/lean/UPProtocol.olean" ] ||
   [ -f "${spec_dir}/.lake/build/lib/lean/UPProtocol/Spec/Prelude.olean" ]; then
-  ok "spec-cache" "${spec_dir}"
+  if [ -n "${SPEC_COMMIT}" ]; then
+    cache_commit=""
+    if [ -f "${spec_dir}/SPEC_PIN.json" ] && command -v jq >/dev/null 2>&1; then
+      cache_commit="$(
+        jq -r '(.commit // .spec_pin.commit) // empty' "${spec_dir}/SPEC_PIN.json" 2>/dev/null |
+          tr 'A-F' 'a-f' || true
+      )"
+    fi
+    spec_real="$(readlink -f -- "${spec_dir}" 2>/dev/null || printf '%s' "${spec_dir}")"
+    spec_base="${spec_real##*/}"
+    if [ -n "${cache_commit}" ]; then
+      if [ "${cache_commit}" = "${SPEC_COMMIT}" ] || [ "${cache_commit}" = "${SPEC_SHA12}" ]; then
+        ok "spec-cache" "${spec_dir} (${SPEC_SHA12})"
+      else
+        miss "spec-cache" \
+          "commit mismatch (${cache_commit} != ${SPEC_COMMIT} in ${spec_dir})" \
+          "${FULL}" "${BOOT} --tier 2"
+      fi
+    elif [ "${spec_base}" = "spec-${SPEC_SHA12}" ] || [ "${spec_base}" = "spec-${SPEC_COMMIT}" ]; then
+      ok "spec-cache" "${spec_dir} (${SPEC_SHA12})"
+    else
+      miss "spec-cache" \
+        "commit mismatch (${spec_base} != spec-${SPEC_SHA12}; missing SPEC_PIN.json)" \
+        "${FULL}" "${BOOT} --tier 2"
+    fi
+  else
+    ok "spec-cache" "${spec_dir}"
+  fi
 else
   miss "spec-cache" "missing prebuilt .olean cache (${spec_dir})" "${FULL}" "${BOOT} --tier 2"
 fi
 
 chk kani-driver "${REQ_KANI}" "${BOOT} --with-kani"
+if [ "${REQ_KANI}" -eq 1 ]; then
+  kdir="${KANI_DIR}"
+  if kani_drv="$(command -v kani-driver 2>/dev/null)" && [ -x "${kani_drv}" ]; then
+    kani_real="$(readlink -f -- "${kani_drv}" 2>/dev/null || printf '%s' "${kani_drv}")"
+    kani_cand="${kani_real%/*/*}"
+    if [ -n "${kani_cand}" ] && [ -f "${kani_cand}/rust-toolchain-version" ]; then
+      kdir="${kani_cand}"
+    fi
+  fi
+  if [ -f "${kdir}/rust-toolchain-version" ]; then
+    kani_tc="$(tr -d '[:space:]' <"${kdir}/rust-toolchain-version")"
+    if [ -n "${kani_tc}" ]; then
+      if [ -d "${RUSTUP_DIR}/toolchains/${kani_tc}-${HOST}" ]; then
+        ok "kani toolchain" "${RUSTUP_DIR}/toolchains/${kani_tc}-${HOST}"
+      elif [ -d "${RUSTUP_DIR}/toolchains/${kani_tc}" ]; then
+        ok "kani toolchain" "${RUSTUP_DIR}/toolchains/${kani_tc}"
+      else
+        miss "kani toolchain" \
+          "missing ${kani_tc} in ${RUSTUP_DIR}/toolchains" \
+          "${REQ_KANI}" "${BOOT} --with-kani"
+      fi
+    fi
+  fi
+fi
 for qbin in qemu-system-arm qemu-system-riscv32 qemu-system-aarch64; do
   chk "${qbin}" "${FULL}" "install ${qbin}"
 done

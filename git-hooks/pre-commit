@@ -4,15 +4,15 @@ set -eu
 
 xdg_data="${XDG_DATA_HOME:-${HOME:+$HOME/.local/share}}"
 local_bin="${XDG_BIN_HOME:-${HOME:+$HOME/.local/bin}}"
-if up_bin="$(command -v up 2>/dev/null)" && [ -f "$up_bin" ] && [ -x "$up_bin" ]; then
-  :
-elif [ -n "$xdg_data" ] && [ -f "$xdg_data/up/bin/up" ] && [ -x "$xdg_data/up/bin/up" ]; then
+if [ -n "$xdg_data" ] && [ -f "$xdg_data/up/bin/up" ] && [ -x "$xdg_data/up/bin/up" ]; then
   up_bin="$xdg_data/up/bin/up"
-elif [ -n "$local_bin" ] && [ -f "$local_bin/up" ] && [ -x "$local_bin/up" ]; then
-  up_bin="$local_bin/up"
 elif [ -n "$xdg_data" ] && [ -f "$xdg_data/up/toolchains/up/bin/up" ] &&
   [ -x "$xdg_data/up/toolchains/up/bin/up" ]; then
   up_bin="$xdg_data/up/toolchains/up/bin/up"
+elif up_bin="$(command -v up 2>/dev/null)" && [ -f "$up_bin" ] && [ -x "$up_bin" ]; then
+  :
+elif [ -n "$local_bin" ] && [ -f "$local_bin/up" ] && [ -x "$local_bin/up" ]; then
+  up_bin="$local_bin/up"
 else
   printf '%s\n' \
     "git-hook (pre-commit): 'up' CLI not found on PATH or in local bin directories." \

@@ -10,6 +10,9 @@ RUST_CHARON=nightly-2026-11-25
 KANI_VER=0.69.0
 UP_VER=v2.0.0
 MISE_MIN_VER=2026.12.18
+NANODA_MIN_VER=0.4.31
+NANODA_REPO="https://github.com/ammkrn/nanoda_lib"
+NANODA_REV="8de7e0c4ed3052745a7f8725164efd9e76d84c56"
 AENEAS_UPSTREAM_BASE="https://github.com/AeneasVerif/aeneas/releases/download/nightly-2026.12.21-6aaefc2"
 DEFAULT_RELEASE_BASE="https://github.com/eclipse-uprotocol/up-verify-harness/releases/download/${UP_VER}"
 
@@ -19,6 +22,7 @@ WITH_KANI=0
 DRY_RUN=0
 SKIP_TIER0=0
 SKIP_TIER1=0
+ONLY_NANODA=0
 SET_DEFAULTS=0
 LINK_LOCAL_BIN=0
 TMP_DIR=""
@@ -58,13 +62,14 @@ die() {
 usage() {
   cat <<EOF
 Usage: bootstrap.sh [--tier 0|1|2|3|all] [--mirror|--offline-mirror DIR]
-                    [--with-kani] [--skip-tier0] [--skip-tier1]
+                    [--with-kani] [--skip-tier0] [--skip-tier1] [--only-nanoda]
                     [--set-defaults] [--link-local-bin]
                     [--harness-dir DIR] [--dry-run] [-h|--help]
 Tiers (default: 1): 0=configs+Rust+up  1=+mise/CLI tools  2|all=+Lean/Aeneas/spec  3=+Kani (${KANI_VER})
 Options: --mirror/--offline-mirror DIR (strict offline), --with-kani, --skip-tier0, --skip-tier1,
-  --set-defaults (overwrite rustup/elan defaults), --link-local-bin (also link shims to ~/.local/bin),
-  --harness-dir DIR (default: ${HARNESS_DIR}), --dry-run (validate without writing \$HOME).
+  --only-nanoda (install/expose nanoda_bin >= ${NANODA_MIN_VER} only), --set-defaults (rustup/elan defaults),
+  --link-local-bin (also link shims to ~/.local/bin), --harness-dir DIR (default: ${HARNESS_DIR}),
+  --dry-run (validate without writing \$HOME).
 Env: UP_RELEASE_BASE, UP_SPEC_RELEASE_BASE, UP_SPEC_PIN, UP_SPEC_DIR, UP_LAKE_PACKAGES_DIR.
 EOF
 }
@@ -110,6 +115,9 @@ while [ "$#" -gt 0 ]; do
     --skip-tier1)
       SKIP_TIER1=1
       ;;
+    --only-nanoda)
+      ONLY_NANODA=1
+      ;;
     --set-defaults)
       SET_DEFAULTS=1
       ;;
@@ -153,6 +161,14 @@ case "${TIER}" in
     die "bad --tier: ${TIER}" 2
     ;;
 esac
+
+if [ "${ONLY_NANODA}" -eq 1 ]; then
+  SKIP_TIER0=1
+  SKIP_TIER1=1
+  NEED_TIER1=0
+  NEED_TIER2=0
+  WITH_KANI=0
+fi
 
 [ -d "${HARNESS_DIR}" ] || die "harness dir not found: ${HARNESS_DIR}" 2
 HARNESS_DIR="$(readlink -f -- "${HARNESS_DIR}")"
@@ -204,13 +220,14 @@ else
 fi
 
 SPEC_PIN=""
+SPEC_COMMIT=""
 SPEC_SHA12=""
 LEAN_TC=""
 LEAN_VER=""
 LEAN_KEY=""
 SPEC_UPSTREAM_BASE=""
 SPEC_RELEASE_BASE=""
-if [ "${NEED_TIER2}" -eq 1 ]; then
+if [ "${NEED_TIER2}" -eq 1 ] || [ "${ONLY_NANODA}" -eq 1 ]; then
   if [ -n "${UP_SPEC_PIN:-}" ]; then
     SPEC_PIN="${UP_SPEC_PIN}"
   elif [ -n "${REPO_DIR:-}" ] && [ -f "${REPO_DIR}/proofs/SPEC_PIN.json" ]; then
@@ -218,42 +235,45 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
   else
     SPEC_PIN="${HARNESS_DIR}/registry/SPEC_PIN.json"
   fi
-  [ -f "${SPEC_PIN}" ] || die "missing ${SPEC_PIN}" 1
-  pin_info="$(jq -er '[(.commit[0:12] | select(type == "string" and test("^[0-9a-fA-F]{12}$"))),
-    (.lean_toolchain // "leanprover/lean4:v4.36.0"),
-    (.repo // "https://github.com/eclipse-uprotocol/up-spec-lean4"),
-    (.tag // "")] | @tsv' "${SPEC_PIN}")" || die "invalid SPEC_PIN.json: ${SPEC_PIN}" 1
-  IFS="$(printf '\t')" read -r SPEC_SHA12 LEAN_TC SPEC_REPO SPEC_TAG <<EOF
+  if [ "${NEED_TIER2}" -eq 1 ] || [ -f "${SPEC_PIN}" ]; then
+    [ -f "${SPEC_PIN}" ] || die "missing ${SPEC_PIN}" 1
+    pin_info="$(jq -er '[(.commit | select(type == "string" and test("^[0-9a-fA-F]{40}$"))),
+      (.lean_toolchain // "leanprover/lean4:v4.36.0"),
+      (.repo // "https://github.com/eclipse-uprotocol/up-spec-lean4"),
+      (.tag // "")] | @tsv' "${SPEC_PIN}")" || die "invalid SPEC_PIN.json: ${SPEC_PIN}" 1
+    IFS="$(printf '\t')" read -r SPEC_COMMIT LEAN_TC SPEC_REPO SPEC_TAG <<EOF
 ${pin_info}
 EOF
-  SPEC_REPO="${SPEC_REPO%/}"
-  SPEC_REPO="${SPEC_REPO%.git}"
-  case "${SPEC_REPO}" in
-    https://*/*)
-      ;;
-    *)
-      die "invalid SPEC_PIN.json repo: ${SPEC_REPO}" 1
-      ;;
-  esac
-  if [ -n "${SPEC_TAG}" ]; then
-    SPEC_UPSTREAM_BASE="${SPEC_REPO}/releases/download/${SPEC_TAG}"
-  fi
-  if [ -n "${UP_SPEC_RELEASE_BASE}" ]; then
-    SPEC_RELEASE_BASE="${UP_SPEC_RELEASE_BASE}"
-  elif [ -n "${SPEC_TAG}" ]; then
-    case "${UP_RELEASE_BASE}" in
-      https://github.com/*/up-verify-harness/releases/download/*)
-        spec_org="${UP_RELEASE_BASE#https://github.com/}"
-        spec_org="${spec_org%%/up-verify-harness/releases/download/*}"
-        SPEC_RELEASE_BASE="https://github.com/${spec_org}/up-spec-lean4/releases/download/${SPEC_TAG}"
+    SPEC_SHA12="$(printf '%.12s' "${SPEC_COMMIT}")"
+    SPEC_REPO="${SPEC_REPO%/}"
+    SPEC_REPO="${SPEC_REPO%.git}"
+    case "${SPEC_REPO}" in
+      https://*/*)
         ;;
       *)
-        SPEC_RELEASE_BASE="${SPEC_UPSTREAM_BASE}"
+        die "invalid SPEC_PIN.json repo: ${SPEC_REPO}" 1
         ;;
     esac
+    if [ -n "${SPEC_TAG}" ]; then
+      SPEC_UPSTREAM_BASE="${SPEC_REPO}/releases/download/${SPEC_TAG}"
+    fi
+    if [ -n "${UP_SPEC_RELEASE_BASE}" ]; then
+      SPEC_RELEASE_BASE="${UP_SPEC_RELEASE_BASE}"
+    elif [ -n "${SPEC_TAG}" ]; then
+      case "${UP_RELEASE_BASE}" in
+        https://github.com/*/up-verify-harness/releases/download/*)
+          spec_org="${UP_RELEASE_BASE#https://github.com/}"
+          spec_org="${spec_org%%/up-verify-harness/releases/download/*}"
+          SPEC_RELEASE_BASE="https://github.com/${spec_org}/up-spec-lean4/releases/download/${SPEC_TAG}"
+          ;;
+        *)
+          SPEC_RELEASE_BASE="${SPEC_UPSTREAM_BASE}"
+          ;;
+      esac
+    fi
+    LEAN_VER="${LEAN_TC##*:}"
+    LEAN_KEY="$(printf '%s' "${LEAN_TC}" | sed 's|/|--|g; s|:|---|g')"
   fi
-  LEAN_VER="${LEAN_TC##*:}"
-  LEAN_KEY="$(printf '%s' "${LEAN_TC}" | sed 's|/|--|g; s|:|---|g')"
 fi
 
 XDG_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}"
@@ -265,6 +285,11 @@ ELAN_DIR="${ELAN_HOME:-${HOME}/.elan}"
 UP_DATA="${XDG_DATA}/up"
 
 if [ "${DRY_RUN}" -eq 1 ]; then
+  if [ "${ONLY_NANODA}" -eq 1 ]; then
+    printf '[DRY-RUN] only-nanoda: arch=%s (%s) mirror=%s harness=%s min_ver=%s\n' \
+      "${TRIPLE}" "${MUSL}" "${MIRROR:-none}" "${HARNESS_DIR}" "${NANODA_MIN_VER}"
+    exit 0
+  fi
   printf '[DRY-RUN] tier=%s arch=%s (%s) mirror=%s harness=%s release_base=%s\n' \
     "${TIER}" "${TRIPLE}" "${MUSL}" "${MIRROR:-none}" "${HARNESS_DIR}" "${UP_RELEASE_BASE}"
   if [ "${SKIP_TIER0}" -eq 0 ]; then
@@ -292,7 +317,10 @@ if [ "${DRY_RUN}" -eq 1 ]; then
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/up-bootstrap.XXXXXXXX")"
-export PATH="${UP_DATA}/bin:${LOCAL_BIN}:${UP_DATA}/toolchains/up/bin:${CARGO_DIR}/bin:${ELAN_DIR}/bin:${PATH}"
+up_path="${UP_DATA}/bin:${UP_DATA}/toolchains/up/bin:${UP_DATA}/toolchains/nanoda"
+up_path="${up_path}:${UP_DATA}/toolchains/up-lean-check:${UP_DATA}/toolchains/aeneas"
+up_path="${up_path}:${UP_DATA}/toolchains/mise/bin:${CARGO_DIR}/bin:${ELAN_DIR}/bin"
+export PATH="${up_path}:${LOCAL_BIN}:${PATH}"
 UP_DATA_REAL="${UP_DATA}"
 
 expose() {
@@ -475,6 +503,36 @@ unpack_atomic() {
   stage_commit "$1" "${4:-1}"
 }
 
+scrub_lean_ro_dir() {
+  slr_dir="$1"
+  [ -d "${slr_dir}" ] || return 0
+  chmod -R u+w -- "${slr_dir}"
+  find "${slr_dir}" -name '.git' -prune -exec rm -rf -- {} +
+  find "${slr_dir}" -type l -exec rm -f -- {} +
+  find "${slr_dir}" -type f \
+    \( -name '*.setup.json' -o -name '*.ir.setup.json' -o -name 'build.barrel.trace' \
+    -o -name '*.c.o.export' -o -name '*.c.o.export.hash' -o -name '*.c.o.export.trace' \) \
+    -exec rm -f -- {} +
+  find "${slr_dir}" -type f -name '*.trace' -exec sh -eu -c '
+    for trace_file do
+      first=""
+      if IFS= read -r first <"${trace_file}" || [ -n "${first}" ]; then
+        case "${first}" in
+          "{"*)
+            jq -c '\''
+              if type == "object" and has("depHash") then
+                {depHash, inputs: [], log: [], outputs, schemaVersion, synthetic: true}
+                | with_entries(select(.value != null))
+              else . end
+            '\'' "${trace_file}" >"${trace_file}.tmp"
+            mv -- "${trace_file}.tmp" "${trace_file}"
+            ;;
+        esac
+      fi
+    done
+  ' _ {} +
+}
+
 unpack_aeneas() {
   stage_init "$1"
   extract_arc "$2" "${STAGE}"
@@ -484,15 +542,182 @@ unpack_aeneas() {
   done
   rm -rf -- "${STAGE}/backends/coq" "${STAGE}/backends/fstar" "${STAGE}/backends/hol4"
   find "${STAGE}" -type f -name '*.tar.gz' -exec rm -f -- {} +
+  scrub_lean_ro_dir "${STAGE}/backends/lean"
   chmod -R a+rX -- "${STAGE}"
   chmod 0755 -- "${STAGE}/aeneas" "${STAGE}/charon" "${STAGE}/charon-driver"
   stage_commit "$1" 1
 }
 
+ver_ge() {
+  [ -n "$1" ] &&
+    [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]
+}
+
+nanoda_ver() {
+  [ -x "$1" ] || return 1
+  "$1" --help 2>/dev/null | sed -n '1s/^nanoda_bin \([0-9][0-9.]*\).*/\1/p'
+}
+
+nanoda_ok() {
+  no_v="$(nanoda_ver "$1" || true)"
+  ver_ge "${no_v}" "${NANODA_MIN_VER}"
+}
+
+resolve_lean_jobs() {
+  rlj="${LEAN_NUM_THREADS:-$(nproc 2>/dev/null || printf 2)}"
+  case "${rlj}" in
+    '' | *[!0-9]* | 0)
+      rlj=2
+      ;;
+  esac
+  if [ "${rlj}" -gt 6 ]; then
+    rlj=6
+  fi
+  printf '%s' "${rlj}"
+}
+
+ensure_nanoda() {
+  nanoda_dir="${UP_DATA}/toolchains/nanoda"
+  nanoda=""
+  if nanoda_ok "${nanoda_dir}/nanoda_bin"; then
+    nanoda="${nanoda_dir}/nanoda_bin"
+  elif [ -n "${lean_bin:-}" ] && nanoda_ok "${lean_bin}/nanoda_bin"; then
+    nanoda="${lean_bin}/nanoda_bin"
+  elif [ -d "${ELAN_DIR}/toolchains" ]; then
+    find "${ELAN_DIR}/toolchains" -maxdepth 3 -path '*/bin/nanoda_bin' \
+      2>/dev/null | sort -Vr >"${TMP_DIR}/nanoda-cands" || true
+    while IFS= read -r cand; do
+      if [ -n "${cand}" ] && nanoda_ok "${cand}"; then
+        nanoda="${cand}"
+        break
+      fi
+    done <"${TMP_DIR}/nanoda-cands"
+  fi
+  if [ -z "${nanoda}" ]; then
+    if fetch_any \
+      "nanoda-v${NANODA_MIN_VER}-${MUSL}.tar.zst" \
+      "nanoda-${MUSL}.tar.zst" \
+      "nanoda-${TRIPLE}.tar.zst" \
+      "nanoda-${TRIPLE}.tar.gz"; then
+      unpack_atomic "${nanoda_dir}" nanoda_bin "${ARC}" 1
+      nanoda="${nanoda_dir}/nanoda_bin"
+    elif [ -n "${MIRROR}" ]; then
+      die "missing nanoda-v${NANODA_MIN_VER}-${MUSL}.tar.zst in mirror: ${MIRROR}" 1
+    else
+      nanoda_root="${TMP_DIR}/nanoda-root"
+      rm_rw "${nanoda_root}"
+      if [ -d "${RUSTUP_DIR}/toolchains/${RUST_ED2024}-${TRIPLE}" ]; then
+        cargo "+${RUST_ED2024}" install --locked --git "${NANODA_REPO}" \
+          --rev "${NANODA_REV}" --root "${nanoda_root}" --bin nanoda_bin
+      elif command -v cargo >/dev/null 2>&1; then
+        cargo install --locked --git "${NANODA_REPO}" \
+          --rev "${NANODA_REV}" --root "${nanoda_root}" --bin nanoda_bin
+      else
+        die "cargo required to build nanoda_bin ${NANODA_MIN_VER}" 1
+      fi
+      stage_init "${nanoda_dir}"
+      mkdir -p -- "${STAGE}"
+      install -m 0755 -- "${nanoda_root}/bin/nanoda_bin" "${STAGE}/nanoda_bin"
+      stage_commit "${nanoda_dir}" 1
+      nanoda="${nanoda_dir}/nanoda_bin"
+    fi
+  fi
+  nanoda_ok "${nanoda}" ||
+    die "installed nanoda_bin is older than ${NANODA_MIN_VER}: ${nanoda}" 1
+  expose "${nanoda}" nanoda_bin
+}
+
+hydrate_lean_packages() {
+  hlp_dest="$1"
+  hlp_src="$2"
+  [ -f "${hlp_src}/lake-manifest.json" ] ||
+    die "missing ${hlp_src}/lake-manifest.json for online lean-packages hydration" 1
+  hlp_work="${TMP_DIR}/lean-pkgs"
+  rm_rw "${hlp_work}"
+  mkdir -p -- "${hlp_work}"
+  for item in lean-toolchain lakefile.toml lakefile.lean lake-manifest.json; do
+    if [ -f "${hlp_src}/${item}" ]; then
+      cp -- "${hlp_src}/${item}" "${hlp_work}/${item}"
+    fi
+  done
+  chmod -R u+w -- "${hlp_work}"
+  hlp_mods="${TMP_DIR}/mathlib-mods.txt"
+  hlp_re='^[[:space:]]*(public[[:space:]]+|meta[[:space:]]+)*'
+  hlp_re="${hlp_re}import[[:space:]]+(all[[:space:]]+)?"
+  hlp_mod_re='(Mathlib|Batteries)(\.[A-Za-z0-9_]+)*'
+  find "${hlp_src}" -path '*/.lake' -prune -o -type f -name '*.lean' -exec \
+    grep -hE "${hlp_re}${hlp_mod_re}" {} + 2>/dev/null |
+    sed -nE "s/${hlp_re}(${hlp_mod_re}).*/\\3/p" |
+    LC_ALL=C sort -u >"${hlp_mods}" || true
+  set --
+  while IFS= read -r mod; do
+    if [ -n "${mod}" ]; then
+      set -- "$@" "${mod}"
+    fi
+  done <"${hlp_mods}"
+  printf 'bootstrap.sh: hydrating lean-packages (%s) via lake exe cache get...\n' "${LEAN_VER}" >&2
+  (
+    cd "${hlp_work}" &&
+      env -u LAKE_NO_CACHE -u LAKE_ARTIFACT_CACHE -u LAKE_RESTORE_ARTIFACTS \
+        -u LAKE_CACHE_DIR -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR \
+        -u LEAN_SYSROOT -u LAKE_OVERRIDE_LEAN -u LEAN \
+        ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+        "${lean_bin}/lake" exe cache get "$@"
+  )
+  [ -d "${hlp_work}/.lake/packages/mathlib" ] ||
+    die "lake exe cache get did not populate mathlib" 1
+  stage_init "${hlp_dest}"
+  mkdir -p -- "${STAGE}"
+  for pkg in "${hlp_work}/.lake/packages"/*; do
+    [ -d "${pkg}" ] || continue
+    cp -a -- "${pkg}" "${STAGE}/${pkg##*/}"
+  done
+  scrub_lean_ro_dir "${STAGE}"
+  stage_commit "${hlp_dest}" 1
+}
+
+build_spec_from_source() {
+  bsf_dest="$1"
+  bsf_work="${TMP_DIR}/spec-src"
+  rm_rw "${bsf_work}"
+  mkdir -p -- "${bsf_work}"
+  printf 'bootstrap.sh: building up-spec-lean4@%s from source...\n' "${SPEC_SHA12}" >&2
+  git -C "${bsf_work}" init -q
+  git -C "${bsf_work}" fetch --depth 1 "${SPEC_REPO}.git" "${SPEC_COMMIT}"
+  git -C "${bsf_work}" checkout --quiet --detach FETCH_HEAD
+  lean_jobs="$(resolve_lean_jobs)"
+  env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+    -u LAKE_OVERRIDE_LEAN -u LEAN \
+    LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+    LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+    LEAN_NUM_THREADS="${lean_jobs}" \
+    "${lean_bin}/lake" --dir "${bsf_work}" --no-cache --wfail build \
+    UPProtocol UPProtocol.Proof.Platform.AeneasBridge
+  if [ ! -f "${bsf_work}/.lake/build/lib/lean/UPProtocol/Spec/Prelude.olean" ] &&
+    [ ! -f "${bsf_work}/.lake/build/lib/lean/UPProtocol.olean" ]; then
+    die "up-spec-lean4 build did not produce UPProtocol .olean files" 1
+  fi
+  stage_init "${bsf_dest}"
+  mkdir -p -- "${STAGE}"
+  for item in lean-toolchain lakefile.toml lakefile.lean lake-manifest.json \
+    UPProtocol UPProtocol.lean bin LICENSE NOTICE .lake/build; do
+    if [ -e "${bsf_work}/${item}" ]; then
+      mkdir -p -- "${STAGE}/$(dirname -- "${item}")"
+      cp -a -- "${bsf_work}/${item}" "${STAGE}/${item}"
+    fi
+  done
+  jq -n --arg c "${SPEC_COMMIT}" --arg t "${SPEC_TAG}" --arg tc "${LEAN_TC}" \
+    '{schema: "up-verify-harness-spec-pin-v2", commit: $c, tag: $t, lean_toolchain: $tc}' \
+    >"${STAGE}/SPEC_PIN.json"
+  chmod 0644 -- "${STAGE}/SPEC_PIN.json"
+  scrub_lean_ro_dir "${STAGE}"
+  stage_commit "${bsf_dest}" 1
+}
+
 mise_ok() {
-  mo_v="$(mise --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-  [ -n "${mo_v}" ] &&
-    [ "$(printf '%s\n%s\n' "${MISE_MIN_VER}" "${mo_v}" | sort -V | head -n 1)" = "${MISE_MIN_VER}" ]
+  mo_bin="${1:-mise}"
+  mo_v="$("${mo_bin}" --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  ver_ge "${mo_v}" "${MISE_MIN_VER}"
 }
 
 rust_tc() {
@@ -511,6 +736,17 @@ if [ "${SKIP_TIER0}" -eq 0 ] && [ -n "${MIRROR}" ] &&
     die "missing up-${REL_VER}-${MUSL}.tar.zst / up-${MUSL}.tar.zst in mirror: ${MIRROR}" 1
   fi
   UP_ARC="${ARC}"
+fi
+
+if [ "${ONLY_NANODA}" -eq 1 ]; then
+  mkdir -p -- "${UP_DATA}/bin" "${UP_DATA}/toolchains"
+  UP_DATA_REAL="$(readlink -f -- "${UP_DATA}")"
+  lean_bin=""
+  if [ -n "${LEAN_KEY}" ]; then
+    lean_bin="${ELAN_DIR}/toolchains/${LEAN_KEY}/bin"
+  fi
+  ensure_nanoda
+  exit 0
 fi
 
 mkdir -p -- "${UP_DATA}/bin" "${UP_DATA}/toolchains" "${UP_DATA}/current" \
@@ -613,9 +849,15 @@ if [ "${NEED_TIER1}" -eq 1 ] && [ "${SKIP_TIER1}" -eq 0 ]; then
   if [ ! -f "${HARNESS_DIR}/.mise.toml" ] && [ ! -f "${HARNESS_DIR}/mise.toml" ]; then
     die "missing .mise.toml in ${HARNESS_DIR}" 1
   fi
-  if ! mise_ok; then
+  if mise_ok "${UP_DATA}/toolchains/mise/bin/mise"; then
+    mise_bin="${UP_DATA}/toolchains/mise/bin/mise"
+  elif mise_ok mise; then
+    mise_bin="$(command -v mise)"
+  else
     if [ -n "${MIRROR}" ]; then
-      need_zst "mise-v${MISE_MIN_VER}-linux-${MARCH}-musl.tar.zst"
+      need_zst \
+        "mise-v${MISE_MIN_VER}-linux-${MARCH}-musl.tar.zst" \
+        "mise-v${MISE_MIN_VER}-linux-${MARCH}-musl.tar.gz"
       extract_arc "${ARC}" "${TMP_DIR}/mise"
     else
       mise_url="https://github.com/jdx/mise/releases/download/v${MISE_MIN_VER}/mise-v${MISE_MIN_VER}-linux-${MARCH}-musl.tar.gz"
@@ -625,14 +867,30 @@ if [ "${NEED_TIER1}" -eq 1 ] && [ "${SKIP_TIER1}" -eq 0 ]; then
     mkdir -p -- "${UP_DATA}/toolchains/mise/bin"
     install -m 0755 -- "${TMP_DIR}/mise/mise/bin/mise" "${UP_DATA}/toolchains/mise/bin/mise"
     mise_bin="${UP_DATA}/toolchains/mise/bin/mise"
-  else
-    mise_bin="$(command -v mise)"
   fi
   expose "${mise_bin}" mise
   mise_data="${MISE_DATA_DIR:-${XDG_DATA}/mise}"
-  if [ -n "${MIRROR}" ] && [ ! -d "${mise_data}/installs" ]; then
-    need_zst "mise-installs-${TRIPLE}.tar.zst"
-    extract_arc "${ARC}" "${mise_data}"
+  if [ -n "${MIRROR}" ]; then
+    need_mise_unpack=0
+    pre_mpaths="$(
+      MISE_TRUSTED_CONFIG_PATHS="${HARNESS_DIR}" \
+        "${mise_bin}" -C "${HARNESS_DIR}" bin-paths 2>/dev/null | tr '\n' ':' || true
+    )"
+    pre_mpaths="${pre_mpaths%:}"
+    if [ -z "${pre_mpaths}" ]; then
+      need_mise_unpack=1
+    else
+      for tool in just shellcheck taplo cargo-deny cargo-nextest cargo-hack cargo-machete; do
+        if ! PATH="${pre_mpaths}" command -v "${tool}" >/dev/null 2>&1; then
+          need_mise_unpack=1
+          break
+        fi
+      done
+    fi
+    if [ "${need_mise_unpack}" -eq 1 ]; then
+      need_zst "mise-installs-${TRIPLE}.tar.zst"
+      extract_arc "${ARC}" "${mise_data}"
+    fi
   fi
   mise_lock=""
   if [ -f "${HARNESS_DIR}/mise.lock" ] || [ -f "${HARNESS_DIR}/.mise.lock" ]; then
@@ -676,19 +934,12 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
   fi
   export ELAN_AUTO_INSTALL=0
   lean_bin="${ELAN_DIR}/toolchains/${LEAN_KEY}/bin"
+  export PATH="${UP_DATA}/bin:${UP_DATA}/toolchains/nanoda:${lean_bin}:${PATH}"
   for bin in lean lake leanexport; do
     expose "${lean_bin}/${bin}" "${bin}"
   done
 
-  nanoda="${lean_bin}/nanoda_bin"
-  if [ ! -x "${nanoda}" ]; then
-    nanoda="${UP_DATA}/toolchains/nanoda/nanoda_bin"
-    if [ ! -x "${nanoda}" ]; then
-      need_zst "nanoda-${TRIPLE}.tar.zst" "nanoda-${TRIPLE}.tar.gz"
-      unpack_atomic "${UP_DATA}/toolchains/nanoda" nanoda_bin "${ARC}" 1
-    fi
-  fi
-  expose "${nanoda}" nanoda_bin
+  ensure_nanoda
 
   ulc_dir="${UP_DATA}/toolchains/up-lean-check"
   if ulc_needs_install; then
@@ -711,15 +962,7 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
       done
       chmod -R u+w -- "${ulc_src}"
       printf '%s\n' "${LEAN_TC}" >"${ulc_src}/lean-toolchain"
-      lean_jobs="${LEAN_NUM_THREADS:-$(nproc 2>/dev/null || printf 2)}"
-      case "${lean_jobs}" in
-        '' | *[!0-9]* | 0)
-          lean_jobs=2
-          ;;
-      esac
-      if [ "${lean_jobs}" -gt 6 ]; then
-        lean_jobs=6
-      fi
+      lean_jobs="$(resolve_lean_jobs)"
       printf 'bootstrap.sh: building up-lean-check from source (%s)...\n' "${LEAN_TC}" >&2
       env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
         -u LAKE_OVERRIDE_LEAN -u LEAN \
@@ -758,11 +1001,17 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
 
   pkgs_dest="${UP_LAKE_PACKAGES_DIR:-${UP_DATA}/lean-packages-${LEAN_VER}}"
   if [ ! -d "${pkgs_dest}/mathlib" ]; then
-    need_zst \
+    if fetch_any \
       "lean-packages-${LEAN_VER}.tar.zst" \
+      "lean-template-packages-${LEAN_VER}.tar.zst" \
       "lean-template-packages-${LEAN_VER}.tar.gz" \
-      "lean-packages-${LEAN_VER}.tar.gz"
-    unpack_atomic "${pkgs_dest}" mathlib "${ARC}" 1
+      "lean-packages-${LEAN_VER}.tar.gz"; then
+      unpack_atomic "${pkgs_dest}" mathlib "${ARC}" 1
+    elif [ -n "${MIRROR}" ]; then
+      die "archive missing: lean-packages-${LEAN_VER}.tar.zst in mirror: ${MIRROR}" 1
+    else
+      hydrate_lean_packages "${pkgs_dest}" "${aeneas_dir}/backends/lean"
+    fi
   fi
 
   spec_dest="${UP_SPEC_DIR:-${XDG_CACHE}/up/spec-${SPEC_SHA12}}"
@@ -772,13 +1021,18 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
     spec_g="up-spec-lean4-${SPEC_SHA12}.tar.gz"
     if [ -n "${MIRROR}" ]; then
       need_zst "${spec_z}" "${spec_g}"
+      unpack_atomic "${spec_dest}" .lake "${ARC}" 1
+    elif fetch_from "${SPEC_RELEASE_BASE}" dl-spec "${spec_z}" "${spec_g}" ||
+      fetch_from "${SPEC_UPSTREAM_BASE}" dl-spec-up "${spec_z}" "${spec_g}" ||
+      fetch_any "${spec_z}" "${spec_g}"; then
+      unpack_atomic "${spec_dest}" .lake "${ARC}" 1
     else
-      fetch_from "${SPEC_RELEASE_BASE}" dl-spec "${spec_z}" "${spec_g}" ||
-        fetch_from "${SPEC_UPSTREAM_BASE}" dl-spec-up "${spec_z}" "${spec_g}" ||
-        fetch_any "${spec_z}" "${spec_g}" ||
-        die "archive missing: ${spec_z} (pass --mirror DIR or set UP_SPEC_RELEASE_BASE)" 1
+      build_spec_from_source "${spec_dest}"
     fi
-    unpack_atomic "${spec_dest}" .lake "${ARC}" 1
+    if [ ! -f "${spec_dest}/.lake/build/lib/lean/UPProtocol/Spec/Prelude.olean" ] &&
+      [ ! -f "${spec_dest}/.lake/build/lib/lean/UPProtocol.olean" ]; then
+      die "spec store missing compiled UPProtocol .olean files: ${spec_dest}" 1
+    fi
   fi
   ln -sfn -- "${spec_dest}" "${UP_DATA}/current/spec"
 fi
@@ -796,9 +1050,21 @@ if [ "${WITH_KANI}" -eq 1 ]; then
       die "missing kani-${KANI_VER}-${TRIPLE}.tar.zst" 1
     fi
   fi
+  if [ -f "${kdir}/rust-toolchain-version" ]; then
+    kani_tc="$(tr -d '[:space:]' <"${kdir}/rust-toolchain-version")"
+    if [ -n "${kani_tc}" ] && [ ! -d "${RUSTUP_DIR}/toolchains/${kani_tc}-${TRIPLE}" ] &&
+      [ ! -d "${RUSTUP_DIR}/toolchains/${kani_tc}" ]; then
+      if [ -n "${MIRROR}" ]; then
+        need_zst "rust-${kani_tc}-${TRIPLE}.tar.zst"
+        extract_arc "${ARC}" "${RUSTUP_DIR}/toolchains"
+      else
+        rust_tc "${kani_tc}"
+      fi
+    fi
+  fi
   expose "${kdir}/bin/kani-driver" kani-driver
 fi
 
-printf 'bootstrap.sh: complete (tier=%s). Add %s/bin:%s:%s/bin:%s/bin to PATH,\n' \
-  "${TIER}" "${UP_DATA}" "${LOCAL_BIN}" "${CARGO_DIR}" "${ELAN_DIR}"
+printf 'bootstrap.sh: complete (tier=%s). Add %s/bin:%s/bin:%s/bin:%s to PATH,\n' \
+  "${TIER}" "${UP_DATA}" "${CARGO_DIR}" "${ELAN_DIR}" "${LOCAL_BIN}"
 printf 'then run %s/doctor.sh\n' "${SCRIPT_DIR}"

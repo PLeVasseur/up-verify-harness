@@ -89,7 +89,17 @@ jobs:
             github.event.pull_request.head.sha) || '' }}
         run: |
           set -euo pipefail
-          (cd harness/UpLeanCheck && lake --no-cache build up-lean-check)
+          (
+            cd harness/UpLeanCheck
+            env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+              -u LAKE_OVERRIDE_LEAN -u LEAN \
+              LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+              LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+              lake --no-cache build up-lean-check
+          )
+          ln -sfn -- \
+            "${PWD}/harness/UpLeanCheck/.lake/build/bin/up-lean-check" \
+            "$HOME/.local/share/up/bin/up-lean-check"
           ln -sfn -- \
             "${PWD}/harness/UpLeanCheck/.lake/build/bin/up-lean-check" \
             "$HOME/.local/bin/up-lean-check"
