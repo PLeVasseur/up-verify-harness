@@ -39,18 +39,29 @@ cp "$ULC_DIR/lean-toolchain" "$WORK/lean-toolchain"
 CASES=(
   Clean Sorry Axiom Native CharLit Vacuous Wire NoBridge
   SetOptStr AttrCsimp WireE2E WireNeutral
+  CircHyp CircSymm CircAnd CircForall GenuineEq
+  ExistsLegit ExistsVacEta WpFakePost WpConstTrue WpRealPost
+  RawQuote InterpQuote RawInterpClean
 )
 mkdir -p \
+  "$WORK/Aeneas/Std" \
+  "$WORK/UPProtocol/Spec/Basics" \
   "$WORK/UPProtocol/Spec/Wires" \
   "$WORK/UPProtocol/Spec/Profile/Wires" \
   "$WORK/UPProtocol/Spec/Safety" \
-  "$WORK/ModA" "$WORK/ModB" "$WORK/CaseSetOptEof"
+  "$WORK/UPProtocolCI" \
+  "$WORK/ModA" "$WORK/ModB" "$WORK/ModC" \
+  "$WORK/CaseSetOptEof" "$WORK/CaseUnclosedLex"
 for c in "${CASES[@]}"; do mkdir -p "$WORK/Case$c"; done
 
 cat <<'EOF' >"$WORK/lakefile.toml"
 name = "ulc-neg-controls"
 version = "0.1.0"
 defaultTargets = [
+  "Aeneas",
+  "UPProtocolCI",
+  "Shared",
+  "SharedClean",
   "UPProtocol",
   "CaseClean",
   "CaseSorry",
@@ -64,14 +75,41 @@ defaultTargets = [
   "CaseAttrCsimp",
   "CaseWireE2E",
   "CaseWireNeutral",
+  "CaseCircHyp",
+  "CaseCircSymm",
+  "CaseCircAnd",
+  "CaseCircForall",
+  "CaseGenuineEq",
+  "CaseExistsLegit",
+  "CaseExistsVacEta",
+  "CaseWpFakePost",
+  "CaseWpConstTrue",
+  "CaseWpRealPost",
+  "CaseRawQuote",
+  "CaseInterpQuote",
+  "CaseRawInterpClean",
 ]
 [leanOptions]
 autoImplicit = false
 relaxedAutoImplicit = false
 [[lean_lib]]
+name = "Aeneas"
+roots = ["Aeneas.Std.WP"]
+[[lean_lib]]
+name = "UPProtocolCI"
+roots = ["UPProtocolCI.TestData"]
+[[lean_lib]]
+name = "Shared"
+roots = ["Shared"]
+[[lean_lib]]
+name = "SharedClean"
+roots = ["SharedClean"]
+[[lean_lib]]
 name = "UPProtocol"
 roots = [
   "UPProtocol.Spec.Core",
+  "UPProtocol.Spec.Basics.IndirectCi",
+  "UPProtocol.Spec.Basics.IndirectClean",
   "UPProtocol.Spec.Wires.Protobuf",
   "UPProtocol.Spec.Wires",
   "UPProtocol.Spec.Wires.Profile",
@@ -89,10 +127,49 @@ roots = ["ModA.Funs"]
 [[lean_lib]]
 name = "ModB"
 roots = ["ModB.Funs"]
+[[lean_lib]]
+name = "ModC"
+roots = ["ModC.Funs"]
 EOF
 for c in "${CASES[@]}"; do
   printf '[[lean_lib]]\nname = "Case%s"\nroots = ["Case%s.Proof"]\n' "$c" "$c" >>"$WORK/lakefile.toml"
 done
+
+cat <<'EOF' >"$WORK/Aeneas/Std/WP.lean"
+namespace Aeneas.Std.WP
+def spec {α : Type} (x : Except String α) (p : α → Prop) : Prop :=
+  ∃ r, x = Except.ok r ∧ p r
+end Aeneas.Std.WP
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocolCI/TestData.lean"
+namespace UPProtocolCI.TestData
+def ciOnlyFlag : Nat := 3
+end UPProtocolCI.TestData
+EOF
+
+cat <<'EOF' >"$WORK/Shared.lean"
+import UPProtocolCI.TestData
+def sharedFlag : Nat := UPProtocolCI.TestData.ciOnlyFlag
+EOF
+
+cat <<'EOF' >"$WORK/SharedClean.lean"
+def cleanFlag : Nat := 7
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Basics/IndirectCi.lean"
+import Shared
+namespace UPProtocol.Spec.Basics.IndirectCi
+def implicitFlag : Nat := sharedFlag
+end UPProtocol.Spec.Basics.IndirectCi
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Basics/IndirectClean.lean"
+import SharedClean
+namespace UPProtocol.Spec.Basics.IndirectClean
+def okFlag : Nat := cleanFlag
+end UPProtocol.Spec.Basics.IndirectClean
+EOF
 
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Core.lean"
 namespace UPProtocol.Spec.Core
@@ -179,6 +256,12 @@ cat <<'EOF' >"$WORK/ModB/Funs.lean"
 namespace ModB
 def inc (n : Nat) : Except String Nat := Except.ok (n + 1)
 end ModB
+EOF
+
+cat <<'EOF' >"$WORK/ModC/Funs.lean"
+namespace ModC
+def actual (n : Nat) : Nat := n + 1
+end ModC
 EOF
 
 cat <<'EOF' >"$WORK/CaseClean/Proof.lean"
@@ -279,6 +362,114 @@ set_option maxHeartbeats (0)
 set_option trace.profiler.output "x"
 set_option trace.foo
 EOF
+cat <<'EOF' >"$WORK/CaseCircHyp/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge (n : Nat) (h : ModC.actual n = UPProtocol.Spec.Core.specDouble n) :
+    ModC.actual n = UPProtocol.Spec.Core.specDouble n := h
+EOF
+cat <<'EOF' >"$WORK/CaseCircSymm/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge_symm (n : Nat) (h : UPProtocol.Spec.Core.specDouble n = ModC.actual n) :
+    ModC.actual n = UPProtocol.Spec.Core.specDouble n := h.symm
+EOF
+cat <<'EOF' >"$WORK/CaseCircAnd/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge_and (n : Nat)
+    (h : n > 0 ∧ ModC.actual n = UPProtocol.Spec.Core.specDouble n) :
+    ModC.actual n = UPProtocol.Spec.Core.specDouble n ∧ n + 0 = n :=
+  ⟨h.2, Nat.add_zero n⟩
+EOF
+cat <<'EOF' >"$WORK/CaseCircForall/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge_forall
+    (h : ∀ m, ModC.actual m = UPProtocol.Spec.Core.specDouble m) (n : Nat) :
+    ModC.actual n = UPProtocol.Spec.Core.specDouble n := h n
+EOF
+cat <<'EOF' >"$WORK/CaseGenuineEq/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem double_eq (n : Nat) :
+    ModA.double n = Except.ok (UPProtocol.Spec.Core.specDouble n) := rfl
+theorem double_eq_cond (n : Nat) (h : n > 0) :
+    ModA.double n = Except.ok (UPProtocol.Spec.Core.specDouble n) := by
+  let _ := h
+  rfl
+EOF
+cat <<'EOF' >"$WORK/CaseExistsLegit/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+def matchesSpec (n r : Nat) : Prop :=
+  ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n
+theorem legit_exists_pred (n : Nat) : Exists (matchesSpec n) := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseExistsVacEta/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem foo_vac_eta (n : Nat) : Exists (Eq (ModA.double n)) := ⟨_, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseWpFakePost/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+def fakePost (_specArg _res : Nat) : Prop := True
+theorem wp_fake_bridge (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (fakePost (UPProtocol.Spec.Core.specDouble n)) :=
+  ⟨n + n, rfl, trivial⟩
+EOF
+cat <<'EOF' >"$WORK/CaseWpConstTrue/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem wp_const_true (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (Function.const Nat True) :=
+  ⟨n + n, rfl, trivial⟩
+EOF
+cat <<'EOF' >"$WORK/CaseWpRealPost/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+def realPost (n r : Nat) : Prop := r = UPProtocol.Spec.Core.specDouble n
+theorem wp_real_bridge (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (realPost n) :=
+  ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseRawQuote/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+def quoteExample : String := r#"one"two"#
+def rawBackslash : String := r#"\"#
+def rawZeroHash : String := r"\"
+set_option autoImplicit true
+#eval 42
+theorem double_raw (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseInterpQuote/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+def interpQuote : String := s!"{"\""}"
+set_option maxHeartbeats 0
+#eval 1 + 1
+theorem double_interp (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseRawInterpClean/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+def quoteOk : String := r#"one"two"#
+def rawBsOk : String := r#"\"#
+def rawZeroOk : String := r"\"
+def interpOk : String := s!"{"\""}"
+theorem double_raw_ok (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseUnclosedLex/Bad.lean"
+def unclosedRaw : String := r#"missing closing delimiter
+EOF
 
 if ! (cd "$WORK" && lake --no-cache build) >"$WORK/lake.log" 2>&1; then
   printf 'FAIL [setup]: lake build of ephemeral fixtures failed:\n' >&2
@@ -372,6 +563,36 @@ else
       "$q_rc" "$q_out" >&2
   fi
 fi
+
+ULC_MODE=spec-audit check_fail \
+  "r1:spec_ci_indirect" UPProtocol.Spec.Basics.IndirectCi "$WORK/UPProtocol/Spec/Basics" \
+  "LAYERING_CI_LEAK" "UPProtocol.Spec.Basics.IndirectCi -> Shared -> UPProtocolCI.TestData"
+ULC_MODE=spec-audit check_pass \
+  "r2:spec_shared_clean" UPProtocol.Spec.Basics.IndirectClean "$WORK/UPProtocol/Spec/Basics"
+check_fail "s1:circ_hyp" CaseCircHyp.Proof "$WORK/CaseCircHyp" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "s2:circ_symm" CaseCircSymm.Proof "$WORK/CaseCircSymm" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "s3:circ_and_partial" CaseCircAnd.Proof "$WORK/CaseCircAnd" \
+  "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "s4:circ_forall_hyp" CaseCircForall.Proof "$WORK/CaseCircForall" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_pass "s5:genuine_eq_cond" CaseGenuineEq.Proof "$WORK/CaseGenuineEq"
+check_pass "t1:exists_pred_ok" CaseExistsLegit.Proof "$WORK/CaseExistsLegit"
+check_fail "t2:exists_vac_eta" CaseExistsVacEta.Proof "$WORK/CaseExistsVacEta" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "t3:wp_fake_post" CaseWpFakePost.Proof "$WORK/CaseWpFakePost" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "t4:wp_const_true" CaseWpConstTrue.Proof "$WORK/CaseWpConstTrue" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_pass "t5:wp_real_post" CaseWpRealPost.Proof "$WORK/CaseWpRealPost"
+check_fail "u1:raw_str_hide" CaseRawQuote.Proof "$WORK/CaseRawQuote" \
+  "HYGIENE_FORBIDDEN_SET_OPTION" "#eval"
+check_fail "u2:interp_str_hide" CaseInterpQuote.Proof "$WORK/CaseInterpQuote" \
+  "HYGIENE_FORBIDDEN_SET_OPTION" "#eval"
+check_pass "u3:raw_interp_ok" CaseRawInterpClean.Proof "$WORK/CaseRawInterpClean"
+check_fail "u4:unclosed_lex" CaseClean.Proof "$WORK/CaseUnclosedLex" \
+  "HYGIENE_UNCLOSED_LEXICAL_STATE"
 
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
