@@ -20,7 +20,7 @@ const COMPACT_HELP: &str = "{about}\nUsage: {usage}\n\n{all-args}{after-help}";
 const HELP_EXAMPLES: &[(&str, &str)] = &[
     (
         "",
-        "  up verify --fast\n  up boundary --json\n  up proofs --spec \"${UP_SPEC_DIR:-$XDG_DATA_HOME/up/current/spec}\"\n  up slot -- up verify\n\nExit codes: 0=PASS, 1=check failed, 2=usage/config/tool, 75=slot busy/low-RAM, 124=timeout\nTip: run `up <subcommand> --help` for flags, or `just --list` for repo recipes.",
+        "  up verify --fast\n  up boundary --json\n  up proofs\n  up slot -- up verify\n\nExit codes: 0=PASS, 1=check failed, 2=usage/config/tool, 75=slot busy/low-RAM, 124=timeout\nTip: `up <subcmd> --help` or `just -f \"${UP_HARNESS_DIR:-../up-verify-harness}/justfile\" --list`.",
     ),
     (
         "elf",
@@ -36,7 +36,7 @@ const HELP_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "proofs",
-        "  up proofs --crate-name up-core --spec \"${UP_SPEC_DIR:-$XDG_DATA_HOME/up/current/spec}\" --update\n  up proofs --spec \"${UP_SPEC_DIR:-$XDG_DATA_HOME/up/current/spec}\" --clean --jobs 2 --json",
+        "  up proofs\n  up proofs --update --extract-only\n  up proofs --spec \"${UP_SPEC_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/up/current/spec}\" --json",
     ),
     (
         "boundary",
@@ -64,7 +64,7 @@ const HELP_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "verify",
-        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, diagnostics",
+        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n  up verify --stage lean -- --root <MOD>  # scope lake/spec-audit/nanoda\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, diagnostics",
     ),
 ];
 
@@ -240,6 +240,9 @@ pub struct ProofsArgs {
     /// Overwrite committed Aeneas-generated `.lean` files with fresh output.
     #[arg(long)]
     pub update: bool,
+    /// Stop after Charon/LLBC/Aeneas extraction (skip Lake/kernel; dev-only).
+    #[arg(long)]
+    pub extract_only: bool,
     /// Run a cold scratch Lake/Charon build instead of warm caches.
     #[arg(long)]
     pub clean: bool,
@@ -485,10 +488,17 @@ mod tests {
         let Command::Proofs(p) = proofs.command else {
             panic!("expected proofs command");
         };
-        assert_eq!(
-            (p.crate_name.as_deref(), p.jobs),
-            (Some("up-core"), Some(2))
-        );
+        assert_eq!(p.crate_name.as_deref(), Some("up-core"));
+        assert_eq!(p.jobs, Some(2));
+        assert!(!p.extract_only);
+
+        let proofs_extract =
+            Cli::try_parse_styled(["up", "proofs", "--update", "--extract-only"]).unwrap();
+        let Command::Proofs(pe) = proofs_extract.command else {
+            panic!("expected proofs command");
+        };
+        assert!(pe.update);
+        assert!(pe.extract_only);
 
         let verify = Cli::try_parse_styled([
             "up",

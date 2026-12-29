@@ -42,7 +42,7 @@ use crate::cli::SlotArgs;
 use crate::common::find_tool;
 #[cfg(unix)]
 use crate::common::fnv1a_64;
-use crate::common::{CliError, Ctx, Failure, RunOutcome, env_path, resolve_slot_cap};
+use crate::common::{CliError, Ctx, Failure, RunOutcome, env_path, resolve_slot_cap, spawn_io_err};
 
 #[cfg(any(unix, test))]
 const KIB_GIB: u64 = 1024 * 1024;
@@ -497,7 +497,7 @@ impl SupervisedChild {
         if let Some(prev) = prev {
             let _ = sched_setaffinity(None, &prev);
         }
-        let child = spawned?;
+        let child = spawned.map_err(|e| spawn_io_err(cmd, e))?;
         #[cfg(unix)]
         let pgid = Pid::from_child(&child);
         Ok(Self {
@@ -1664,5 +1664,34 @@ LEAN_NUM_THREADS = "2"
             (req_alias.exit_code, req_alias.failure.code.as_str()),
             (2, "POOL_CONFIG")
         );
+    }
+
+    #[test]
+    fn supervised_child_spawn_failure_names_binary_and_restores_affinity() {
+        #[cfg(target_os = "linux")]
+        let before = sched_getaffinity(None).unwrap();
+        #[cfg(target_os = "linux")]
+        let first_cpu = (0..CpuSet::MAX_CPU)
+            .find(|&c| before.is_set(c))
+            .map(|c| c as u32)
+            .unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        let pin = [first_cpu];
+
+        let mut cmd = Command::new("up-nonexistent-slot-probe");
+        let res = SupervisedChild::spawn(
+            &mut cmd,
+            #[cfg(target_os = "linux")]
+            &pin,
+        );
+        let err = res.err().expect("missing binary must fail to spawn");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("up-nonexistent-slot-probe"));
+
+        #[cfg(target_os = "linux")]
+        {
+            let after = sched_getaffinity(None).unwrap();
+            assert_eq!(after, before);
+        }
     }
 }

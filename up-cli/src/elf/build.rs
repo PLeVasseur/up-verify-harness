@@ -14,8 +14,8 @@ use regex::Regex;
 use tempfile::TempDir;
 
 use crate::common::{
-    CliError, Failure, canonical_or, configure_warm_cargo, find_tool, fnv1a_64, format_cmd_failure,
-    run_cmd_capture,
+    CliError, Failure, canonical_or, configure_warm_cargo, find_rust_tool, find_tool, fnv1a_64,
+    format_cmd_failure, run_cmd_capture, strip_rust_comments_and_strings,
 };
 use crate::elf::targets::{QemuMachine, TargetSpec};
 
@@ -162,8 +162,12 @@ fn find_tool_or(name: &str, hint: impl Into<String>) -> Result<PathBuf, CliError
     find_tool(name).ok_or_else(|| CliError::missing_tool(name, hint))
 }
 
+fn find_rust_tool_or(name: &str, hint: impl Into<String>) -> Result<PathBuf, CliError> {
+    find_rust_tool(name).ok_or_else(|| CliError::missing_tool(name, hint))
+}
+
 fn probe_rustc(ch: &str) -> Result<(PathBuf, String, String, PathBuf), CliError> {
-    let rc = find_tool_or("rustc", RUST_TOOL_HINT)?;
+    let rc = find_rust_tool_or("rustc", RUST_TOOL_HINT)?;
     let ask = |args: &[&str]| -> Result<String, CliError> {
         let out = run_cmd_capture(toolchain_command(&rc, ch).args(args))?;
         if out.success() {
@@ -195,7 +199,7 @@ fn find_objdump(ch: &str, sys: Option<(&Path, &str)>) -> Result<PathBuf, CliErro
 
 pub fn discover_toolchain() -> Result<ToolchainInfo, CliError> {
     let ch = resolve_toolchain_channel_with(|k| env::var(k).ok());
-    let cargo = find_tool_or("cargo", RUST_TOOL_HINT)?;
+    let cargo = find_rust_tool_or("cargo", RUST_TOOL_HINT)?;
     let (rc_bin, rustc_key, host, sys) = probe_rustc(&ch)?;
     let lib = sys.join("lib/rustlib/src/rust/library");
     if !lib.join("core").is_dir() || !lib.join("vendor").is_dir() {
@@ -293,34 +297,7 @@ pub fn build_invariant_rustflags(_target: &TargetSpec) -> String {
 
 /// Strip `//`, nested `/* ... */`, and quoted strings before scanning for `pub fn <entry>`.
 pub fn detect_entry_fn(src: &str, candidates: &[&str], origin: &str) -> Result<String, CliError> {
-    let (b, mut clean, mut i, mut d) =
-        (src.as_bytes(), String::with_capacity(src.len()), 0, 0usize);
-    while i < b.len() {
-        let two = b.get(i..i + 2);
-        if two == Some(b"/*") {
-            (d, i) = (d + 1, i + 2);
-        } else if d > 0 {
-            let e = usize::from(two == Some(b"*/"));
-            (d, i) = (d - e, i + 1 + e);
-            clean.push(' ');
-        } else if two == Some(b"//") {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if b.get(i..i + 3) == Some(b"'\"'") {
-            i += 3;
-        } else if b[i] == b'"' {
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += 1 + usize::from(b[i] == b'\\');
-            }
-            i = (i + 1).min(b.len());
-            clean.push(' ');
-        } else {
-            clean.push(if b[i].is_ascii() { b[i] as char } else { ' ' });
-            i += 1;
-        }
-    }
+    let clean = strip_rust_comments_and_strings(src);
     let found: BTreeSet<&str> = PUB_FN_RE
         .captures_iter(&clean)
         .filter_map(|c| candidates.iter().copied().find(|&e| e == &c[1]))
@@ -1030,5 +1007,14 @@ mod tests {
         assert!(rsrc.contains("up-verify-harness}/scripts/bootstrap.sh"));
         assert!(rsrc.contains("rustup toolchain install 1.100.2 --component rust-src"));
         assert!(RUST_TOOL_HINT.contains("up-verify-harness}/scripts/bootstrap.sh"));
+    }
+
+    #[test]
+    fn detect_entry_fn_handles_doc_uri_wildcards_and_raw_strings() {
+        let src = "//! let pattern: UUri = \"//*/FFFF/FFFF/FF/8001\".parse()?;\n\
+            const RAW: &str = r#\"pub fn up_audit_entry() {}\"#;\n\
+            pub fn uvh_audit_entry() {}\n";
+        let got = detect_entry_fn(src, &["up_audit_entry", "uvh_audit_entry"], "probe.rs").unwrap();
+        assert_eq!(got, "uvh_audit_entry");
     }
 }

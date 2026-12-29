@@ -74,6 +74,8 @@ pub struct Failure {
     pub location: Option<String>,
     #[serde(rename = "next", skip_serializing_if = "Option::is_none")]
     pub next_cmd: Option<String>,
+    #[serde(skip)]
+    pub exit_code: Option<i32>,
 }
 
 impl Failure {
@@ -83,6 +85,7 @@ impl Failure {
             message: message.into(),
             location: None,
             next_cmd: None,
+            exit_code: None,
         }
     }
 
@@ -93,6 +96,11 @@ impl Failure {
 
     pub fn with_next(mut self, next_cmd: impl Into<String>) -> Self {
         self.next_cmd = Some(next_cmd.into());
+        self
+    }
+
+    pub fn with_exit_code(mut self, exit_code: i32) -> Self {
+        self.exit_code = Some(exit_code);
         self
     }
 }
@@ -157,6 +165,10 @@ impl CliError {
     pub fn with_next(mut self, next_cmd: impl Into<String>) -> Self {
         self.failure = self.failure.with_next(next_cmd);
         self
+    }
+
+    pub fn into_failure(self) -> Failure {
+        self.failure.with_exit_code(self.exit_code)
     }
 }
 
@@ -279,12 +291,20 @@ impl RunOutcome {
         elapsed: Duration,
         query_git: bool,
     ) -> Self {
-        let ok = errors.is_empty();
+        let exit_code = if errors.is_empty() {
+            0
+        } else {
+            errors
+                .iter()
+                .map(|f| f.exit_code.filter(|&c| c != 0).unwrap_or(1))
+                .max_by_key(|&c| exit_code_rank(c))
+                .unwrap_or(1)
+        };
         let mut out = Self::base(
             tool,
             repo,
-            if ok { "PASS" } else { "FAIL" },
-            i32::from(!ok),
+            verdict_for_exit_code(exit_code),
+            exit_code,
             elapsed,
             query_git,
         );
@@ -321,13 +341,7 @@ impl RunOutcome {
         elapsed: Duration,
     ) -> Self {
         let query_git = !repo.as_os_str().is_empty() && err.failure.code != "CLI_USAGE";
-        let verdict = match err.exit_code {
-            0 => "PASS",
-            1 => "FAIL",
-            75 => "BUSY",
-            124 => "TIMEOUT",
-            _ => "ERROR",
-        };
+        let verdict = verdict_for_exit_code(err.exit_code);
         let mut out = Self::base(tool, repo, verdict, err.exit_code, elapsed, query_git);
         out.next_cmd = err.failure.next_cmd.clone();
         out.errors = vec![err.failure];
@@ -350,6 +364,8 @@ impl RunOutcome {
     ) -> Self {
         let verdict = match exit_code {
             0 => "PASS",
+            2 => "ERROR",
+            75 => "BUSY",
             124 => "TIMEOUT",
             _ => "FAIL",
         };
@@ -461,6 +477,111 @@ impl RunOutcome {
         }
         self.exit_code
     }
+}
+
+pub(crate) fn verdict_for_exit_code(exit_code: i32) -> &'static str {
+    match exit_code {
+        0 => "PASS",
+        1 => "FAIL",
+        75 => "BUSY",
+        124 => "TIMEOUT",
+        _ => "ERROR",
+    }
+}
+
+fn exit_code_rank(exit_code: i32) -> u8 {
+    match exit_code {
+        0 => 0,
+        1 => 1,
+        124 => 2,
+        75 => 3,
+        _ => 4,
+    }
+}
+
+/// Strip Rust comments (`//`, nested `/* */`), quoted strings, raw strings, and quote char literals
+/// while preserving every `\n` for exact 1-based line numbers.
+pub(crate) fn strip_rust_comments_and_strings(src: &str) -> String {
+    let b = src.strip_prefix('\u{feff}').unwrap_or(src).as_bytes();
+    let mut clean = String::with_capacity(b.len());
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < b.len() {
+        let two = b.get(i..i + 2);
+        if two == Some(b"/*") {
+            if depth == 0 {
+                clean.push(' ');
+            }
+            depth += 1;
+            i += 2;
+        } else if depth > 0 {
+            if two == Some(b"*/") {
+                depth -= 1;
+                i += 2;
+            } else {
+                if b[i] == b'\n' {
+                    clean.push('\n');
+                }
+                i += 1;
+            }
+        } else if two == Some(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b.get(i..i + 3) == Some(b"'\"'") {
+            clean.push(' ');
+            i += 3;
+        } else if b.get(i..i + 4) == Some(b"'\\\"'") {
+            clean.push(' ');
+            i += 4;
+        } else if b[i] == b'r' {
+            let mut hashes = 0usize;
+            while b.get(i + 1 + hashes) == Some(&b'#') {
+                hashes += 1;
+            }
+            if b.get(i + 1 + hashes) == Some(&b'"') {
+                i += 2 + hashes;
+                while i < b.len() {
+                    if b[i] == b'"'
+                        && b.get(i + 1..i + 1 + hashes)
+                            .is_some_and(|s| s.iter().all(|&c| c == b'#'))
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    if b[i] == b'\n' {
+                        clean.push('\n');
+                    }
+                    i += 1;
+                }
+                clean.push(' ');
+            } else {
+                clean.push('r');
+                i += 1;
+            }
+        } else if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    if b.get(i + 1) == Some(&b'\n') {
+                        clean.push('\n');
+                    }
+                    i = (i + 2).min(b.len());
+                } else {
+                    if b[i] == b'\n' {
+                        clean.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            i = (i + 1).min(b.len());
+            clean.push(' ');
+        } else {
+            clean.push(if b[i].is_ascii() { b[i] as char } else { ' ' });
+            i += 1;
+        }
+    }
+    clean
 }
 
 pub(crate) fn canonical_or(path: &Path) -> PathBuf {
@@ -849,11 +970,22 @@ impl CmdOutput {
     }
 }
 
+/// Attach the attempted program name to a subprocess spawn/output error while preserving `ErrorKind`.
+pub(crate) fn spawn_io_err(cmd: &Command, err: io::Error) -> io::Error {
+    io::Error::new(
+        err.kind(),
+        format!(
+            "failed to spawn `{}`: {err}",
+            cmd.get_program().to_string_lossy()
+        ),
+    )
+}
+
 /// Execute `cmd`, capturing stdout/stderr while scrubbing `MIMALLOC_PURGE_DELAY`.
 pub fn run_cmd_capture(cmd: &mut Command) -> io::Result<CmdOutput> {
     cmd.env_remove("MIMALLOC_PURGE_DELAY");
     let started = Instant::now();
-    let output = cmd.output()?;
+    let output = cmd.output().map_err(|err| spawn_io_err(cmd, err))?;
     Ok(CmdOutput {
         status: output.status,
         exit_code: exit_status_code(output.status),
@@ -874,7 +1006,7 @@ pub(crate) fn exit_status_code(status: ExitStatus) -> i32 {
     1
 }
 
-/// Locate an external CLI tool in `PATH`, sibling `exe_dir`, or standard toolchain bin dirs.
+/// Locate an external CLI tool, preferring pinned `$XDG_DATA_HOME/up/*` dirs ahead of `PATH`.
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     find_tool_with(name, os_env, exe_dir().as_deref())
 }
@@ -891,10 +1023,6 @@ pub fn find_tool_with<F: Fn(&str) -> Option<OsString>>(
     if as_path.components().count() > 1 {
         return is_executable_file(as_path).then(|| as_path.to_path_buf());
     }
-    let mut dirs: Vec<PathBuf> = env_lookup("PATH")
-        .map(|p| env::split_paths(&p).collect())
-        .unwrap_or_default();
-    dirs.extend(exe_dir.map(Path::to_path_buf));
     let home = env_path(&env_lookup, "HOME");
     let hsub = |sub: &str| home.as_ref().map(|h| h.join(sub));
     let dsub = |v: &str, fb: &str, s: &str| {
@@ -902,12 +1030,69 @@ pub fn find_tool_with<F: Fn(&str) -> Option<OsString>>(
             .or_else(|| hsub(fb))
             .map(|d| d.join(s))
     };
+    let mut dirs: Vec<PathBuf> = [
+        dsub("XDG_DATA_HOME", ".local/share", "up/toolchains/nanoda/bin"),
+        dsub("XDG_DATA_HOME", ".local/share", "up/toolchains/nanoda"),
+        dsub("XDG_DATA_HOME", ".local/share", "up/bin"),
+        dsub("XDG_DATA_HOME", ".local/share", "up/toolchains/up/bin"),
+        exe_dir.map(Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if let Some(path) = env_lookup("PATH") {
+        dirs.extend(env::split_paths(&path));
+    }
     dirs.extend(
         [
-            dsub("XDG_DATA_HOME", ".local/share", "up/bin"),
-            hsub(".local/bin"),
+            env_path(&env_lookup, "XDG_BIN_HOME").or_else(|| hsub(".local/bin")),
             dsub("CARGO_HOME", ".cargo", "bin"),
-            dsub("ELAN_HOME", ".elan", "bin"),
+            Some(PathBuf::from("/usr/bin")),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    dirs.into_iter()
+        .map(|d| d.join(name))
+        .find(|p| is_executable_file(p))
+}
+
+/// Locate `cargo` or `rustc`, preferring `$CARGO_HOME/bin` (or `$HOME/.cargo/bin`) ahead of `PATH`.
+pub fn find_rust_tool(name: &str) -> Option<PathBuf> {
+    find_rust_tool_with(name, os_env)
+}
+
+pub fn find_rust_tool_with<F: Fn(&str) -> Option<OsString>>(
+    name: &str,
+    env_lookup: F,
+) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let as_path = Path::new(name);
+    if as_path.components().count() > 1 {
+        return is_executable_file(as_path).then(|| as_path.to_path_buf());
+    }
+    let home = env_path(&env_lookup, "HOME");
+    let hsub = |sub: &str| home.as_ref().map(|h| h.join(sub));
+    let dsub = |v: &str, fb: &str, s: &str| {
+        env_path(&env_lookup, v)
+            .or_else(|| hsub(fb))
+            .map(|d| d.join(s))
+    };
+    let mut dirs: Vec<PathBuf> = [
+        dsub("CARGO_HOME", ".cargo", "bin"),
+        dsub("XDG_DATA_HOME", ".local/share", "up/bin"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if let Some(path) = env_lookup("PATH") {
+        dirs.extend(env::split_paths(&path));
+    }
+    dirs.extend(
+        [
+            env_path(&env_lookup, "XDG_BIN_HOME").or_else(|| hsub(".local/bin")),
             Some(PathBuf::from("/usr/bin")),
         ]
         .into_iter()
@@ -1266,5 +1451,179 @@ mod tests {
         assert!(capped.lines().count() <= 40);
         assert!(capped.chars().count() <= 4_000);
         assert!(capped.ends_with("..."));
+    }
+
+    #[test]
+    fn spawn_io_err_preserves_kind_and_names_program() {
+        let mut cmd = Command::new("up-nonexistent-probe-bin");
+        let err = run_cmd_capture(&mut cmd).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("up-nonexistent-probe-bin"));
+    }
+
+    #[test]
+    fn checks_outcome_exit_code_precedence_and_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |errs: Vec<Failure>| {
+            RunOutcome::from_checks_no_git("verify", tmp.path(), vec![], errs, Duration::ZERO)
+        };
+
+        let pass = mk(vec![]);
+        assert_eq!(pass.exit_code, 0);
+        assert_eq!(pass.verdict, "PASS");
+        assert!(pass.ok);
+
+        let fail = mk(vec![Failure::new("F", "failed")]);
+        assert_eq!(fail.exit_code, 1);
+        assert_eq!(fail.verdict, "FAIL");
+        assert!(!fail.ok);
+
+        let timeout = mk(vec![
+            Failure::new("F", "failed"),
+            Failure::new("QEMU_TIMEOUT", "timed out").with_exit_code(124),
+        ]);
+        assert_eq!(timeout.exit_code, 124);
+        assert_eq!(timeout.verdict, "TIMEOUT");
+        assert!(!timeout.ok);
+
+        let busy = mk(vec![
+            Failure::new("F", "failed"),
+            Failure::new("QEMU_TIMEOUT", "timed out").with_exit_code(124),
+            CliError::busy("SLOT_BUSY", "busy", "up slot --wait").into_failure(),
+        ]);
+        assert_eq!(busy.exit_code, 75);
+        assert_eq!(busy.verdict, "BUSY");
+        assert!(!busy.ok);
+
+        let error = mk(vec![
+            Failure::new("F", "failed"),
+            Failure::new("QEMU_TIMEOUT", "timed out").with_exit_code(124),
+            CliError::busy("SLOT_BUSY", "busy", "up slot --wait").into_failure(),
+            CliError::missing_tool("kani-driver", "install").into_failure(),
+        ]);
+        assert_eq!(error.exit_code, 2);
+        assert_eq!(error.verdict, "ERROR");
+        assert!(!error.ok);
+
+        let parsed: Value = serde_json::from_str(&error.render_json()).unwrap();
+        for item in parsed["errors"].as_array().unwrap() {
+            assert!(item.get("exit_code").is_none());
+        }
+
+        let pt_ok = RunOutcome::passthrough("slot", tmp.path(), 0, Duration::ZERO);
+        assert_eq!(pt_ok.verdict, "PASS");
+        let pt_fail = RunOutcome::passthrough("slot", tmp.path(), 7, Duration::ZERO);
+        assert_eq!(pt_fail.verdict, "FAIL");
+        let pt_err = RunOutcome::passthrough("slot", tmp.path(), 2, Duration::ZERO);
+        assert_eq!(pt_err.verdict, "ERROR");
+        let pt_busy = RunOutcome::passthrough("slot", tmp.path(), 75, Duration::ZERO);
+        assert_eq!(pt_busy.verdict, "BUSY");
+        let pt_to = RunOutcome::passthrough("slot", tmp.path(), 124, Duration::ZERO);
+        assert_eq!(pt_to.verdict, "TIMEOUT");
+    }
+
+    #[test]
+    fn find_tool_and_rust_tool_pinning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let xdg = tmp.path().join("xdg");
+        let up_bin = xdg.join("up/bin");
+        let nanoda_bin_dir = xdg.join("up/toolchains/nanoda/bin");
+        let cargo_home = tmp.path().join("cargo-home");
+        let cargo_bin = cargo_home.join("bin");
+        let elan_home = tmp.path().join("elan-home");
+        let elan_bin = elan_home.join("bin");
+        let stale_path = home.join(".local/bin");
+        for d in [&up_bin, &nanoda_bin_dir, &cargo_bin, &elan_bin, &stale_path] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let mk_exec = |p: &Path| {
+            fs::write(p, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let pinned_tool = up_bin.join("cargo-nextest");
+        let stale_tool = stale_path.join("cargo-nextest");
+        let pinned_nanoda = nanoda_bin_dir.join("nanoda_bin");
+        let fallback_nanoda = up_bin.join("nanoda_bin");
+        let pinned_cargo = cargo_bin.join("cargo");
+        let stale_cargo = stale_path.join("cargo");
+        let elan_lean = elan_bin.join("lean");
+        for p in [
+            &pinned_tool,
+            &stale_tool,
+            &pinned_nanoda,
+            &fallback_nanoda,
+            &pinned_cargo,
+            &stale_cargo,
+            &elan_lean,
+        ] {
+            mk_exec(p);
+        }
+        let lookup = |k: &str| match k {
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "XDG_DATA_HOME" => Some(xdg.as_os_str().to_os_string()),
+            "CARGO_HOME" => Some(cargo_home.as_os_str().to_os_string()),
+            "ELAN_HOME" => Some(elan_home.as_os_str().to_os_string()),
+            "PATH" => Some(stale_path.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(
+            find_tool_with("cargo-nextest", lookup, None),
+            Some(pinned_tool)
+        );
+        assert_eq!(
+            find_tool_with("nanoda_bin", lookup, None),
+            Some(pinned_nanoda)
+        );
+        assert_eq!(find_tool_with("lean", lookup, None), None);
+        assert_eq!(find_rust_tool_with("cargo", lookup), Some(pinned_cargo));
+
+        let home_cargo_bin = home.join(".cargo/bin");
+        fs::create_dir_all(&home_cargo_bin).unwrap();
+        let home_rustc = home_cargo_bin.join("rustc");
+        let stale_rustc = stale_path.join("rustc");
+        mk_exec(&home_rustc);
+        mk_exec(&stale_rustc);
+        let fallback_lookup = |k: &str| match k {
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "PATH" => Some(stale_path.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(
+            find_rust_tool_with("rustc", fallback_lookup),
+            Some(home_rustc)
+        );
+    }
+
+    #[test]
+    fn strip_rust_comments_and_strings_preserves_lines_and_code() {
+        let src = "\u{feff}//! let pattern: UUri = \"//*/FFFF/FFFF/FF/8001\".parse()?;\n\
+            #[cfg(charon)]\n\
+            pub/* nested /* inner */ comment */fn alpha<'a>(c: char) -> &'a str {\n\
+                let q1 = '\"';\n\
+                let q2 = '\\\"';\n\
+                let s1 = \"/* not a comment \\\" \\\\\";\n\
+                let s2 = r#\"/* \"//*/\" \"#;\n\
+                let r#type = \"multi\\\n\
+            line\";\n\
+                let _ = (c, q1, q2, s1, s2, r#type);\n\
+                \"ok\"\n\
+            }\n";
+        let clean = strip_rust_comments_and_strings(src);
+        let lines: Vec<&str> = clean.lines().collect();
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[0].trim(), "");
+        assert_eq!(lines[1].trim(), "#[cfg(charon)]");
+        assert!(lines[2].contains("pub fn alpha<'a>"));
+        assert!(!lines[2].contains("nested"));
+        assert!(!lines[5].contains("not a comment"));
+        assert!(!lines[6].contains("//*/"));
+        assert!(lines[7].contains("let r#type ="));
+        assert!(!lines[8].contains("line"));
+        assert!(lines[9].contains("r#type"));
     }
 }

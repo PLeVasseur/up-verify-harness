@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -25,13 +25,16 @@ use walkdir::WalkDir;
 use crate::cli::{Cli, Command as CliCommand, ElfArgs, ElfCommand, VerifyArgs};
 use crate::common::{
     CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, configure_warm_cargo, env_path,
-    find_tool, fnv1a_64, format_cmd_failure, materialize_builtin_config_dir, os_env, prepend_path,
+    exe_dir, find_rust_tool, find_tool, find_tool_with, fnv1a_64, format_cmd_failure,
+    is_executable_file, materialize_builtin_config_dir, os_env, prepend_path,
     resolve_cargo_incremental, resolve_config_dir, resolve_jobs, resolve_lean_threads,
-    run_cmd_capture, warm_target_dir, write_file_atomic_if_missing,
+    run_cmd_capture, strip_rust_comments_and_strings, warm_target_dir,
+    write_file_atomic_if_missing,
 };
 use crate::proofs::{
-    LEAN_ENV, TIER2_HINT, check_lake_symlinks, reject_no_nanoda_in_ci_with,
-    resolve_pinned_lake_and_sysroot, run_nanoda_pipe,
+    EnvFn, LEAN_ENV, LEAN_ENV_SCRUB, TIER2_HINT, check_lake_symlinks,
+    reject_extract_only_in_ci_with, reject_no_nanoda_in_ci_with, resolve_pinned_lake_and_sysroot,
+    resolve_tool_with, run_nanoda_pipe,
 };
 use crate::registry::{Registry, WorkspaceProfile};
 
@@ -227,6 +230,12 @@ fn has_no_nanoda_flag(extra: &[String]) -> bool {
         .any(|a| a == "--no-nanoda" || a.starts_with("--no-nanoda="))
 }
 
+fn has_extract_only_flag(extra: &[String]) -> bool {
+    extra
+        .iter()
+        .any(|a| a == "--extract-only" || a.starts_with("--extract-only="))
+}
+
 fn extract_spec_audit_failures(
     parsed: Option<&Value>,
     stderr: &str,
@@ -329,6 +338,7 @@ struct Runner<'a> {
     ctx: &'a Ctx,
     fast: bool,
     explicit: bool,
+    multi_ws: bool,
     elf_targets: Option<String>,
     elf_targets_from_cli: bool,
     extra: &'a [String],
@@ -343,6 +353,11 @@ pub fn run(args: &VerifyArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     let started = Instant::now();
     reject_no_nanoda_in_ci_with(
         has_no_nanoda_flag(&args.extra),
+        &os_env,
+        "up verify --stage proofs",
+    )?;
+    reject_extract_only_in_ci_with(
+        has_extract_only_flag(&args.extra),
         &os_env,
         "up verify --stage proofs",
     )?;
@@ -371,6 +386,7 @@ pub fn run(args: &VerifyArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
         ctx,
         fast: args.fast,
         explicit,
+        multi_ws: wss.len() > 1,
         elf_targets: elf_targets.clone(),
         elf_targets_from_cli,
         extra,
@@ -780,8 +796,7 @@ impl Runner<'_> {
             .copied()
             .filter(|s| matches!(*s, "clippy" | "doc" | "nextest"))
             .collect();
-        let has_elf =
-            wss.iter().any(Workspace::is_safety) || self.extra.iter().any(|a| a == "--crate-dir");
+        let has_elf = has_elf_target(wss, self.extra);
         for &s in stages {
             match s {
                 "boundary" | "proofs" | "lean" | "elf" => {
@@ -957,7 +972,7 @@ impl Runner<'_> {
     fn nightly_vv(&self) -> Result<String, CliError> {
         self.nightly_vv
             .get_or_init(|| {
-                let mut c = base_cmd("rustc", &[("RUSTUP_AUTO_INSTALL", "0")]);
+                let mut c = base_cmd(rust_tool_bin("rustc"), &[("RUSTUP_AUTO_INSTALL", "0")]);
                 c.args([TC_NIGHTLY, "-vV"]).env_remove("RUSTUP_TOOLCHAIN");
                 let cap = run_cmd_capture(&mut c)?;
                 if cap.success() {
@@ -989,8 +1004,13 @@ impl Runner<'_> {
     ) -> bool {
         match run_cmd_capture(cmd) {
             Ok(cap) if cap.success() => {
+                let detail = if is_test_check_id(id) {
+                    summarize_test_pass(&cap.stdout, &cap.stderr)
+                } else {
+                    "ok".to_string()
+                };
                 out.checks
-                    .push(CheckResult::pass(id, cap.duration_ms, "ok"));
+                    .push(CheckResult::pass(id, cap.duration_ms, detail));
                 true
             }
             Ok(cap) => {
@@ -1004,10 +1024,13 @@ impl Runner<'_> {
                 false
             }
             Err(e) => {
-                let msg = format!("failed to run `{id}`: {e}");
+                let msg = format!("{id}: {e}");
                 out.checks.push(CheckResult::fail(id, 0, msg.as_str()));
-                out.failures
-                    .push(Failure::new("IO_ERROR", msg).with_next(next));
+                out.failures.push(
+                    Failure::new("IO_ERROR", msg)
+                        .with_next(next)
+                        .with_exit_code(2),
+                );
                 false
             }
         }
@@ -1055,7 +1078,7 @@ impl Runner<'_> {
                 .next()
                 .unwrap_or(&err.failure.message);
             out.checks.push(CheckResult::fail("verify", ms, detail));
-            out.failures.push(err.failure);
+            out.failures.push(err.into_failure());
         }
         out
     }
@@ -1104,8 +1127,14 @@ impl Runner<'_> {
             }
             _ => unreachable!(),
         };
+        let mut res_errors = res.errors;
+        if res.exit_code > 1 && res_errors.iter().all(|f| f.exit_code.is_none()) {
+            for f in &mut res_errors {
+                f.exit_code = Some(res.exit_code);
+            }
+        }
         out.checks.extend(res.checks);
-        out.failures.extend(res.errors);
+        out.failures.extend(res_errors);
         if !res.meta.is_empty() {
             out.stage_meta.insert(stage.into(), Value::Object(res.meta));
         }
@@ -1171,26 +1200,29 @@ impl Runner<'_> {
             }
             "nextest" => {
                 let bin = find_tool("cargo-nextest");
-                let head: &[&str] = if bin.is_some() {
+                let has_nextest = bin.is_some();
+                let head: &[&str] = if has_nextest {
                     &["nextest", "run"]
                 } else {
                     &["test"]
                 };
                 let mut cmd = cargo_cmd(&ws.dir, &tc, td.as_deref(), j, fi, head);
                 cmd.args(CARGO_BASE)
-                    .args(["--all-targets", "--all-features"])
-                    .args(ex);
+                    .args(["--all-targets", "--all-features"]);
+                if should_inject_nextest_no_tests_warn(has_nextest, self.multi_ws, ex) {
+                    cmd.arg("--no-tests=warn");
+                }
+                cmd.args(ex);
                 prepend_path(&mut cmd, bin.as_deref().and_then(Path::parent));
                 if self.exec(out, &id, "NEXTEST_FAILED", &mut cmd) {
                     let doc_id = format!("doctest.{}", ws.label);
-                    if !self.fast {
+                    if let Some(reason) = doctest_skip_reason(self.fast, ex) {
+                        out.checks.push(CheckResult::skip(doc_id, 0, reason));
+                    } else {
                         let caller_tmp = env::var_os("TMPDIR");
                         let mut dc =
                             build_doctest_command(ws, &tc, td.as_deref(), j, caller_tmp.as_deref());
                         self.exec(out, &doc_id, "DOCTEST_FAILED", &mut dc);
-                    } else {
-                        out.checks
-                            .push(CheckResult::skip(doc_id, 0, "skipped under --fast"));
                     }
                 }
                 return Ok(());
@@ -1247,38 +1279,53 @@ impl Runner<'_> {
         out: &mut StageOut,
     ) -> Result<(), CliError> {
         let td = warm_target_dir(self.repo, "diagnostics", name)?;
-        let mut fmt_cmd = cargo_cmd(dir, TC_HOST, None, j, false, &["fmt", "--all", "--check"]);
-        self.exec(
-            out,
-            &format!("diagnostics.{name}.fmt"),
-            "FMT_FAILED",
-            &mut fmt_cmd,
-        );
-        let mut clippy_cmd = cargo_cmd(
-            dir,
-            TC_HOST,
-            Some(&td),
-            j,
-            false,
-            &[
-                "clippy",
-                "--offline",
-                "--locked",
-                "--all-targets",
-                "--all-features",
-                "--",
-                "-D",
-                "warnings",
-                "-F",
-                "unsafe_code",
-            ],
-        );
-        self.exec(
-            out,
-            &format!("diagnostics.{name}.clippy"),
-            "CLIPPY_FAILED",
-            &mut clippy_cmd,
-        );
+        if self.extra.is_empty() {
+            let mut fmt_cmd = cargo_cmd(dir, TC_HOST, None, j, false, &["fmt", "--all", "--check"]);
+            let fmt_next = diag_fmt_fix_hint(self.repo, dir, name);
+            self.exec_with_next(
+                out,
+                &format!("diagnostics.{name}.fmt"),
+                "FMT_FAILED",
+                &mut fmt_cmd,
+                fmt_next,
+            );
+            let mut clippy_cmd = cargo_cmd(
+                dir,
+                TC_HOST,
+                Some(&td),
+                j,
+                false,
+                &[
+                    "clippy",
+                    "--offline",
+                    "--locked",
+                    "--all-targets",
+                    "--all-features",
+                    "--",
+                    "-D",
+                    "warnings",
+                    "-F",
+                    "unsafe_code",
+                ],
+            );
+            self.exec(
+                out,
+                &format!("diagnostics.{name}.clippy"),
+                "CLIPPY_FAILED",
+                &mut clippy_cmd,
+            );
+        } else {
+            out.checks.push(CheckResult::skip(
+                format!("diagnostics.{name}.fmt"),
+                0,
+                "skipped with extra args",
+            ));
+            out.checks.push(CheckResult::skip(
+                format!("diagnostics.{name}.clippy"),
+                0,
+                "skipped with extra args",
+            ));
+        }
         let mut test_cmd = cargo_cmd(
             dir,
             TC_HOST,
@@ -1359,7 +1406,7 @@ impl Runner<'_> {
         let hint_dir = dir.clone();
         ensure_miri_sysroot_at(dir, |staging| {
             let mut s = base_cmd(
-                "cargo",
+                rust_tool_bin("cargo"),
                 &[("RUSTUP_AUTO_INSTALL", "0"), ("CARGO_NET_OFFLINE", "true")],
             );
             s.args([TC_NIGHTLY, "miri", "setup"])
@@ -1420,8 +1467,7 @@ impl Runner<'_> {
         j: usize,
         out: &mut StageOut,
     ) -> Result<(), CliError> {
-        let fb = home_sub("KANI_HOME", ".kani").map(|b| b.join("kani-0.69.0/bin/kani-driver"));
-        let Some(drv) = find_tool("kani-driver").or_else(|| fb.filter(|p| p.is_file())) else {
+        let Some(drv) = resolve_kani_driver_with(os_env, exe_dir().as_deref()) else {
             return Err(CliError::missing_tool("kani-driver", TIER3_HINT));
         };
         let (td, jobs) = (
@@ -1440,7 +1486,23 @@ impl Runner<'_> {
             .current_dir(&ws.dir);
         #[cfg(unix)]
         c.arg0("cargo-kani");
-        prepend_path(&mut c, drv.parent());
+        let mut path_prefix = Vec::new();
+        if let Some(parent) = drv.parent() {
+            path_prefix.push(parent.to_path_buf());
+        }
+        if let Some(cargo_bin) = home_sub("CARGO_HOME", ".cargo")
+            .map(|d| d.join("bin"))
+            .filter(|p| p.is_dir())
+        {
+            path_prefix.push(cargo_bin);
+        }
+        if let Ok(joined) = env::join_paths(
+            path_prefix
+                .into_iter()
+                .chain(env::var_os("PATH").iter().flat_map(env::split_paths)),
+        ) {
+            c.env("PATH", joined);
+        }
         if let Some(root) = drv.parent().and_then(Path::parent)
             && let Ok(tc) = fs::read_to_string(root.join("rust-toolchain-version"))
             && !tc.trim().is_empty()
@@ -1461,8 +1523,7 @@ impl Runner<'_> {
             .arg("--target-dir")
             .arg(&td)
             .args(["-j", &jobs, "-Z", flag])
-            .args(self.extra)
-            .args(["--cbmc-args", "--unwinding-assertions"]);
+            .args(kani_extra_and_cbmc_args(self.extra));
         self.exec(out, &format!("{lane}.{}", ws.label), "KANI_FAILED", &mut c);
         Ok(())
     }
@@ -1501,11 +1562,7 @@ impl Runner<'_> {
         let (root, lake_args) = parse_lean_extra(self.extra)?;
         check_lake_symlinks(self.repo, "", "up verify --stage lean")?;
         let (lake, sr) = resolve_pinned_lake_and_sysroot()?;
-        let (ulc, eb, nb) = (
-            need("up-lean-check", TIER2_HINT)?,
-            need("leanexport", TIER2_HINT)?,
-            need("nanoda_bin", TIER2_HINT)?,
-        );
+        let (ulc, eb, nb) = resolve_lean_stage_tools_with(&os_env, exe_dir().as_deref())?;
         let lean_thr = if self.cli_jobs.is_some() {
             jobs.clamp(1, 6)
         } else {
@@ -1513,6 +1570,9 @@ impl Runner<'_> {
         };
         let thr = lean_thr.to_string();
         let prep = |c: &mut Command| {
+            for key in LEAN_ENV_SCRUB {
+                c.env_remove(key);
+            }
             c.env("LEAN_NUM_THREADS", &thr);
             if let Some(s) = &sr {
                 c.env("LEAN_SYSROOT", s);
@@ -1551,11 +1611,14 @@ impl Runner<'_> {
                 false
             }
             Err(e) => {
-                let msg = format!("failed to run `lean.build`: {e}");
+                let msg = format!("lean.build: {e}");
                 out.checks
                     .push(CheckResult::fail("lean.build", 0, msg.as_str()));
-                out.failures
-                    .push(Failure::new("IO_ERROR", msg).with_next("up verify --stage lean"));
+                out.failures.push(
+                    Failure::new("IO_ERROR", msg)
+                        .with_next("up verify --stage lean")
+                        .with_exit_code(2),
+                );
                 false
             }
         };
@@ -1674,6 +1737,14 @@ fn fmt_fix_hint(ws: &Workspace, tc: &str) -> String {
     }
 }
 
+fn diag_fmt_fix_hint(repo: &Path, dir: &Path, name: &str) -> String {
+    let rel = dir
+        .strip_prefix(repo)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| format!("verification/diagnostics/{name}"));
+    format!("cargo {TC_HOST} fmt --manifest-path {rel}/Cargo.toml --all")
+}
+
 fn ensure_miri_sysroot_at<F: FnOnce(&Path) -> Result<(), CliError>>(
     dir: PathBuf,
     setup: F,
@@ -1790,7 +1861,7 @@ fn cargo_cmd(
     fast_inc: bool,
     args: &[&str],
 ) -> Command {
-    let mut c = base_cmd("cargo", &[("RUSTUP_AUTO_INSTALL", "0")]);
+    let mut c = base_cmd(rust_tool_bin("cargo"), &[("RUSTUP_AUTO_INSTALL", "0")]);
     if let Some(d) = td {
         configure_warm_cargo(&mut c, d, false, !fast_inc);
     } else {
@@ -2020,15 +2091,23 @@ fn workspace_forbids_unsafe(ws_dir: &Path) -> bool {
                 == Some(&TomlValue::Boolean(true));
             deps_local
                 && (doc.get("package").is_none() || forbids(doc) || (ws_forbids && inh) || {
-                    let roots: Vec<_> = [dir.join("src/lib.rs"), dir.join("src/main.rs")]
+                    let has_custom_target = ["lib", "bin", "test", "example", "bench"]
                         .into_iter()
-                        .filter(|p| p.is_file())
-                        .collect();
-                    !roots.is_empty()
-                        && roots.iter().all(|p| {
-                            fs::read_to_string(p)
-                                .is_ok_and(|r| crate::boundary::has_forbid_unsafe_attr(&r))
-                        })
+                        .any(|k| doc.get(k).is_some())
+                        || doc
+                            .get("package")
+                            .and_then(|p| p.get("build"))
+                            .is_some_and(|v| v != &TomlValue::Boolean(false));
+                    if has_custom_target {
+                        false
+                    } else {
+                        let rs = walk_files(dir, |p| p.extension() == Some(OsStr::new("rs")));
+                        !rs.is_empty()
+                            && rs.iter().all(|p| {
+                                fs::read_to_string(p)
+                                    .is_ok_and(|r| crate::boundary::has_forbid_unsafe_attr(&r))
+                            })
+                    }
                 })
         });
     let lock = ws_dir.join("Cargo.lock");
@@ -2062,18 +2141,21 @@ fn miri_sysroot_key(rustc_vv: &str) -> String {
 }
 
 fn workspace_has_kani(ws_dir: &Path) -> bool {
-    walk_files(ws_dir, |p| p.extension() == Some(OsStr::new("rs")))
-        .into_iter()
-        .any(|p| {
-            fs::read_to_string(p).is_ok_and(|raw| {
-                raw.lines()
-                    .map(str::trim_start)
-                    .filter(|l| !l.starts_with("//"))
-                    .any(|l| {
-                        l.contains("kani::proof") || (l.contains("cfg(") && l.contains("kani"))
-                    })
-            })
+    walk_files(ws_dir, |p| {
+        p.extension() == Some(OsStr::new("rs"))
+            && p.strip_prefix(ws_dir)
+                .ok()
+                .is_some_and(|rel| rel.components().any(|c| c.as_os_str() == OsStr::new("src")))
+    })
+    .into_iter()
+    .any(|p| {
+        fs::read_to_string(p).is_ok_and(|raw| {
+            let clean = strip_rust_comments_and_strings(&raw);
+            clean
+                .lines()
+                .any(|l| l.contains("kani::proof") || (l.contains("cfg(") && l.contains("kani")))
         })
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2104,12 +2186,13 @@ fn build_sanitizer_command(
     extra: &[String],
 ) -> Command {
     let base = [("CARGO_NET_OFFLINE", "true"), ("CARGO_INCREMENTAL", "0")];
+    let cargo = rust_tool_bin("cargo");
     let mut c = if cfg!(target_os = "linux") && kind == SanitizerKind::Tsan {
         let mut s = base_cmd("setarch", &base);
-        s.args([env::consts::ARCH, "-R", "cargo"]);
+        s.args([env::consts::ARCH, "-R"]).arg(&cargo);
         s
     } else {
-        base_cmd("cargo", &base)
+        base_cmd(&cargo, &base)
     };
     let flag = if kind == SanitizerKind::Asan {
         "address"
@@ -2196,11 +2279,155 @@ fn parse_lean_extra(extra: &[String]) -> Result<(Option<String>, Vec<String>), C
                 ));
             }
             root = Some(v.to_string());
+        } else if !a.starts_with('-') {
+            return Err(CliError::usage(
+                format!("bare positional lean module `{a}` is not allowed (use -- --root {a})"),
+                format!("up verify --stage lean -- --root {a}"),
+            ));
         } else {
             out.push(a.clone());
         }
     }
     Ok((root, out))
+}
+
+fn has_elf_target(wss: &[Workspace], extra: &[String]) -> bool {
+    wss.iter().any(Workspace::is_safety)
+        || extra
+            .iter()
+            .any(|a| a == "--crate-dir" || a.starts_with("--crate-dir="))
+}
+
+fn doctest_skip_reason(fast: bool, extra: &[String]) -> Option<&'static str> {
+    if fast {
+        Some("skipped under --fast")
+    } else if !extra.is_empty() {
+        Some("skipped with extra args")
+    } else {
+        None
+    }
+}
+
+fn should_inject_nextest_no_tests_warn(
+    has_nextest: bool,
+    multi_ws: bool,
+    extra: &[String],
+) -> bool {
+    has_nextest
+        && multi_ws
+        && !extra.is_empty()
+        && !extra
+            .iter()
+            .any(|a| a == "--no-tests" || a.starts_with("--no-tests="))
+}
+
+fn kani_extra_and_cbmc_args(extra: &[String]) -> Vec<&str> {
+    if let Some(pos) = extra.iter().position(|a| a == "--cbmc-args") {
+        let mut out: Vec<&str> = extra[..=pos].iter().map(String::as_str).collect();
+        let tail = &extra[pos + 1..];
+        if !tail.iter().any(|a| a == "--unwinding-assertions") {
+            out.push("--unwinding-assertions");
+        }
+        out.extend(tail.iter().map(String::as_str));
+        out
+    } else {
+        let mut out: Vec<&str> = extra.iter().map(String::as_str).collect();
+        out.extend(["--cbmc-args", "--unwinding-assertions"]);
+        out
+    }
+}
+
+fn is_test_check_id(id: &str) -> bool {
+    id.starts_with("nextest.")
+        || id.starts_with("doctest.")
+        || (id.starts_with("diagnostics.") && id.ends_with(".test"))
+        || id.starts_with("miri-tb.")
+        || id.starts_with("miri-sb.")
+        || id.starts_with("asan.")
+        || id.starts_with("tsan.")
+}
+
+fn summarize_test_pass(stdout: &str, stderr: &str) -> String {
+    if let Some(line) = stderr.lines().rev().find(|l| l.contains("Summary ["))
+        && let Some((_, tail)) = line.split_once(": ")
+    {
+        let clean = tail.trim().trim_end_matches(", 0 skipped").trim();
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    let mut seen = false;
+    let mut passed = 0u64;
+    let mut ignored = 0u64;
+    let mut filtered = 0u64;
+    for line in stdout.lines() {
+        let Some((_, rest)) = line.split_once("test result: ok.") else {
+            continue;
+        };
+        seen = true;
+        for part in rest.split(';') {
+            let mut toks = part.split_whitespace();
+            let Some(n) = toks.next().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            match toks.next() {
+                Some("passed") => passed += n,
+                Some("ignored") => ignored += n,
+                Some("filtered") => filtered += n,
+                _ => {}
+            }
+        }
+    }
+    if seen {
+        let mut out = format!("{passed} passed");
+        if ignored > 0 {
+            out.push_str(&format!(", {ignored} ignored"));
+        }
+        if passed == 0 && filtered > 0 {
+            out.push_str(&format!(" ({filtered} filtered)"));
+        }
+        return out;
+    }
+    "ok".to_string()
+}
+
+fn rust_tool_bin(name: &str) -> PathBuf {
+    find_rust_tool(name).unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn resolve_kani_driver_with<F: Fn(&str) -> Option<OsString>>(
+    env_lookup: F,
+    exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let home = env_path(&env_lookup, "HOME");
+    let up_bin = env_path(&env_lookup, "XDG_DATA_HOME")
+        .or_else(|| home.as_ref().map(|h| h.join(".local/share")))
+        .map(|d| d.join("up/bin/kani-driver"));
+    if let Some(p) = up_bin.filter(|p| is_executable_file(p)) {
+        return Some(p);
+    }
+    let kani_home = env_path(&env_lookup, "KANI_HOME")
+        .or_else(|| home.as_ref().map(|h| h.join(".kani")))
+        .map(|b| b.join("kani-0.69.0/bin/kani-driver"));
+    if let Some(p) = kani_home.filter(|p| is_executable_file(p)) {
+        return Some(p);
+    }
+    find_tool_with("kani-driver", env_lookup, exe)
+}
+
+fn resolve_lean_stage_tools_with(
+    env: EnvFn<'_>,
+    exe: Option<&Path>,
+) -> Result<(PathBuf, PathBuf, PathBuf), CliError> {
+    let req = |name: &str, lean: bool| {
+        resolve_tool_with(name, lean, env, exe)
+            .ok_or_else(|| CliError::missing_tool(name, TIER2_HINT))
+    };
+    Ok((
+        req("up-lean-check", false)?,
+        req("leanexport", true)?,
+        req("nanoda_bin", true)?,
+    ))
 }
 
 fn base_cmd(bin: impl AsRef<OsStr>, pairs: &[(&str, &str)]) -> Command {
@@ -2823,6 +3050,7 @@ mod tests {
             ctx: &ctx,
             fast: false,
             explicit: true,
+            multi_ws: false,
             elf_targets: None,
             elf_targets_from_cli: false,
             extra: &[],
@@ -2874,5 +3102,430 @@ mod tests {
         assert!(msg.contains("assertion left != right"));
         let detail = parsed["checks"][0]["detail"].as_str().unwrap();
         assert!(!detail.contains('\n'));
+    }
+
+    #[test]
+    fn exec_missing_binary_names_program_and_exits_2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().to_path_buf(), false);
+        let runner = Runner {
+            repo: tmp.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: true,
+            multi_ws: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &[],
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let mut stage_out = StageOut::default();
+        let mut cmd = Command::new("up-nonexistent-verify-bin");
+        let ok = runner.exec(&mut stage_out, "fmt.qm", "FMT_FAILED", &mut cmd);
+        assert!(!ok);
+        assert_eq!(stage_out.checks.len(), 1);
+        assert_eq!(stage_out.checks[0].status, "FAIL");
+        assert_eq!(stage_out.failures.len(), 1);
+        assert_eq!(stage_out.failures[0].code, "IO_ERROR");
+        assert_eq!(stage_out.failures[0].exit_code, Some(2));
+        assert!(
+            stage_out.failures[0]
+                .message
+                .contains("up-nonexistent-verify-bin")
+        );
+    }
+
+    #[test]
+    fn verify_run_preserves_worker_cli_error_2_and_qemu_timeout_124() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().to_path_buf(), false);
+        let bad_extra = vec!["--bogus-boundary-flag".to_string()];
+        let runner = Runner {
+            repo: tmp.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: true,
+            multi_ws: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &bad_extra,
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let worker_out = runner.exec_job(Job::InProc("boundary"), 1);
+        assert_eq!(worker_out.failures.len(), 1);
+        assert_eq!(worker_out.failures[0].code, "CLI_USAGE");
+        assert_eq!(worker_out.failures[0].exit_code, Some(2));
+        let folded_worker = RunOutcome::from_checks_no_git(
+            "verify",
+            tmp.path(),
+            worker_out.checks,
+            worker_out.failures,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(folded_worker.exit_code, 2);
+        assert_eq!(folded_worker.verdict, "ERROR");
+
+        let cli_fail = CliError::missing_tool("kani-driver", TIER3_HINT).into_failure();
+        let out_err = RunOutcome::from_checks_no_git(
+            "verify",
+            tmp.path(),
+            vec![],
+            vec![Failure::new("NEXTEST_FAILED", "test failed"), cli_fail],
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(out_err.exit_code, 2);
+        assert_eq!(out_err.verdict, "ERROR");
+
+        let qemu_timeout = Failure::new("QEMU_TIMEOUT", "timed out").with_exit_code(124);
+        let out_timeout = RunOutcome::from_checks_no_git(
+            "verify",
+            tmp.path(),
+            vec![],
+            vec![
+                Failure::new("NEXTEST_FAILED", "test failed"),
+                qemu_timeout.clone(),
+            ],
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(out_timeout.exit_code, 124);
+        assert_eq!(out_timeout.verdict, "TIMEOUT");
+
+        let out_err_over_timeout = RunOutcome::from_checks_no_git(
+            "verify",
+            tmp.path(),
+            vec![],
+            vec![
+                qemu_timeout,
+                CliError::config("CONFIG_BAD", "bad config").into_failure(),
+            ],
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(out_err_over_timeout.exit_code, 2);
+        assert_eq!(out_err_over_timeout.verdict, "ERROR");
+    }
+
+    #[test]
+    fn extra_args_skip_companions_cbmc_elf_and_lean() {
+        let empty: Vec<String> = vec![];
+        let filter = vec!["my_test".to_string()];
+        assert_eq!(doctest_skip_reason(false, &empty), None);
+        assert_eq!(
+            doctest_skip_reason(true, &empty),
+            Some("skipped under --fast")
+        );
+        assert_eq!(
+            doctest_skip_reason(false, &filter),
+            Some("skipped with extra args")
+        );
+        assert_eq!(
+            doctest_skip_reason(true, &filter),
+            Some("skipped under --fast")
+        );
+
+        assert!(should_inject_nextest_no_tests_warn(true, true, &filter));
+        assert!(!should_inject_nextest_no_tests_warn(true, false, &filter));
+        assert!(!should_inject_nextest_no_tests_warn(false, true, &filter));
+        assert!(!should_inject_nextest_no_tests_warn(true, true, &empty));
+        let user_no_tests = vec!["--no-tests=pass".to_string(), "my_test".to_string()];
+        assert!(!should_inject_nextest_no_tests_warn(
+            true,
+            true,
+            &user_no_tests
+        ));
+
+        let kani_args_default = ["--harness".into(), "h1".into()];
+        let kani_default = kani_extra_and_cbmc_args(&kani_args_default);
+        assert_eq!(
+            kani_default,
+            vec!["--harness", "h1", "--cbmc-args", "--unwinding-assertions"]
+        );
+        let kani_args_cbmc = [
+            "--harness".into(),
+            "h1".into(),
+            "--cbmc-args".into(),
+            "--object-bits".into(),
+            "12".into(),
+        ];
+        let kani_with_cbmc = kani_extra_and_cbmc_args(&kani_args_cbmc);
+        assert_eq!(
+            kani_with_cbmc
+                .iter()
+                .filter(|&&a| a == "--cbmc-args")
+                .count(),
+            1
+        );
+        assert_eq!(
+            kani_with_cbmc,
+            vec![
+                "--harness",
+                "h1",
+                "--cbmc-args",
+                "--unwinding-assertions",
+                "--object-bits",
+                "12"
+            ]
+        );
+
+        assert!(has_elf_target(&[], &["--crate-dir=/x".into()]));
+        assert!(has_elf_target(&[], &["--crate-dir".into(), "/x".into()]));
+        assert!(!has_elf_target(&[], &["--qemu".into()]));
+
+        let bare_err = parse_lean_extra(&["Foo.Bar".into()]).unwrap_err();
+        assert_eq!(bare_err.exit_code, 2);
+        assert_eq!(bare_err.failure.code, "CLI_USAGE");
+        assert!(bare_err.failure.message.contains("use -- --root Foo.Bar"));
+        let root_ok = parse_lean_extra(&["--root".into(), "Foo.Bar".into()]).unwrap();
+        assert_eq!(root_ok.0.as_deref(), Some("Foo.Bar"));
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let lane_dir = tmp.path().join("verification/diagnostics/fuzz");
+            fs::create_dir_all(&lane_dir).unwrap();
+            let ctx = Ctx::new(tmp.path().to_path_buf(), false);
+            let extra = vec!["only_one".to_string()];
+            let runner = Runner {
+                repo: tmp.path(),
+                ctx: &ctx,
+                fast: false,
+                explicit: true,
+                multi_ws: false,
+                elf_targets: None,
+                elf_targets_from_cli: false,
+                extra: &extra,
+                single: true,
+                cli_jobs: Some(1),
+                nightly_vv: OnceLock::new(),
+                miri_sysroot: OnceLock::new(),
+            };
+            let mut stage_out = StageOut::default();
+            let _ = runner.run_diag("fuzz", &lane_dir, 1, &mut stage_out);
+            let fmt_chk = stage_out
+                .checks
+                .iter()
+                .find(|c| c.id == "diagnostics.fuzz.fmt")
+                .unwrap();
+            assert_eq!(fmt_chk.status, "SKIP");
+            assert_eq!(fmt_chk.detail, "skipped with extra args");
+            let clippy_chk = stage_out
+                .checks
+                .iter()
+                .find(|c| c.id == "diagnostics.fuzz.clippy")
+                .unwrap();
+            assert_eq!(clippy_chk.status, "SKIP");
+            assert_eq!(clippy_chk.detail, "skipped with extra args");
+
+            assert_eq!(
+                diag_fmt_fix_hint(tmp.path(), &lane_dir, "fuzz"),
+                "cargo +1.100.1 fmt --manifest-path verification/diagnostics/fuzz/Cargo.toml --all"
+            );
+            assert_eq!(
+                diag_fmt_fix_hint(Path::new("/other"), &lane_dir, "fuzz"),
+                "cargo +1.100.1 fmt --manifest-path verification/diagnostics/fuzz/Cargo.toml --all"
+            );
+
+            let fmt_tmp = tempfile::tempdir().unwrap();
+            let fmt_lane = fmt_tmp.path().join("verification/diagnostics/fuzz");
+            wr(
+                &fmt_lane,
+                "Cargo.toml",
+                "[workspace]\n[package]\nname = \"fuzz\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            wr(&fmt_lane, "src/lib.rs", "pub fn   bad_fmt(  ){}\n");
+            let fmt_ctx = Ctx::new(fmt_tmp.path().to_path_buf(), false);
+            let fmt_runner = Runner {
+                repo: fmt_tmp.path(),
+                ctx: &fmt_ctx,
+                fast: false,
+                explicit: true,
+                multi_ws: false,
+                elf_targets: None,
+                elf_targets_from_cli: false,
+                extra: &[],
+                single: true,
+                cli_jobs: Some(1),
+                nightly_vv: OnceLock::new(),
+                miri_sysroot: OnceLock::new(),
+            };
+            let mut fmt_out = StageOut::default();
+            let _ = fmt_runner.run_diag("fuzz", &fmt_lane, 1, &mut fmt_out);
+            let fmt_fail = fmt_out
+                .failures
+                .iter()
+                .find(|f| f.code == "FMT_FAILED")
+                .expect("expected diagnostics.fuzz.fmt to fail with FMT_FAILED");
+            assert_eq!(
+                fmt_fail.next_cmd.as_deref(),
+                Some(
+                    "cargo +1.100.1 fmt --manifest-path verification/diagnostics/fuzz/Cargo.toml --all"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn summarize_test_pass_formats_nextest_libtest_zero_and_fallback() {
+        assert_eq!(
+            summarize_test_pass(
+                "",
+                "     Summary [   0.012s] 1 test run: 1 passed, 0 skipped\n"
+            ),
+            "1 passed"
+        );
+        assert_eq!(
+            summarize_test_pass(
+                "",
+                "     Summary [   1.234s] 223 tests run: 221 passed, 2 skipped\n"
+            ),
+            "221 passed, 2 skipped"
+        );
+        let multi = "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n\
+            test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        assert_eq!(summarize_test_pass(multi, ""), "5 passed, 1 ignored");
+        let zero = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out\n";
+        assert_eq!(summarize_test_pass(zero, ""), "0 passed (12 filtered)");
+        assert_eq!(summarize_test_pass("done\n", ""), "ok");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_lean_stage_tools_and_kani_pinning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        let elan = tmp.path().join("elan");
+        let kani_home = tmp.path().join("kani");
+        let stale_path = tmp.path().join("stale-path");
+        let up_bin = xdg.join("up/bin");
+        let nanoda_tc = xdg.join("up/toolchains/nanoda/bin");
+        let v4360 = elan.join("toolchains/leanprover--lean4---v4.36.0/bin");
+        let elan_shim = elan.join("bin");
+        let kani_tc = kani_home.join("kani-0.69.0/bin");
+        let mk_exec = |p: &Path| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let ulc_pinned = up_bin.join("up-lean-check");
+        let exp_pinned = v4360.join("leanexport");
+        let nan_old = v4360.join("nanoda_bin");
+        let nan_0431 = nanoda_tc.join("nanoda_bin");
+        let shim_exp = elan_shim.join("leanexport");
+        let kani_path_bin = stale_path.join("kani-driver");
+        let kani_home_bin = kani_tc.join("kani-driver");
+        let kani_up_bin = up_bin.join("kani-driver");
+        for p in [
+            &ulc_pinned,
+            &exp_pinned,
+            &nan_old,
+            &nan_0431,
+            &shim_exp,
+            &kani_path_bin,
+        ] {
+            mk_exec(p);
+        }
+
+        let joined_path = env::join_paths([&elan_shim, &stale_path]).unwrap();
+        let lk = |k: &str| match k {
+            "XDG_DATA_HOME" => Some(xdg.as_os_str().to_os_string()),
+            "ELAN_HOME" => Some(elan.as_os_str().to_os_string()),
+            "KANI_HOME" => Some(kani_home.as_os_str().to_os_string()),
+            "PATH" => Some(joined_path.clone()),
+            _ => None,
+        };
+        let (ulc, eb, nb) = resolve_lean_stage_tools_with(&lk, None).unwrap();
+        assert_eq!(ulc, ulc_pinned);
+        assert_eq!(eb, exp_pinned);
+        assert_eq!(nb, nan_0431);
+
+        assert_eq!(resolve_kani_driver_with(lk, None), Some(kani_path_bin));
+        mk_exec(&kani_home_bin);
+        assert_eq!(resolve_kani_driver_with(lk, None), Some(kani_home_bin));
+        mk_exec(&kani_up_bin);
+        assert_eq!(resolve_kani_driver_with(lk, None), Some(kani_up_bin));
+    }
+
+    #[test]
+    fn workspace_forbids_unsafe_walks_all_rs_and_fails_closed_on_custom_targets() {
+        let missing_test_forbid = tempfile::tempdir().unwrap();
+        wr(
+            missing_test_forbid.path(),
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+        );
+        wr(
+            missing_test_forbid.path(),
+            "src/lib.rs",
+            "#![forbid(unsafe_code)]\npub fn ok() {}\n",
+        );
+        wr(
+            missing_test_forbid.path(),
+            "tests/t.rs",
+            "#[test]\nfn t() {}\n",
+        );
+        assert!(!workspace_forbids_unsafe(missing_test_forbid.path()));
+
+        let custom_test_table = tempfile::tempdir().unwrap();
+        wr(
+            custom_test_table.path(),
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n[[test]]\nname = \"ext\"\npath = \"custom/t.rs\"\n",
+        );
+        wr(
+            custom_test_table.path(),
+            "src/lib.rs",
+            "#![forbid(unsafe_code)]\npub fn ok() {}\n",
+        );
+        assert!(!workspace_forbids_unsafe(custom_test_table.path()));
+
+        let custom_build = tempfile::tempdir().unwrap();
+        wr(
+            custom_build.path(),
+            "Cargo.toml",
+            "[package]\nname = \"a\"\nbuild = \"build.rs\"\n",
+        );
+        wr(
+            custom_build.path(),
+            "src/lib.rs",
+            "#![forbid(unsafe_code)]\npub fn ok() {}\n",
+        );
+        assert!(!workspace_forbids_unsafe(custom_build.path()));
+
+        let manifest_forbid = tempfile::tempdir().unwrap();
+        wr(
+            manifest_forbid.path(),
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n[lints.rust]\nunsafe_code = \"forbid\"\n",
+        );
+        wr(manifest_forbid.path(), "src/lib.rs", "pub fn ok() {}\n");
+        wr(manifest_forbid.path(), "tests/t.rs", "#[test]\nfn t() {}\n");
+        assert!(workspace_forbids_unsafe(manifest_forbid.path()));
+
+        let kani_dir = tempfile::tempdir().unwrap();
+        wr(
+            kani_dir.path(),
+            "src/lib.rs",
+            "//! let _ = \"#[kani::proof]\";\nconst S: &str = \"#[cfg(kani)]\";\npub fn ok() {}\n",
+        );
+        wr(
+            kani_dir.path(),
+            "tests/only_test.rs",
+            "#[kani::proof]\nfn ignored_in_tests() {}\n",
+        );
+        assert!(!workspace_has_kani(kani_dir.path()));
+        wr(
+            kani_dir.path(),
+            "src/proofs.rs",
+            "#[cfg(kani)]\n#[kani::proof]\nfn real_harness() {}\n",
+        );
+        assert!(workspace_has_kani(kani_dir.path()));
     }
 }

@@ -2,7 +2,7 @@
 
 //! Sound `.stack_sizes` + 4-ISA `llvm-objdump` call-graph + memoized DFS + IRQ stack bound analyzer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -31,13 +31,19 @@ pub struct StackReport {
 
 const ARM_STEMS: &str = "b bl bx blx bxj cbz cbnz tbb tbh push pop ldm ldmia ldmfd ldmdb \
     ldmib ldmda ldmed ldmfa ldmea stm stmia stmdb stmfd stmib stmda stmed stmfa stmea \
-    ldr ldrb ldrh ldrd str strb strh strd add adds addw adc adcs \
+    ldr ldrb ldrh ldrd ldrexd str strb strh strd add adds addw adc adcs \
     sub subs subw sbc sbcs rsb mov movs movw movt mvn and ands orr eor bic bics bfc bfi \
-    lsl lsls lsr lsrs asr asrs ror mul mla mls cmp cmn tst teq adr udf bkpt svc hlt hvc \
+    lsl lsls lsr lsrs asr asrs ror mul mla mls umull umulls smull smulls umlal umlals \
+    smlal smlals umaal cmp cmn tst teq adr udf bkpt svc hlt hvc \
     smc eret wfi nop rfe rfeia rfedb rfefd";
 const ARM_CONDS: &str = "eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al";
 const ARM_NO_DST: &str = "str strb strh strd stm stmia stmdb stmfd stmib stmda stmed stmfa stmea \
     cmp cmn tst teq push nop";
+const A64_PURE_STORES: &str = "str strb strh stur sturb sturh sttr sttrb sttrh \
+    stlr stlrb stlrh stlur stlurb stlurh stp stnp";
+const A64_OP1_ATOMICS: [&str; 9] = [
+    "swp", "ldadd", "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin",
+];
 const A64_FP: &str = "scvtf ucvtf fmov fmla fmls fnmla fnmls fcmeq fcmge fcmgt fcmle fcmlt \
     fabs fneg fadd faddp fsub fmul fmulx fnmul fdiv fsqrt fmadd fmsub fnmadd fnmsub \
     fcmp fcmpe fccmp fccmpe fcsel";
@@ -261,6 +267,16 @@ fn is_a64_branch(m: &str) -> bool {
     has("b cbz cbnz tbz tbnz", m) || m.starts_with("b.") || m.starts_with("bc.")
 }
 
+fn is_direct_branch(isa: Isa, mn: &str) -> bool {
+    match isa {
+        Isa::Thumb2 | Isa::Arm => matches!(arm_stem(mn).0, "b" | "cbz" | "cbnz" | "bl" | "blx"),
+        Isa::AArch64 => is_a64_branch(mn) || mn == "bl",
+        Isa::Rv32Imac => {
+            matches!(mn, "j" | "c.j" | "tail" | "jal" | "c.jal" | "call") || has(RV32_BR, mn)
+        }
+    }
+}
+
 fn is_hw_float(isa: Isa, mn: &str, rest: &str) -> bool {
     match isa {
         Isa::Thumb2 | Isa::Arm => mn.starts_with('v'),
@@ -344,12 +360,20 @@ fn mem_writeback_base(rest: &str) -> Option<&str> {
     inside.split(',').next().map(str::trim)
 }
 
-fn arm_mov_sp_align(insns: &[Insn<'_>], idx: usize, fn_start: u64, reg: u8) -> Option<u64> {
+fn arm_mov_sp_align(
+    insns: &[Insn<'_>],
+    idx: usize,
+    fn_start: u64,
+    reg: u8,
+    branch_targets: &HashSet<u64>,
+) -> Option<u64> {
     let mut align = 1u64;
+    let mut next_addr = insns[idx].addr;
     for prev in insns[idx.saturating_sub(16)..idx].iter().rev() {
-        if prev.addr < fn_start {
-            break;
+        if prev.addr < fn_start || branch_targets.contains(&next_addr) {
+            return None;
         }
+        next_addr = prev.addr;
         let (st, cond) = arm_stem(&prev.mn);
         let is_br = has("b bl bx blx bxj cbz cbnz tbb tbh", st) || st.starts_with("rfe");
         if cond || st.starts_with("it") || is_br {
@@ -369,6 +393,8 @@ fn arm_mov_sp_align(insns: &[Insn<'_>], idx: usize, fn_start: u64, reg: u8) -> O
             return None;
         }
         let dual_dst = st.starts_with("ldrd")
+            || st.starts_with("ldrexd")
+            || st.starts_with("umaal")
             || st.starts_with("umull")
             || st.starts_with("smull")
             || st.starts_with("umlal")
@@ -422,15 +448,23 @@ fn arm_mov_sp_align(insns: &[Insn<'_>], idx: usize, fn_start: u64, reg: u8) -> O
     None
 }
 
-fn a64_from_sp(insns: &[Insn<'_>], idx: usize, fn_start: u64, reg: &str) -> bool {
+fn a64_from_sp(
+    insns: &[Insn<'_>],
+    idx: usize,
+    fn_start: u64,
+    reg: &str,
+    branch_targets: &HashSet<u64>,
+) -> bool {
     let Some(num) = reg.strip_prefix('x') else {
         return false;
     };
     let w_alias = format!("w{num}");
+    let mut next_addr = insns[idx].addr;
     for prev in insns[idx.saturating_sub(12)..idx].iter().rev() {
-        if prev.addr < fn_start {
+        if prev.addr < fn_start || branch_targets.contains(&next_addr) {
             return false;
         }
+        next_addr = prev.addr;
         if is_a64_branch(&prev.mn)
             || matches!(prev.mn.as_str(), "bl" | "ret")
             || has(A64_IND, &prev.mn)
@@ -440,15 +474,27 @@ fn a64_from_sp(insns: &[Insn<'_>], idx: usize, fn_start: u64, reg: &str) -> bool
         if mem_writeback_base(prev.rest).is_some_and(|b| b.eq_ignore_ascii_case(reg)) {
             return false;
         }
-        if prev.mn.starts_with("st") || has("cmp cmn tst ccmp ccmn", &prev.mn) {
+        // Only pure stores (no status/result register) and flag-only comparisons can be skipped;
+        // store-exclusives (`stxr*`/`stlxr*`/`stxp`/`stlxp`) and `cas*` write their first operand.
+        if has(A64_PURE_STORES, &prev.mn) || has("cmp cmn tst ccmp ccmn", &prev.mn) {
             continue;
         }
         let (dst, op1, op2) = ops3(prev.rest);
         let dst_lc = dst.to_ascii_lowercase();
         let op1_lc = op1.to_ascii_lowercase();
-        if prev.mn.starts_with("ldp") || prev.mn.starts_with("ldxp") || prev.mn.starts_with("ldnp")
-        {
+        let dual_dst = prev.mn.starts_with("ldp")
+            || prev.mn.starts_with("ldxp")
+            || prev.mn.starts_with("ldaxp")
+            || prev.mn.starts_with("ldnp")
+            || prev.mn.starts_with("casp");
+        if dual_dst {
             if dst_lc == reg || dst_lc == w_alias || op1_lc == reg || op1_lc == w_alias {
+                return false;
+            }
+            continue;
+        }
+        if A64_OP1_ATOMICS.iter().any(|p| prev.mn.starts_with(p)) {
+            if op1_lc == reg || op1_lc == w_alias {
                 return false;
             }
             continue;
@@ -476,7 +522,13 @@ fn a64_from_sp(insns: &[Insn<'_>], idx: usize, fn_start: u64, reg: &str) -> bool
 }
 
 /// Verify static SP adjustment; returns `Some(realign_bytes)` (`1` if none) or `None` if dynamic.
-fn check_sp_align(isa: Isa, insns: &[Insn<'_>], idx: usize, fn_start: u64) -> Option<u64> {
+fn check_sp_align(
+    isa: Isa,
+    insns: &[Insn<'_>],
+    idx: usize,
+    fn_start: u64,
+    branch_targets: &HashSet<u64>,
+) -> Option<u64> {
     let i = &insns[idx];
     let (dst, op1, op2) = ops3(i.rest);
     match isa {
@@ -510,7 +562,7 @@ fn check_sp_align(isa: Isa, insns: &[Insn<'_>], idx: usize, fn_start: u64) -> Op
                 "bfc" => bfc_align(op1, op2),
                 "mov" | "movs" => match arm_reg(op1) {
                     Some(7 | 11 | 13) => Some(1),
-                    Some(reg) => arm_mov_sp_align(insns, idx, fn_start, reg),
+                    Some(reg) => arm_mov_sp_align(insns, idx, fn_start, reg, branch_targets),
                     None => None,
                 },
                 _ => None,
@@ -536,7 +588,7 @@ fn check_sp_align(isa: Isa, insns: &[Insn<'_>], idx: usize, fn_start: u64) -> Op
                 "and" => {
                     let align = mask_align(signed_int(op2)?, false, false)?;
                     let src = op1.to_ascii_lowercase();
-                    let ok = src == "sp" || a64_from_sp(insns, idx, fn_start, &src);
+                    let ok = src == "sp" || a64_from_sp(insns, idx, fn_start, &src, branch_targets);
                     ok.then_some(align)
                 }
                 "mov" => is_sp_fp(op1).then_some(1),
@@ -705,7 +757,14 @@ impl Graph<'_> {
             self.ierr("UNRESOLVED_CALL_TARGET", &w, span.0, i);
         }
     }
-    fn audit_insn(&mut self, isa: Isa, insns: &[Insn<'_>], idx: usize, span: (u64, u64)) {
+    fn audit_insn(
+        &mut self,
+        isa: Isa,
+        insns: &[Insn<'_>],
+        idx: usize,
+        span: (u64, u64),
+        branch_targets: &HashSet<u64>,
+    ) {
         const ICT: &str = "INDIRECT_CONTROL_TRANSFER";
         const IC: &str = "INDIRECT_CALL";
         let (i, o) = (&insns[idx], span.0);
@@ -715,7 +774,7 @@ impl Graph<'_> {
         if is_hw_float(isa, &i.mn, i.rest) {
             self.ierr("FORBIDDEN_HW_FLOAT_INSN", "HW FP/NEON", o, i);
         }
-        match check_sp_align(isa, insns, idx, o) {
+        match check_sp_align(isa, insns, idx, o, branch_targets) {
             Some(align) if align > 1 => {
                 let entry = self.realign.entry(o).or_insert(0);
                 *entry = (*entry).max(align);
@@ -836,12 +895,28 @@ pub fn analyze_stack_from_disasm(
 
     for (sec_name, _, insns) in &text_secs {
         let maps = audit.map_syms.get(*sec_name);
-        for (idx, i) in insns.iter().enumerate() {
-            let is_d = maps.is_some_and(|m| {
-                let p = m.partition_point(|(a, _)| *a <= i.addr);
+        let is_data = |addr: u64| {
+            maps.is_some_and(|m| {
+                let p = m.partition_point(|(a, _)| *a <= addr);
                 p > 0 && m[p - 1].1
-            });
-            if is_d {
+            })
+        };
+        let mut fn_targets: BTreeMap<u64, HashSet<u64>> = BTreeMap::new();
+        for i in insns {
+            if is_data(i.addr) || is_undecoded_insn(&i.mn) || !is_direct_branch(isa, &i.mn) {
+                continue;
+            }
+            if let Some(span) = owner_of(&g.spans, i.addr)
+                && let Some(t) = branch_target(i.rest, isa)
+                && t >= span.0
+                && t < span.1
+            {
+                fn_targets.entry(span.0).or_default().insert(t);
+            }
+        }
+        let empty_targets = HashSet::new();
+        for (idx, i) in insns.iter().enumerate() {
+            if is_data(i.addr) {
                 continue;
             }
             if is_undecoded_insn(&i.mn) {
@@ -860,7 +935,10 @@ pub fn analyze_stack_from_disasm(
                 continue;
             }
             match owner_of(&g.spans, i.addr) {
-                Some(span) => g.audit_insn(isa, insns, idx, span),
+                Some(span) => {
+                    let targets = fn_targets.get(&span.0).unwrap_or(&empty_targets);
+                    g.audit_insn(isa, insns, idx, span, targets);
+                }
                 None if !matches!(i.mn.as_str(), "nop" | "nop.w" | "c.nop") => {
                     g.err(
                         "UNMAPPED_TEXT_INSN",
@@ -1431,5 +1509,208 @@ mod tests {
                 rep.errors
             );
         }
+    }
+
+    #[test]
+    fn backwalk_rejects_a64_store_exclusive_arm_dual_dst_and_cfg_join_targets() {
+        // 1. AArch64 store-exclusive and atomic instructions that write their tracked register.
+        let a64 = find_target("aarch64-unknown-none-softfloat").unwrap();
+        let a64_audit = make_audit(a64, 0x4000_0100, &[("_start", 0x4000_0100, 0x20, Some(64))]);
+        for clobber in [
+            "stxr w9, x0, [x1]",
+            "stlxr w9, x0, [x1]",
+            "stxp w9, x0, x1, [x2]",
+            "stlxp w9, x0, x1, [x2]",
+            "stxrb w9, w0, [x1]",
+            "stlxrh w9, w0, [x1]",
+            "cas x9, x0, [x1]",
+            "casal w9, w0, [x1]",
+            "casp x8, x9, x0, x1, [x2]",
+            "ldadd x0, x9, [x1]",
+        ] {
+            let disasm = format!(
+                "Disassembly of section .text:\n\
+                 0000000040000100 <_start>:\n\
+                 40000100:\tsub x9, sp, #0x40\n\
+                 40000104:\t{clobber}\n\
+                 40000108:\tand sp, x9, #0xffffffffffffffc0\n\
+                 4000010c:\tret\n"
+            );
+            let rep = analyze_stack_from_disasm(&a64_audit, &disasm, a64, 4096, "a64.elf");
+            assert!(
+                rep.errors.iter().any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+                "AArch64 `{clobber}` must invalidate x9: {:?}",
+                rep.errors
+            );
+        }
+        // Store-exclusive targeting an unrelated status register preserves x9.
+        let a64_unrelated_stxr = r#"Disassembly of section .text:
+0000000040000100 <_start>:
+40000100:	sub x9, sp, #0x40
+40000104:	stxr w0, x9, [x1]
+40000108:	and sp, x9, #0xffffffffffffffc0
+4000010c:	ret
+"#;
+        let a64_ok =
+            analyze_stack_from_disasm(&a64_audit, a64_unrelated_stxr, a64, 4096, "a64.elf");
+        assert!(a64_ok.ok, "unexpected errors: {:?}", a64_ok.errors);
+
+        // 2. ARM/Thumb2 dual-destination `umaal`/`ldrexd` and conditional `umullne` stems.
+        assert_eq!(arm_stem("umullne"), ("umull", true));
+        assert_eq!(arm_stem("smullne"), ("smull", true));
+        assert_eq!(arm_stem("umlalne"), ("umlal", true));
+        assert_eq!(arm_stem("smlalne"), ("smlal", true));
+        assert_eq!(arm_stem("umaalne"), ("umaal", true));
+        assert_eq!(arm_stem("ldrexdne"), ("ldrexd", true));
+
+        let arm = find_target("armv7r-none-eabihf").unwrap();
+        let arm_audit = make_audit(arm, 0x100, &[("_start", 0x100, 0x20, Some(32))]);
+        for clobber in [
+            "umaal r0, r4, r1, r2",
+            "ldrexd r0, r4, [r1]",
+            "umullne r0, r4, r1, r2",
+            "umullne r0, r1, r2, r3",
+        ] {
+            let disasm = format!(
+                "Disassembly of section .text:\n\
+                 00000100 <_start>:\n\
+                  100:\tmov r4, sp\n\
+                  104:\t{clobber}\n\
+                  108:\tmov sp, r4\n\
+                  10c:\tbx lr\n"
+            );
+            let rep = analyze_stack_from_disasm(&arm_audit, &disasm, arm, 4096, "arm.elf");
+            assert!(
+                rep.errors.iter().any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+                "ARM `{clobber}` must invalidate r4: {:?}",
+                rep.errors
+            );
+        }
+
+        // 3. CFG join targets inside `(def..idx]` fail closed on both ARM/Thumb2 and AArch64.
+        let thumb = find_target("thumbv7em-none-eabihf").unwrap();
+        let thumb_audit = make_audit(thumb, 0x100, &[("_start", 0x100, 0x20, Some(32))]);
+        let thumb_join_mid = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	cbz r0, 0x106
+ 102:	mov r4, sp
+ 104:	bfc r4, #0, #6
+ 106:	str r0, [sp]
+ 108:	mov sp, r4
+ 10a:	bx lr
+"#;
+        let rep_mid =
+            analyze_stack_from_disasm(&thumb_audit, thumb_join_mid, thumb, 4096, "thumb.elf");
+        assert!(
+            rep_mid
+                .errors
+                .iter()
+                .any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+            "Thumb2 join at intermediate insn must fail closed: {:?}",
+            rep_mid.errors
+        );
+
+        let thumb_join_idx = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	cbz r0, 0x106
+ 102:	mov r4, sp
+ 104:	bfc r4, #0, #6
+ 106:	mov sp, r4
+ 108:	bx lr
+"#;
+        let rep_idx =
+            analyze_stack_from_disasm(&thumb_audit, thumb_join_idx, thumb, 4096, "thumb.elf");
+        assert!(
+            rep_idx
+                .errors
+                .iter()
+                .any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+            "Thumb2 join at idx must fail closed: {:?}",
+            rep_idx.errors
+        );
+
+        let thumb_back_join = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	mov r4, sp
+ 102:	bfc r4, #0, #6
+ 106:	mov sp, r4
+ 108:	cmp r0, #0
+ 10a:	beq 0x102
+ 10c:	bx lr
+"#;
+        let rep_back =
+            analyze_stack_from_disasm(&thumb_audit, thumb_back_join, thumb, 4096, "thumb.elf");
+        assert!(
+            rep_back
+                .errors
+                .iter()
+                .any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+            "Thumb2 backward join inside (def..idx] must fail closed: {:?}",
+            rep_back.errors
+        );
+
+        // Jumping to `def` itself is a legitimate epilogue join and stays accepted.
+        let thumb_join_def = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	cbz r0, 0x104
+ 102:	nop
+ 104:	sub.w r4, r7, #0x1c
+ 108:	mov sp, r4
+ 10a:	bx lr
+"#;
+        let rep_def_ok =
+            analyze_stack_from_disasm(&thumb_audit, thumb_join_def, thumb, 4096, "thumb.elf");
+        assert!(rep_def_ok.ok, "unexpected errors: {:?}", rep_def_ok.errors);
+
+        let a64_join_mid = r#"Disassembly of section .text:
+0000000040000100 <_start>:
+40000100:	b.eq 0x40000108
+40000104:	sub x9, sp, #0x40
+40000108:	str x28, [sp, #0x10]
+4000010c:	and sp, x9, #0xffffffffffffffc0
+40000110:	ret
+"#;
+        let rep_a64_mid = analyze_stack_from_disasm(&a64_audit, a64_join_mid, a64, 4096, "a64.elf");
+        assert!(
+            rep_a64_mid
+                .errors
+                .iter()
+                .any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+            "AArch64 join at intermediate store must fail closed: {:?}",
+            rep_a64_mid.errors
+        );
+
+        let a64_join_idx = r#"Disassembly of section .text:
+0000000040000100 <_start>:
+40000100:	cbz x0, 0x4000010c
+40000104:	sub x9, sp, #0x40
+40000108:	str x28, [sp, #0x10]
+4000010c:	and sp, x9, #0xffffffffffffffc0
+40000110:	ret
+"#;
+        let rep_a64_idx = analyze_stack_from_disasm(&a64_audit, a64_join_idx, a64, 4096, "a64.elf");
+        assert!(
+            rep_a64_idx
+                .errors
+                .iter()
+                .any(|e| e.code == "DYNAMIC_SP_ADJUSTMENT"),
+            "AArch64 join at idx must fail closed: {:?}",
+            rep_a64_idx.errors
+        );
+
+        let a64_join_def = r#"Disassembly of section .text:
+0000000040000100 <_start>:
+40000100:	cbz x0, 0x40000104
+40000104:	sub x9, sp, #0x40
+40000108:	str x28, [sp, #0x10]
+4000010c:	and sp, x9, #0xffffffffffffffc0
+40000110:	ret
+"#;
+        let rep_a64_def = analyze_stack_from_disasm(&a64_audit, a64_join_def, a64, 4096, "a64.elf");
+        assert!(
+            rep_a64_def.ok,
+            "unexpected errors: {:?}",
+            rep_a64_def.errors
+        );
     }
 }

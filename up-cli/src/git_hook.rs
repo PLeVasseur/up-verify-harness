@@ -16,7 +16,7 @@ use serde::Deserialize;
 use crate::cli::{GitHookArgs, GitHookCommand};
 use crate::common::{
     CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path, exit_status_code,
-    format_cmd_failure,
+    format_cmd_failure, spawn_io_err,
 };
 
 const MAX_SUBJECT_CHARS: usize = 72;
@@ -702,34 +702,38 @@ impl Guard {
         cmd.args(base.split(' ')).arg(&self.repo);
         cmd.args(args.split(' ')).env("GIT_TERMINAL_PROMPT", "0");
         cmd.env_remove("MIMALLOC_PURGE_DELAY");
-        let out = if let Some(data) = sin {
-            cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-            let mut child = cmd.spawn()?;
-            let w = child.stdin.take().expect("stdin").write_all(data);
-            if let Err(e) = w
-                && e.kind() != io::ErrorKind::BrokenPipe
-            {
-                return Err(e.into());
-            }
-            child.wait_with_output()?
-        } else {
-            cmd.output()?
-        };
-        if !out.status.success() {
-            let err_s = String::from_utf8_lossy(&out.stderr);
-            let out_s = String::from_utf8_lossy(&out.stdout);
-            let (_, diag) = format_cmd_failure(&err_s, &out_s, "git command failed");
-            let rc = exit_status_code(out.status);
-            let m = format!("git rc={rc}: {diag}");
-            return Err(CliError::config("GIT_COMMAND_FAILED", m));
-        }
-        Ok(out.stdout)
+        run_git_cmd(&mut cmd, sin)
     }
 
     fn git_str(&self, args: &str, sin: Option<&[u8]>) -> Result<String, CliError> {
         Ok(String::from_utf8_lossy(&self.git(args, sin)?).into_owned())
     }
+}
+
+fn run_git_cmd(cmd: &mut Command, sin: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
+    let out = if let Some(data) = sin {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| spawn_io_err(cmd, e))?;
+        let w = child.stdin.take().expect("stdin").write_all(data);
+        if let Err(e) = w
+            && e.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(e.into());
+        }
+        child.wait_with_output()?
+    } else {
+        cmd.output().map_err(|e| spawn_io_err(cmd, e))?
+    };
+    if !out.status.success() {
+        let err_s = String::from_utf8_lossy(&out.stderr);
+        let out_s = String::from_utf8_lossy(&out.stdout);
+        let (_, diag) = format_cmd_failure(&err_s, &out_s, "git command failed");
+        let rc = exit_status_code(out.status);
+        let m = format!("git rc={rc}: {diag}");
+        return Err(CliError::config("GIT_COMMAND_FAILED", m));
+    }
+    Ok(out.stdout)
 }
 
 fn trim_opt(s: &str) -> Option<String> {
@@ -1594,6 +1598,26 @@ mod tests {
         has(
             &push(&g2, "origin", "file:///tmp/my-private-ops.git", ""),
             "PRIVATE_REPO_PUSH_MISMATCH",
+        );
+    }
+
+    #[test]
+    fn git_spawn_failure_names_missing_binary() {
+        let mut cmd_out = Command::new("up-nonexistent-git-probe");
+        let err_out = run_git_cmd(&mut cmd_out, None).unwrap_err();
+        assert_eq!(err_out.exit_code, 2);
+        assert_eq!(err_out.failure.code, "IO_ERROR");
+        assert!(err_out.failure.message.contains("up-nonexistent-git-probe"));
+
+        let mut cmd_in = Command::new("up-nonexistent-git-probe-stdin");
+        let err_in = run_git_cmd(&mut cmd_in, Some(b"data")).unwrap_err();
+        assert_eq!(err_in.exit_code, 2);
+        assert_eq!(err_in.failure.code, "IO_ERROR");
+        assert!(
+            err_in
+                .failure
+                .message
+                .contains("up-nonexistent-git-probe-stdin")
         );
     }
 }

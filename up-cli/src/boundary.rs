@@ -14,7 +14,9 @@ use toml::{Table, Value as TomlValue};
 use walkdir::WalkDir;
 
 use crate::cli::BoundaryArgs;
-use crate::common::{CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or};
+use crate::common::{
+    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, strip_rust_comments_and_strings,
+};
 use crate::registry::{CANONICAL_QM_README_GLOSS, Registry, RepoEntry, WorkspaceProfile};
 
 // Defensive guard preventing accidental reintroduction of retired C-ABI crates.
@@ -1619,7 +1621,13 @@ impl Auditor<'_> {
 fn boundary_next_hint(code: &str, loc: &str) -> String {
     match code {
         "QM_MISSING_README_GLOSS" => format!("add verbatim to README.md: {CANONICAL_QM_README_GLOSS}"),
-        "MISSING_WORKSPACE_LOCKFILE" | "DIAG_LANE_LOCKFILE_MISSING" | "INVALID_CARGO_LOCK" => {
+        "DIAG_LANE_LOCKFILE_MISSING" => {
+            format!(
+                "generate and commit `{loc}` with `cargo +1.100.1 generate-lockfile --offline --manifest-path {}`",
+                loc.replace("Cargo.lock", "Cargo.toml")
+            )
+        }
+        "MISSING_WORKSPACE_LOCKFILE" | "INVALID_CARGO_LOCK" => {
             format!(
                 "generate and commit `{loc}` with `cargo generate-lockfile --manifest-path {}`",
                 loc.replace("Cargo.lock", "Cargo.toml")
@@ -1653,53 +1661,44 @@ fn boundary_next_hint(code: &str, loc: &str) -> String {
     }
 }
 
-fn strip_comments(mut s: &str, in_blk: &mut bool) -> String {
-    if *in_blk {
-        let Some((_, r)) = s.split_once("*/") else {
-            return String::new();
-        };
-        (*in_blk, s) = (false, r);
-    }
-    let mut out = String::new();
-    while let Some((b, a)) = s.split_once("/*") {
-        out.push_str(b);
-        if let Some((_, r)) = a.split_once("*/") {
-            s = r;
-        } else {
-            *in_blk = true;
-            s = "";
-            break;
-        }
-    }
-    out.push_str(s);
-    out.split_once("//")
-        .map_or(out.as_str(), |(c, _)| c)
-        .trim()
-        .to_string()
-}
-
 fn has_crate_attr(raw: &str, mut pred: impl FnMut(&str) -> bool) -> bool {
-    let (mut in_blk, mut in_attr) = (false, false);
-    for line in raw.strip_prefix('\u{feff}').unwrap_or(raw).lines() {
-        let s = strip_comments(line, &mut in_blk);
-        if s.is_empty() {
-            continue;
-        }
-        if in_attr {
-            if s.contains(']') {
-                in_attr = false;
+    let clean = strip_rust_comments_and_strings(raw);
+    let mut rest = clean.trim_start();
+    while rest.starts_with("#!") {
+        let after_bang = rest[2..].trim_start();
+        let Some(after_open) = after_bang.strip_prefix('[') else {
+            break;
+        };
+        let mut depth = 1usize;
+        let mut end = None;
+        for (idx, b) in after_open.bytes().enumerate() {
+            match b {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
             }
-            continue;
         }
-        let compact = s.replace([' ', '\t'], "");
+        let Some(end_idx) = end else {
+            break;
+        };
+        let mut compact = String::with_capacity(end_idx + 4);
+        compact.push_str("#![");
+        for ch in after_open[..end_idx].chars() {
+            if !ch.is_ascii_whitespace() {
+                compact.push(ch);
+            }
+        }
+        compact.push(']');
         if pred(&compact) {
             return true;
         }
-        if compact.starts_with("#!") {
-            in_attr = !compact.contains(']');
-        } else {
-            break;
-        }
+        rest = after_open[end_idx + 1..].trim_start();
     }
     false
 }
@@ -1717,33 +1716,30 @@ pub(crate) fn has_forbid_unsafe_attr(raw: &str) -> bool {
 }
 
 fn split_cfg_attr(inner: &str) -> Option<(&str, &str)> {
-    let (mut depth, mut in_str, mut split_at) = (1usize, false, None);
+    let mut depth = 1usize;
+    let mut split_at = None;
     for (i, ch) in inner.char_indices() {
-        if ch == '"' {
-            in_str = !in_str;
-        } else if !in_str {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return split_at.map(|k| (&inner[..k], &inner[k + 1..i]));
-                    }
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return split_at.map(|k| (&inner[..k], &inner[k + 1..i]));
                 }
-                ',' if depth == 1 && split_at.is_none() => split_at = Some(i),
-                _ => {}
             }
+            ',' if depth == 1 && split_at.is_none() => split_at = Some(i),
+            _ => {}
         }
     }
     None
 }
 
 fn scan_cfg_miri(raw: &str, in_tests: bool) -> Vec<usize> {
-    let mut in_blk = false;
-    let lines: Vec<(usize, String)> = raw
+    let clean = strip_rust_comments_and_strings(raw);
+    let lines: Vec<(usize, &str)> = clean
         .lines()
         .enumerate()
-        .map(|(i, l)| (i + 1, strip_comments(l, &mut in_blk)))
+        .map(|(i, l)| (i + 1, l.trim()))
         .collect();
     let has_not_miri = |s: &str| {
         s.match_indices("not(").any(|(pos, _)| {
@@ -1766,22 +1762,23 @@ fn scan_cfg_miri(raw: &str, in_tests: bool) -> Vec<usize> {
     };
     let mut hits = BTreeSet::new();
     for i in 0..lines.len() {
-        let (ln, code) = &lines[i];
+        let (ln, code) = lines[i];
         if code.is_empty() {
             continue;
         }
-        let (mut win, mut end) = (code.clone(), i);
+        let mut win = code.to_string();
+        let mut end = i;
         while win.matches('(').count() > win.matches(')').count() && end + 1 < lines.len() {
             end += 1;
             win.push(' ');
-            win.push_str(&lines[end].1);
+            win.push_str(lines[end].1);
         }
         if !in_tests {
             if (has_word(&win, "cfg") || has_word(&win, "cfg_attr"))
                 && win.contains('(')
                 && has_word(&win, "miri")
             {
-                hits.insert(*ln);
+                hits.insert(ln);
             }
             continue;
         }
@@ -1800,15 +1797,17 @@ fn scan_cfg_miri(raw: &str, in_tests: bool) -> Vec<usize> {
                 })
             };
             let neg = has_not_miri(pred);
-            if (!neg && has_word(pred, "miri") && has_attr("ignore")) || (neg && has_attr("test")) {
-                hits.insert(*ln);
+            if (!neg && has_word(pred, "miri") && (has_attr("ignore") || has_attr("cfg")))
+                || (neg && has_attr("test"))
+            {
+                hits.insert(ln);
             }
         } else if (c.starts_with("#![cfg(") || c.starts_with("#[cfg(")) && has_not_miri(&c) {
             let tail = win.split_once(']').map_or("", |(_, r)| r.trim());
             let mut gated = c.starts_with("#![cfg(");
             let rest = lines[end + 1..]
                 .iter()
-                .map(|(_, s)| s.as_str())
+                .map(|(_, s)| *s)
                 .filter(|s| !s.is_empty());
             for mut s in (!tail.is_empty()).then_some(tail).into_iter().chain(rest) {
                 while let Some(a) = s.strip_prefix("#[") {
@@ -1834,7 +1833,7 @@ fn scan_cfg_miri(raw: &str, in_tests: bool) -> Vec<usize> {
                 }
             }
             if gated {
-                hits.insert(*ln);
+                hits.insert(ln);
             }
         }
     }
@@ -2406,12 +2405,30 @@ mod tests {
             boundary_next_hint("MISSING_WORKSPACE_LOCKFILE", "qm/Cargo.lock")
                 .contains("qm/Cargo.toml")
         );
-        assert!(
-            boundary_next_hint(
-                "DIAG_LANE_LOCKFILE_MISSING",
-                "verification/diagnostics/fuzz/Cargo.lock"
-            )
-            .contains("verification/diagnostics/fuzz/Cargo.toml")
+        let diag_hint = boundary_next_hint(
+            "DIAG_LANE_LOCKFILE_MISSING",
+            "verification/diagnostics/fuzz/Cargo.lock",
         );
+        assert!(diag_hint.contains("verification/diagnostics/fuzz/Cargo.toml"));
+        assert!(diag_hint.contains("+1.100.1"));
+        assert!(diag_hint.contains("--offline"));
+    }
+
+    #[test]
+    fn boundary_scanner_handles_doc_uri_wildcard_multiline_forbid_and_miri() {
+        let src = "//! let pattern: UUri = \"//*/FFFF/FFFF/FF/8001\".parse()?;\n\
+            #![doc = \"https://example.org\"]\n\
+            #![no_std]\n\
+            #![forbid(\n\
+                unsafe_code\n\
+            )]\n\
+            #[cfg(miri)] pub fn bad() {}\n\
+            /// //*/\n";
+        assert!(has_no_std_attr(src));
+        assert!(has_forbid_unsafe_attr(src));
+        assert_eq!(scan_cfg_miri(src, false), vec![7]);
+
+        let test_src = "#[cfg_attr(miri, cfg(any()))]\n#[test]\nfn hidden_from_miri() {}\n";
+        assert_eq!(scan_cfg_miri(test_src, true), vec![1]);
     }
 }

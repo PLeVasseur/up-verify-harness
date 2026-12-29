@@ -6,7 +6,8 @@ use crate::cli::ProofsArgs;
 use crate::common::{
     CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path, exe_dir,
     exit_status_code, format_cmd_failure, is_executable_file, os_env, prepend_path, resolve_jobs,
-    resolve_lean_threads_with, resolve_slot_cap, run_cmd_capture, warm_target_dir,
+    resolve_lean_threads_with, resolve_slot_cap, run_cmd_capture, spawn_io_err,
+    strip_rust_comments_and_strings, warm_target_dir,
 };
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -23,12 +24,16 @@ use walkdir::WalkDir;
 pub const PINNED_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 const PINNED_ELAN_SUB: &str = "toolchains/leanprover--lean4---v4.36.0/bin";
 const EMBEDDED_SPEC_PIN_JSON: &str = include_str!("../../registry/SPEC_PIN.json");
+// REUSE-IgnoreStart
 const SPDX_HEADER: &str = "-- SPDX-License-Identifier: Apache-2.0\n";
+// REUSE-IgnoreEnd
+const AENEAS_SPLIT_FILES: [&str; 3] = ["Types.lean", "Funs.lean", "Clauses.lean"];
 const DROP_SYMS: [&str; 4] = ["Drop", "drop_glue", "drop_in_place", "conditional_drop"];
 pub(crate) const TIER2_HINT: &str = "${UP_HARNESS_DIR:-../up-verify-harness}/scripts/bootstrap.sh --tier 2 && ${UP_HARNESS_DIR:-../up-verify-harness}/scripts/doctor.sh --full";
-const SPEC_HINT: &str = "up proofs --spec \"${UP_SPEC_DIR:-$HOME/.local/share/up/current/spec}\"";
+const SPEC_HINT: &str =
+    "up proofs --spec \"${UP_SPEC_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/up/current/spec}\"";
 const DOC_HINT: &str = "${UP_HARNESS_DIR:-../up-verify-harness}/scripts/doctor.sh --full";
-const LOCK_HINT: &str = "cargo +1.88.0 update --manifest-path safety-core/Cargo.toml (or --config 'patch.<url>.<crate>.path=...' offline)";
+const LOCK_HINT: &str = "cargo +1.88.0 update --manifest-path safety-core/Cargo.toml (or --config 'patch.\"<URL>\".<CRATE>.path=\"<ABS>\"' offline)";
 pub(crate) const LEAN_ENV: [(&str, &str); 6] = [
     ("LAKE_CACHE_DIR", ""),
     ("LAKE_NO_CACHE", "1"),
@@ -37,12 +42,19 @@ pub(crate) const LEAN_ENV: [(&str, &str); 6] = [
     ("ELAN_AUTO_INSTALL", "0"),
     ("UV_USE_IO_URING", "0"),
 ];
+pub(crate) const LEAN_ENV_SCRUB: [&str; 5] = [
+    "MIMALLOC_PURGE_DELAY",
+    "LEAN_CC",
+    "LEAN_AR",
+    "LAKE_OVERRIDE_LEAN",
+    "LEAN",
+];
 pub(crate) type EnvFn<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 type FailRes = Result<Vec<Failure>, CliError>;
 type KernelOut = Result<(Vec<CheckResult>, Vec<Failure>), CliError>;
 
-/// Minimum worker stack size for `nanoda_bin` (256 MiB; covers all 19,083 spec roots).
-pub(crate) const DEFAULT_NANODA_STACK_BYTES: u64 = 268_435_456;
+/// Minimum worker stack size for `nanoda_bin` (128 MiB; verified on all 19,083 spec roots).
+pub(crate) const DEFAULT_NANODA_STACK_BYTES: u64 = 134_217_728;
 
 /// Empirically verified 12 lowercase Aeneas-opened shadow names (including `div`).
 pub const AENEAS_TIER3_NAMES: [&str; 12] = [
@@ -95,7 +107,19 @@ struct Tools {
 pub fn run(args: &ProofsArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     let started = Instant::now();
     reject_no_nanoda_in_ci_with(args.no_nanoda, &os_env, "up proofs")?;
-    let ((mut plan, spec_ext), tools) = (build_plan(args, ctx)?, resolve_tools(args.no_nanoda)?);
+    reject_extract_only_in_ci_with(args.extract_only, &os_env, "up proofs")?;
+    let (plan, spec_ext) = build_plan(args, ctx)?;
+    let tools = resolve_tools(args.no_nanoda, args.extract_only)?;
+    run_with_tools(args, plan, spec_ext, &tools, started)
+}
+
+fn run_with_tools(
+    args: &ProofsArgs,
+    mut plan: Plan,
+    spec_ext: bool,
+    tools: &Tools,
+    started: Instant,
+) -> Result<RunOutcome, CliError> {
     let (proofs_dir, ws_root) = (plan.repo.join("proofs"), plan.repo.join("safety-core"));
     check_lake_symlinks(&proofs_dir, "proofs/", "up proofs")?;
     let (mut checks, mut errors) = (Vec::new(), Vec::new());
@@ -124,7 +148,7 @@ pub fn run(args: &ProofsArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
         &plan.lakefile,
         &mut errors,
     );
-    check_local_upprotocol_shadow(&proofs_dir, spec_ext, &mut errors);
+    check_local_upprotocol_shadow(&proofs_dir, &plan.lakefile, &mut errors);
     let src_dir = plan.crate_dir.join("src");
     for e in WalkDir::new(&src_dir).into_iter().flatten() {
         if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "rs") {
@@ -149,62 +173,77 @@ pub fn run(args: &ProofsArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     }
     checks.push(stage_check("preflight", t, &errors, "ok"));
 
-    // 2. Ephemeral Lake 5.0 --packages JSON and warm/clean layout.
     let tmp = tempfile::tempdir()?;
-    let (pkgs, ro_pkgs) = build_lake_packages_json(
-        &proofs_dir,
-        plan.spec_dir.as_deref(),
-        Some(&tools.aeneas),
-        &os_env,
-    );
-    plan.ro_pkgs = ro_pkgs;
-    let pkg_json = tmp.path().join("lake-packages.json");
-    fs::write(&pkg_json, pkgs.to_string())?;
-    let lake_dir = if args.clean {
-        tmp.path().join("proofs")
+    if args.extract_only {
+        let t = Instant::now();
+        let ee = run_extract(&plan, tools, tmp.path(), args, plan.jobs)?;
+        checks.push(stage_check("extract", t, &ee, &plan.gen_dir));
+        checks.push(CheckResult::skip("lake", 0, "SKIP (--extract-only)"));
+        checks.push(CheckResult::skip("kernel", 0, "SKIP (--extract-only)"));
+        errors.extend(ee);
     } else {
-        let _ = prune_orphan_lake_artifacts(&proofs_dir)?;
-        proofs_dir
-    };
+        // 2. Ephemeral Lake 5.0 --packages JSON and warm/clean layout.
+        let (pkgs, ro_pkgs) = build_lake_packages_json(
+            &proofs_dir,
+            plan.spec_dir.as_deref(),
+            Some(&tools.aeneas),
+            &os_env,
+        );
+        plan.ro_pkgs = ro_pkgs;
+        let pkg_json = tmp.path().join("lake-packages.json");
+        fs::write(&pkg_json, pkgs.to_string())?;
+        let lake_dir = if args.clean {
+            tmp.path().join("proofs")
+        } else {
+            if !args.update {
+                let _ = prune_orphan_lake_artifacts(&proofs_dir)?;
+            }
+            proofs_dir.clone()
+        };
 
-    // 3. Extract + Lake: serialize for --update or jobs<=1; partition budget when overlapping.
-    let t = Instant::now();
-    let (ee, le) = if args.update || plan.jobs <= 1 {
-        let ee = run_extract(&plan, &tools, tmp.path(), args, plan.jobs)?;
-        let le = (!args.update || ee.is_empty())
-            .then(|| run_lake(&plan, &tools, &lake_dir, &pkg_json, plan.jobs))
-            .transpose()?;
-        (ee, le)
-    } else {
-        let (ch_j, lk_j) = (plan.jobs / 2, plan.jobs - plan.jobs / 2);
-        let (er, lr) = std::thread::scope(|s| {
-            let eh = s.spawn(|| run_extract(&plan, &tools, tmp.path(), args, ch_j));
-            let lh = s.spawn(|| run_lake(&plan, &tools, &lake_dir, &pkg_json, lk_j));
-            (eh.join().expect("extract"), lh.join().expect("lake"))
+        // 3. Extract + Lake: serialize for --update or jobs<=1; partition budget when overlapping.
+        let t = Instant::now();
+        let (ee, le) = if args.update || plan.jobs <= 1 {
+            let ee = run_extract(&plan, tools, tmp.path(), args, plan.jobs)?;
+            if !args.clean && args.update {
+                let _ = prune_orphan_lake_artifacts(&proofs_dir)?;
+            }
+            let le = (!args.update || ee.is_empty())
+                .then(|| run_lake(&plan, tools, &lake_dir, &pkg_json, plan.jobs))
+                .transpose()?;
+            (ee, le)
+        } else {
+            let (ch_j, lk_j) = (plan.jobs / 2, plan.jobs - plan.jobs / 2);
+            let (er, lr) = std::thread::scope(|s| {
+                let eh = s.spawn(|| run_extract(&plan, tools, tmp.path(), args, ch_j));
+                let lh = s.spawn(|| run_lake(&plan, tools, &lake_dir, &pkg_json, lk_j));
+                (eh.join().expect("extract"), lh.join().expect("lake"))
+            });
+            (er?, Some(lr?))
+        };
+        let lake_ok = le.as_ref().is_some_and(Vec::is_empty);
+        checks.push(stage_check("extract", t, &ee, &plan.gen_dir));
+        checks.push(match &le {
+            Some(e) => stage_check("lake", t, e, &plan.root),
+            None => CheckResult::skip("lake", 0, "SKIP"),
         });
-        (er?, Some(lr?))
-    };
-    let lake_ok = le.as_ref().is_some_and(Vec::is_empty);
-    checks.push(stage_check("extract", t, &ee, &plan.gen_dir));
-    checks.push(match &le {
-        Some(e) => stage_check("lake", t, e, &plan.root),
-        None => CheckResult::skip("lake", 0, "SKIP"),
-    });
-    errors.extend(ee.into_iter().chain(le.into_iter().flatten()));
+        errors.extend(ee.into_iter().chain(le.into_iter().flatten()));
 
-    // 4. Thin up-lean-check proofs + zero-copy leanexport | nanoda_bin.
-    if lake_ok {
-        let (kc, ke) = run_kernel(&plan, &tools, &lake_dir, &pkgs, tmp.path())?;
-        checks.extend(kc);
-        errors.extend(ke);
-    } else {
-        checks.push(CheckResult::skip("kernel", 0, "SKIP (lake failed)"));
+        // 4. Thin up-lean-check proofs + zero-copy leanexport | nanoda_bin.
+        if lake_ok {
+            let (kc, ke) = run_kernel(&plan, tools, &lake_dir, &pkgs, tmp.path())?;
+            checks.extend(kc);
+            errors.extend(ke);
+        } else {
+            checks.push(CheckResult::skip("kernel", 0, "SKIP (lake failed)"));
+        }
     }
     let mut out = RunOutcome::from_checks("proofs", &plan.repo, checks, errors, started.elapsed())
         .with_meta("crate", json!(plan.crate_name))
         .with_meta("root", json!(plan.root))
         .with_meta("clean", json!(args.clean))
-        .with_meta("nanoda", json!(!args.no_nanoda));
+        .with_meta("extract_only", json!(args.extract_only))
+        .with_meta("nanoda", json!(!args.no_nanoda && !args.extract_only));
     if let Some(sd) = &plan.spec_dir {
         out = out.with_meta("spec_dir", json!(sd.to_string_lossy()));
     }
@@ -348,12 +387,24 @@ pub(crate) fn resolve_pinned_lake_and_sysroot() -> Result<(PathBuf, Option<PathB
     Ok((lake, sysroot))
 }
 
-fn resolve_tools(no_nanoda: bool) -> Result<Tools, CliError> {
+fn resolve_tools(no_nanoda: bool, extract_only: bool) -> Result<Tools, CliError> {
     let exe = exe_dir();
     let req = |n, lean| {
         resolve_tool_with(n, lean, &os_env, exe.as_deref())
             .ok_or_else(|| CliError::missing_tool(n, TIER2_HINT))
     };
+    let charon = req("charon", false)?;
+    let aeneas = req("aeneas", false)?;
+    if extract_only {
+        return Ok(Tools {
+            charon,
+            aeneas,
+            up_lean_check: PathBuf::new(),
+            lake: PathBuf::new(),
+            nanoda: None,
+            sysroot: None,
+        });
+    }
     let (lake, sysroot) = resolve_pinned_lake_and_sysroot()?;
     let _ = req("lean", true)?;
     let nanoda = if no_nanoda {
@@ -362,8 +413,8 @@ fn resolve_tools(no_nanoda: bool) -> Result<Tools, CliError> {
         Some((req("leanexport", true)?, req("nanoda_bin", true)?))
     };
     Ok(Tools {
-        charon: req("charon", false)?,
-        aeneas: req("aeneas", false)?,
+        charon,
+        aeneas,
         up_lean_check: req("up-lean-check", false)?,
         lake,
         nanoda,
@@ -371,22 +422,35 @@ fn resolve_tools(no_nanoda: bool) -> Result<Tools, CliError> {
     })
 }
 
-fn resolve_tool_with(bin: &str, lean: bool, env: EnvFn<'_>, exe: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn resolve_tool_with(
+    bin: &str,
+    lean: bool,
+    env: EnvFn<'_>,
+    exe: Option<&Path>,
+) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     let elan =
         env_path(env, "ELAN_HOME").or_else(|| env_path(env, "HOME").map(|h| h.join(".elan")));
-    if lean {
+    let is_nanoda = bin == "nanoda_bin";
+    if lean && !is_nanoda {
         dirs.extend(elan.as_ref().map(|e| e.join(PINNED_ELAN_SUB)));
     }
     if let Some(ud) = xdg_up(env, "XDG_DATA_HOME", ".local/share") {
-        dirs.extend([ud.join("toolchains/up/bin"), ud.join("bin")]);
-        if lean {
-            dirs.push(ud.join("toolchains/nanoda"));
-        } else {
+        if is_nanoda {
             dirs.extend([
-                ud.join("toolchains/aeneas"),
-                ud.join("toolchains/up-lean-check"),
+                ud.join("toolchains/nanoda/bin"),
+                ud.join("toolchains/nanoda"),
+                ud.join("bin"),
+                ud.join("toolchains/up/bin"),
             ]);
+        } else {
+            dirs.extend([ud.join("toolchains/up/bin"), ud.join("bin")]);
+            if !lean {
+                dirs.extend([
+                    ud.join("toolchains/aeneas"),
+                    ud.join("toolchains/up-lean-check"),
+                ]);
+            }
         }
     }
     dirs.extend(exe.map(Path::to_path_buf));
@@ -399,9 +463,16 @@ fn resolve_tool_with(bin: &str, lean: bool, env: EnvFn<'_>, exe: Option<&Path>) 
         let s = d.to_string_lossy();
         let bad_tc = s.contains("leanprover--lean4---") && !s.contains("v4.36.0");
         let is_shim = d.ends_with(".elan/bin") || shim.as_deref() == Some(d.as_path());
-        if !(lean && (is_shim || bad_tc)) {
+        if is_nanoda {
+            if !is_shim {
+                dirs.push(d);
+            }
+        } else if !(lean && (is_shim || bad_tc)) {
             dirs.push(d);
         }
+    }
+    if is_nanoda {
+        dirs.extend(elan.as_ref().map(|e| e.join(PINNED_ELAN_SUB)));
     }
     dirs.into_iter()
         .map(|d| d.join(bin))
@@ -586,8 +657,10 @@ fn build_lake_packages_json(
 }
 
 // CI, Symlink, A02, A03, and Soundness Guards.
-pub(crate) fn reject_no_nanoda_in_ci_with(
-    no_nanoda: bool,
+fn reject_ci_dev_flag_with(
+    enabled: bool,
+    code: &str,
+    flag: &str,
     env: EnvFn<'_>,
     next: &str,
 ) -> Result<(), CliError> {
@@ -597,14 +670,36 @@ pub(crate) fn reject_no_nanoda_in_ci_with(
             .ok()
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"))
     };
-    if no_nanoda && (on("CI") == Some(true) || on("GITHUB_ACTIONS") == Some(true)) {
+    if enabled && (on("CI") == Some(true) || on("GITHUB_ACTIONS") == Some(true)) {
         return Err(CliError::config(
-            "NANODA_REQUIRED_IN_CI",
-            "`--no-nanoda` is forbidden when CI or GITHUB_ACTIONS is enabled",
+            code,
+            format!("`{flag}` is forbidden when CI or GITHUB_ACTIONS is enabled"),
         )
         .with_next(next));
     }
     Ok(())
+}
+
+pub(crate) fn reject_no_nanoda_in_ci_with(
+    no_nanoda: bool,
+    env: EnvFn<'_>,
+    next: &str,
+) -> Result<(), CliError> {
+    reject_ci_dev_flag_with(no_nanoda, "NANODA_REQUIRED_IN_CI", "--no-nanoda", env, next)
+}
+
+pub(crate) fn reject_extract_only_in_ci_with(
+    extract_only: bool,
+    env: EnvFn<'_>,
+    next: &str,
+) -> Result<(), CliError> {
+    reject_ci_dev_flag_with(
+        extract_only,
+        "EXTRACT_ONLY_FORBIDDEN_IN_CI",
+        "--extract-only",
+        env,
+        next,
+    )
 }
 
 pub(crate) fn check_lake_symlinks(dir: &Path, prefix: &str, retry: &str) -> Result<(), CliError> {
@@ -747,44 +842,45 @@ fn check_a03(ws: &Path, proofs: &Path, krate: &str, lk: &toml::Value, errors: &m
     }
 }
 
-fn check_local_upprotocol_shadow(proofs_dir: &Path, spec_ext: bool, errors: &mut Vec<Failure>) {
+fn check_local_upprotocol_shadow(
+    proofs_dir: &Path,
+    lakefile: &toml::Value,
+    errors: &mut Vec<Failure>,
+) {
     for rel in ["UPProtocol", "UPProtocol.lean"] {
-        if spec_ext && proofs_dir.join(rel).exists() {
+        if fs::symlink_metadata(proofs_dir.join(rel)).is_ok() {
             let m = format!("local proofs/{rel} shadows external up-spec-lean4");
             errors.push(
                 fail("FORBIDDEN_LOCAL_UPPROTOCOL", m).with_next(format!("git rm -r proofs/{rel}")),
             );
         }
     }
-}
-
-fn strip_block_comments(src: &str) -> String {
-    let (mut out, mut rest) = (String::with_capacity(src.len()), src);
-    while let Some(s) = rest.find("/*") {
-        out.push_str(&rest[..s]);
-        let after = &rest[s + 2..];
-        let end = after.find("*/");
-        out.extend(
-            end.map_or(after, |e| &after[..e])
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .map(|_| '\n'),
+    let has_shadow_lib = lakefile
+        .get("lean_lib")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|lib| {
+            lib.get("name")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|n| n.trim_matches(['«', '»']) == "UPProtocol")
+        });
+    if has_shadow_lib {
+        errors.push(
+            fail(
+                "FORBIDDEN_LOCAL_UPPROTOCOL",
+                "proofs/lakefile.toml declares local [[lean_lib]] `UPProtocol`",
+            )
+            .with_next("remove [[lean_lib]] name = \"UPProtocol\" from proofs/lakefile.toml"),
         );
-        let Some(e) = end else { return out };
-        rest = &after[e + 2..];
     }
-    out.push_str(rest);
-    out
 }
 
 fn check_cfg_charon_source(rel: &str, src: &str, errors: &mut Vec<Failure>) {
     const COLD: &str =
         " Display Debug Error Hash PartialOrd Ord Default Write LowerHex UpperHex PartialEq Eq ";
-    let clean = strip_block_comments(src);
-    let lines: Vec<&str> = clean
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or(""))
-        .collect();
+    let clean = strip_rust_comments_and_strings(src);
+    let lines: Vec<&str> = clean.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         let loc = format!("{rel}:{}", i + 1);
         if RE.0.is_match(line) {
@@ -920,7 +1016,10 @@ fn audit_llbc(bytes: &[u8]) -> FailRes {
 fn check_tier3_name(leaf: &str, errors: &mut Vec<Failure>) {
     if AENEAS_TIER3_NAMES.contains(&leaf) {
         let m = format!("identifier `{leaf}` shadows Aeneas Tier-3 Lean name");
-        errors.push(fail("AENEAS_TIER3_SHADOW", m).with_next("up proofs --update"));
+        let next = format!(
+            "rename Rust item `{leaf}` away from reserved Aeneas Tier-3 names, then re-run `up proofs`"
+        );
+        errors.push(fail("AENEAS_TIER3_SHADOW", m).with_next(next));
     }
 }
 
@@ -1055,12 +1154,17 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
         warm_target_dir(&p.repo, "safety-core", "charon")?
     };
     let mut ch = Command::new(&t.charon);
+    let jobs_str = jobs.max(1).to_string();
     ch.current_dir(&p.crate_dir)
         .args(["cargo", "--preset=aeneas", "--dest-file"])
         .arg(&llbc)
         .args(["--", "--locked", "--offline"])
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TARGET_DIR", &ch_tgt)
-        .env("CARGO_BUILD_JOBS", jobs.max(1).to_string())
+        .env("CARGO_BUILD_JOBS", &jobs_str)
+        .env("RAYON_NUM_THREADS", &jobs_str)
         .env("CARGO_NET_OFFLINE", "true");
     prepend_path(&mut ch, t.charon.parent());
     let ch_out = run_cmd_capture(&mut ch)?;
@@ -1106,12 +1210,14 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
         fs::create_dir_all(&committed)?;
     }
     let mut n = 0usize;
+    let mut emitted = HashSet::new();
     for entry in fs::read_dir(&ae_dir)?.flatten() {
         let f = entry.file_name().to_string_lossy().into_owned();
         if !f.ends_with(".lean") || f.ends_with("External_Template.lean") {
             continue;
         }
         n += 1;
+        emitted.insert(f.clone());
         let norm = normalize_aeneas_sources(
             &fs::read_to_string(entry.path())?,
             chome.as_deref(),
@@ -1138,8 +1244,44 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
     }
     if n == 0 {
         errors.push(fail("AENEAS_EMPTY_OUTPUT", "zero .lean files").with_next(retry_cmd(p, false)));
+    } else {
+        reconcile_aeneas_stale_split_files(
+            &committed,
+            &p.gen_dir,
+            &emitted,
+            a.update,
+            &mut errors,
+            &retry_cmd(p, true),
+        )?;
     }
     Ok(errors)
+}
+
+fn reconcile_aeneas_stale_split_files(
+    committed: &Path,
+    gen_dir: &str,
+    emitted: &HashSet<String>,
+    update: bool,
+    errors: &mut Vec<Failure>,
+    retry_update: &str,
+) -> Result<(), CliError> {
+    for name in AENEAS_SPLIT_FILES {
+        let stale = committed.join(name);
+        if !emitted.contains(name) && stale.is_file() {
+            if update && errors.is_empty() {
+                fs::remove_file(&stale)?;
+            } else {
+                errors.push(
+                    fail(
+                        "AENEAS_GENERATED_DRIFT",
+                        format!("stale proofs/{gen_dir}/{name} not emitted by Aeneas"),
+                    )
+                    .with_next(retry_update),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize) -> FailRes {
@@ -1218,7 +1360,7 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
     let lean_path = env::join_paths(lp).unwrap_or_default();
     let lp_ref = lean_path.as_os_str();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut ulc = cmd.spawn()?;
+    let mut ulc = cmd.spawn().map_err(|e| spawn_io_err(&cmd, e))?;
     let (ulc_out, ulc_err) = (ulc.stdout.take().unwrap(), ulc.stderr.take().unwrap());
     let (err_s, lines, mut nan_res, ready) = std::thread::scope(|s| {
         let eh = s.spawn(move || io::read_to_string(ulc_err).unwrap_or_default());
@@ -1238,8 +1380,11 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
             }
         }
         let nr = nh.map(|h| {
-            h.join()
-                .unwrap_or_else(|_| Err(fail("NANODA_PANIC", "panicked").with_next(DOC_HINT)))
+            h.join().unwrap_or_else(|_| {
+                Err(fail("NANODA_PANIC", "panicked")
+                    .with_next(DOC_HINT)
+                    .with_exit_code(2))
+            })
         });
         (eh.join().unwrap_or_default(), lines, nr, ready)
     });
@@ -1302,32 +1447,53 @@ fn run_nanoda_plan(
             lean_threads(p.cli_jobs, jobs),
             tmp,
         ),
-        None => Err(fail("MISSING_TOOL", "leanexport/nanoda_bin").with_next(TIER2_HINT)),
+        None => Err(fail("MISSING_TOOL", "leanexport/nanoda_bin")
+            .with_next(TIER2_HINT)
+            .with_exit_code(2)),
     }
 }
 
 pub(crate) fn resolve_nanoda_stack_bytes_with<F: Fn(&str) -> Option<String>>(lookup: F) -> u64 {
-    lookup("RUST_MIN_STACK")
+    lookup("UP_NANODA_STACK_BYTES")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0)
         .max(DEFAULT_NANODA_STACK_BYTES)
 }
 
-pub(crate) fn build_nanoda_command_with<F: Fn(&str) -> Option<String>>(
-    nanoda_bin: &Path,
-    cfg_path: &Path,
+pub(crate) fn build_nanoda_config_with<F: Fn(&str) -> Option<String>>(
+    jobs: usize,
     lookup: F,
-) -> Command {
+) -> Value {
+    json!({
+        "use_stdin": true,
+        "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "unpermitted_axiom_hard_error": true,
+        "nat_extension": true,
+        "string_extension": true,
+        "num_threads": jobs.clamp(1, 4),
+        "stack_size_bytes": resolve_nanoda_stack_bytes_with(lookup),
+        "print_success_message": false,
+    })
+}
+
+pub(crate) fn build_nanoda_command(nanoda_bin: &Path, cfg_path: &Path) -> Command {
     let mut nc = Command::new(nanoda_bin);
     nc.arg(cfg_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env(
-            "RUST_MIN_STACK",
-            resolve_nanoda_stack_bytes_with(lookup).to_string(),
-        )
         .env_remove("MIMALLOC_PURGE_DELAY");
     nc
+}
+
+fn is_sigpipe(status: std::process::ExitStatus) -> bool {
+    if status.code() == Some(141) {
+        return true;
+    }
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(&status) == Some(13) {
+        return true;
+    }
+    false
 }
 
 /// Zero-copy `leanexport | nanoda_bin` kernel replay shared with `up verify --stage lean`.
@@ -1343,27 +1509,25 @@ pub(crate) fn run_nanoda_pipe(
     tmp_dir: &Path,
 ) -> Result<CheckResult, Failure> {
     let t0 = Instant::now();
-    let iof = |e: io::Error| fail("NANODA_IO", e.to_string()).with_next(DOC_HINT);
+    let iof = |e: io::Error| {
+        fail("NANODA_IO", e.to_string())
+            .with_next(DOC_HINT)
+            .with_exit_code(2)
+    };
     if mods.is_empty() || roots.is_empty() {
         return Err(fail("NANODA_NO_ROOTS", "zero nanoda roots").with_next(DOC_HINT));
     }
     let cfg_path = tmp_dir.join("nanoda.json");
-    let cfg = json!({
-        "use_stdin": true,
-        "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
-        "unpermitted_axiom_hard_error": true,
-        "nat_extension": true,
-        "string_extension": true,
-        "num_threads": jobs.clamp(1, 4),
-        "print_success_message": false,
-    });
+    let cfg = build_nanoda_config_with(jobs, |k| env::var(k).ok());
     fs::write(&cfg_path, cfg.to_string()).map_err(iof)?;
     let threads = jobs.max(1).to_string();
     let max_bytes = nanoda_argv_budget(mods);
     for batch in pack_argv_batches(roots, max_bytes) {
         let mut ec = Command::new(leanexport);
-        ec.env_remove("MIMALLOC_PURGE_DELAY")
-            .envs(LEAN_ENV.iter().copied())
+        for key in LEAN_ENV_SCRUB {
+            ec.env_remove(key);
+        }
+        ec.envs(LEAN_ENV.iter().copied())
             .env("LEAN_NUM_THREADS", &threads)
             .env("LEAN_PATH", lean_path);
         if let Some(sr) = sysroot {
@@ -1375,16 +1539,17 @@ pub(crate) fn run_nanoda_pipe(
             .args(batch)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut exp = ec.spawn().map_err(iof)?;
+        let mut exp = ec.spawn().map_err(|e| iof(spawn_io_err(&ec, e)))?;
         let (exp_out, exp_err) = (exp.stdout.take().unwrap(), exp.stderr.take().unwrap());
-        let mut nc = build_nanoda_command_with(nanoda_bin, &cfg_path, |k| env::var(k).ok());
+        let mut nc = build_nanoda_command(nanoda_bin, &cfg_path);
         nc.stdin(Stdio::from(exp_out));
         let nan = match nc.spawn() {
             Ok(child) => child,
             Err(e) => {
+                let err = spawn_io_err(&nc, e);
                 drop(nc);
                 let _ = (exp.kill(), exp.wait());
-                return Err(iof(e));
+                return Err(iof(err));
             }
         };
         drop(nc);
@@ -1394,6 +1559,17 @@ pub(crate) fn run_nanoda_pipe(
         });
         let e_st = exp.wait().map_err(iof)?;
         let n_out = n_res.map_err(iof)?;
+        if !e_st.success() && !is_sigpipe(e_st) {
+            let fb = format!("leanexport failed (rc={})", exit_status_code(e_st));
+            let n_err = String::from_utf8_lossy(&n_out.stderr);
+            let secondary = if e_err.trim().is_empty() && !n_out.status.success() {
+                n_err.as_ref()
+            } else {
+                ""
+            };
+            let (_, diag) = format_cmd_failure(&e_err, secondary, &fb);
+            return Err(fail("LEANEXPORT_FAILED", diag).with_next(DOC_HINT));
+        }
         if !n_out.status.success() {
             let (e, o) = (
                 String::from_utf8_lossy(&n_out.stderr),
@@ -1517,8 +1693,10 @@ fn stage_check(id: &str, t: Instant, errs: &[Failure], ok: &str) -> CheckResult 
 
 fn lean_cmd(bin: &Path, tools: &Tools, threads: usize) -> Command {
     let mut cmd = Command::new(bin);
-    cmd.env_remove("MIMALLOC_PURGE_DELAY")
-        .envs(LEAN_ENV.iter().copied())
+    for key in LEAN_ENV_SCRUB {
+        cmd.env_remove(key);
+    }
+    cmd.envs(LEAN_ENV.iter().copied())
         .env("LEAN_NUM_THREADS", threads.max(1).to_string());
     if let Some(sr) = &tools.sysroot {
         cmd.env("LEAN_SYSROOT", sr);
@@ -1647,11 +1825,34 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join("UPProtocol")).unwrap();
         wr(&tmp.path().join("UPProtocol.lean"), "-- vendored\n");
+        let empty_lk = toml::Value::Table(toml::map::Map::new());
         let mut errs = Vec::new();
-        check_local_upprotocol_shadow(tmp.path(), false, &mut errs);
-        assert!(errs.is_empty());
-        check_local_upprotocol_shadow(tmp.path(), true, &mut errs);
-        assert!(errs.len() == 2 && errs.iter().all(|e| e.code == "FORBIDDEN_LOCAL_UPPROTOCOL"));
+        check_local_upprotocol_shadow(tmp.path(), &empty_lk, &mut errs);
+        assert_eq!(errs.len(), 2);
+        assert!(errs.iter().all(|e| e.code == "FORBIDDEN_LOCAL_UPPROTOCOL"));
+
+        let lib_lk: toml::Value = toml::from_str("[[lean_lib]]\nname = \"UPProtocol\"\n").unwrap();
+        let mut lib_errs = Vec::new();
+        let clean_dir = tmp.path().join("clean-proofs");
+        fs::create_dir_all(&clean_dir).unwrap();
+        check_local_upprotocol_shadow(&clean_dir, &lib_lk, &mut lib_errs);
+        assert_eq!(lib_errs.len(), 1);
+        assert_eq!(lib_errs[0].code, "FORBIDDEN_LOCAL_UPPROTOCOL");
+
+        #[cfg(unix)]
+        {
+            let dang_dir = tmp.path().join("dangling-proofs");
+            fs::create_dir_all(&dang_dir).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("nonexistent-target"),
+                dang_dir.join("UPProtocol.lean"),
+            )
+            .unwrap();
+            let mut dang_errs = Vec::new();
+            check_local_upprotocol_shadow(&dang_dir, &empty_lk, &mut dang_errs);
+            assert_eq!(dang_errs.len(), 1);
+            assert_eq!(dang_errs[0].code, "FORBIDDEN_LOCAL_UPPROTOCOL");
+        }
 
         let raw = "    Source: '/opt/cargo/git/checkouts/up-rust-abc/03f07bf/safety-core/crates/up-core/src/status.rs', lines 1:0-2:1\n\
                    Source: '/work/repo/safety-core/crates/up-core/src/hex.rs', lines 3:0-4:1 -/\ndef keep := '/opt/cargo/literal'\n";
@@ -1940,36 +2141,281 @@ mod tests {
     }
 
     #[test]
-    fn nanoda_stack_bytes_defaults_to_256_mib_and_respects_larger_overrides() {
+    fn nanoda_config_stack_size_bytes_and_0431_resolution() {
+        assert_eq!(DEFAULT_NANODA_STACK_BYTES, 134_217_728);
         assert_eq!(
             resolve_nanoda_stack_bytes_with(|_| None),
             DEFAULT_NANODA_STACK_BYTES
         );
         assert_eq!(
-            resolve_nanoda_stack_bytes_with(|k| (k == "RUST_MIN_STACK").then(|| "536870912".into())),
-            536_870_912
+            resolve_nanoda_stack_bytes_with(|k| {
+                (k == "UP_NANODA_STACK_BYTES").then(|| "268435456".into())
+            }),
+            268_435_456
         );
         for raw in ["", "0", "67108864", "-1", "bad"] {
             assert_eq!(
-                resolve_nanoda_stack_bytes_with(|k| (k == "RUST_MIN_STACK").then(|| raw.into())),
+                resolve_nanoda_stack_bytes_with(|k| {
+                    (k == "UP_NANODA_STACK_BYTES").then(|| raw.into())
+                }),
                 DEFAULT_NANODA_STACK_BYTES
             );
         }
-        fn get_stack(cmd: &Command) -> Option<&OsStr> {
-            cmd.get_envs()
-                .find(|(k, _)| *k == OsStr::new("RUST_MIN_STACK"))
-                .and_then(|(_, v)| v)
+
+        let def_cfg = build_nanoda_config_with(2, |_| None);
+        assert_eq!(def_cfg["stack_size_bytes"], json!(134_217_728));
+        assert_eq!(def_cfg["num_threads"], json!(2));
+
+        let big_cfg = build_nanoda_config_with(3, |k| {
+            (k == "UP_NANODA_STACK_BYTES").then(|| "536870912".into())
+        });
+        assert_eq!(big_cfg["stack_size_bytes"], json!(536_870_912));
+
+        let cmd = build_nanoda_command(Path::new("nanoda_bin"), Path::new("nanoda.json"));
+        let has_rust_min_stack = cmd
+            .get_envs()
+            .any(|(k, _)| k == OsStr::new("RUST_MIN_STACK"));
+        assert!(!has_rust_min_stack);
+        let scrubs_mimalloc = cmd
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("MIMALLOC_PURGE_DELAY") && v.is_none());
+        assert!(scrubs_mimalloc);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let elan = tmp.path().join("elan");
+            let xdg = tmp.path().join("xdg");
+            let v4360 = elan.join(PINNED_ELAN_SUB);
+            let up_bin = xdg.join("up/bin");
+            let nanoda_tc = xdg.join("up/toolchains/nanoda/bin");
+            let v4371 = elan.join("toolchains/leanprover--lean4---v4.37.1/bin");
+            let mk_exec = |p: &Path| {
+                wr(p, "#!/bin/sh\n");
+                fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            let old_nan = v4360.join("nanoda_bin");
+            let path_nan = v4371.join("nanoda_bin");
+            let bin_nan = up_bin.join("nanoda_bin");
+            let tc_nan = nanoda_tc.join("nanoda_bin");
+            mk_exec(&old_nan);
+            let lk = |k: &str| match k {
+                "ELAN_HOME" => Some(elan.as_os_str().to_os_string()),
+                "XDG_DATA_HOME" => Some(xdg.as_os_str().to_os_string()),
+                "PATH" => Some(v4371.as_os_str().to_os_string()),
+                _ => None,
+            };
+            assert_eq!(
+                resolve_tool_with("nanoda_bin", true, &lk, None),
+                Some(old_nan.clone())
+            );
+            mk_exec(&path_nan);
+            assert_eq!(
+                resolve_tool_with("nanoda_bin", true, &lk, None),
+                Some(path_nan)
+            );
+            mk_exec(&bin_nan);
+            assert_eq!(
+                resolve_tool_with("nanoda_bin", true, &lk, None),
+                Some(bin_nan)
+            );
+            mk_exec(&tc_nan);
+            assert_eq!(
+                resolve_tool_with("nanoda_bin", true, &lk, None),
+                Some(tc_nan)
+            );
         }
-        let def =
-            build_nanoda_command_with(Path::new("nanoda_bin"), Path::new("nanoda.json"), |_| None);
-        let big =
-            build_nanoda_command_with(Path::new("nanoda_bin"), Path::new("nanoda.json"), |k| {
-                (k == "RUST_MIN_STACK").then(|| "536870912".into())
-            });
-        assert_eq!(
-            (get_stack(&def), get_stack(&big)),
-            (Some(OsStr::new("268435456")), Some(OsStr::new("536870912")))
-        );
+    }
+
+    #[test]
+    fn cfg_charon_detects_attrs_after_doc_uri_wildcard_comment() {
+        let paired = "//! let pattern: UUri = \"//*/FFFF/FFFF/FF/8001\".parse()?;\n\
+            #[cfg(charon)]\n\
+            pub fn hidden() {}\n\
+            /// //*/...\n";
+        let mut errs = Vec::new();
+        check_cfg_charon_source("uri/mod.rs", paired, &mut errs);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].code, "CHARON_CFG_FORBIDDEN");
+        assert_eq!(errs[0].location.as_deref(), Some("uri/mod.rs:2"));
+
+        let odd = "//! \"//*/\"\n#[cfg(charon)]\npub fn also_hidden() {}\n";
+        let mut odd_errs = Vec::new();
+        check_cfg_charon_source("uri/mod.rs", odd, &mut odd_errs);
+        assert_eq!(odd_errs.len(), 1);
+        assert_eq!(odd_errs[0].code, "CHARON_CFG_FORBIDDEN");
+        assert_eq!(odd_errs[0].location.as_deref(), Some("uri/mod.rs:2"));
+
+        let same_line = "const U: &str = \"up://foo\"; #[cfg(charon)]\nfn hidden_inline() {}\n";
+        let mut inline_errs = Vec::new();
+        check_cfg_charon_source("inline.rs", same_line, &mut inline_errs);
+        assert_eq!(inline_errs.len(), 1);
+        assert_eq!(inline_errs[0].code, "CHARON_CFG_FORBIDDEN");
+        assert_eq!(inline_errs[0].location.as_deref(), Some("inline.rs:1"));
+    }
+
+    #[test]
+    fn three_file_aeneas_prune_and_tier3_next_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gen_dir = tmp.path().join("UpCore");
+        for f in [
+            "Types.lean",
+            "Funs.lean",
+            "Clauses.lean",
+            "FunsExternal.lean",
+            "Witness.lean",
+        ] {
+            wr(&gen_dir.join(f), "-- lean\n");
+        }
+        let emitted: HashSet<String> = ["Types.lean".into(), "Funs.lean".into()].into();
+
+        let mut drift_errs = Vec::new();
+        reconcile_aeneas_stale_split_files(
+            &gen_dir,
+            "UpCore",
+            &emitted,
+            false,
+            &mut drift_errs,
+            "up proofs --update",
+        )
+        .unwrap();
+        assert_eq!(drift_errs.len(), 1);
+        assert_eq!(drift_errs[0].code, "AENEAS_GENERATED_DRIFT");
+        assert!(drift_errs[0].message.contains("Clauses.lean"));
+        assert!(gen_dir.join("Clauses.lean").is_file());
+
+        let mut update_errs = Vec::new();
+        reconcile_aeneas_stale_split_files(
+            &gen_dir,
+            "UpCore",
+            &emitted,
+            true,
+            &mut update_errs,
+            "up proofs --update",
+        )
+        .unwrap();
+        assert!(update_errs.is_empty());
+        assert!(!gen_dir.join("Clauses.lean").exists());
+        assert!(gen_dir.join("Types.lean").is_file());
+        assert!(gen_dir.join("Funs.lean").is_file());
+        assert!(gen_dir.join("FunsExternal.lean").is_file());
+        assert!(gen_dir.join("Witness.lean").is_file());
+
+        let mut t3_errs = Vec::new();
+        check_tier3_name("div", &mut t3_errs);
+        assert_eq!(t3_errs.len(), 1);
+        let hint = t3_errs[0].next_cmd.as_deref().unwrap_or("");
+        assert!(hint.contains("rename Rust item `div`"));
+        assert!(!hint.contains("--update"));
+    }
+
+    #[test]
+    fn extract_only_ci_guard_lean_scrub_and_flow() {
+        let ci = |k: &str| (k == "CI").then(|| OsString::from("1"));
+        let gha = |k: &str| (k == "GITHUB_ACTIONS").then(|| OsString::from("true"));
+        let none = |_: &str| None;
+
+        let ci_err = reject_extract_only_in_ci_with(true, &ci, "up proofs").unwrap_err();
+        assert_eq!(ci_err.exit_code, 2);
+        assert_eq!(ci_err.failure.code, "EXTRACT_ONLY_FORBIDDEN_IN_CI");
+
+        let gha_err = reject_extract_only_in_ci_with(true, &gha, "up proofs").unwrap_err();
+        assert_eq!(gha_err.exit_code, 2);
+        assert_eq!(gha_err.failure.code, "EXTRACT_ONLY_FORBIDDEN_IN_CI");
+
+        assert!(reject_extract_only_in_ci_with(false, &ci, "up proofs").is_ok());
+        assert!(reject_extract_only_in_ci_with(true, &none, "up proofs").is_ok());
+
+        let dummy_tools = Tools {
+            charon: PathBuf::from("charon"),
+            aeneas: PathBuf::from("aeneas"),
+            up_lean_check: PathBuf::from("up-lean-check"),
+            lake: PathBuf::from("/opt/lean/bin/lake"),
+            nanoda: None,
+            sysroot: Some(PathBuf::from("/opt/lean")),
+        };
+        let cmd = lean_cmd(Path::new("/opt/lean/bin/lake"), &dummy_tools, 2);
+        for key in LEAN_ENV_SCRUB {
+            let removed = cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new(key) && v.is_none());
+            assert!(removed, "expected lean_cmd to scrub {key}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("demo");
+            wr(
+                &repo.join("safety-core/crates/up-demo/Cargo.toml"),
+                "[package]\nname = \"up-demo\"\nversion = \"0.1.0\"\n",
+            );
+            wr(
+                &repo.join("safety-core/crates/up-demo/src/lib.rs"),
+                "pub fn ok() {}\n",
+            );
+            wr(
+                &repo.join("safety-core/Cargo.lock"),
+                "version = 4\n[[package]]\nname = \"up-demo\"\nversion = \"0.1.0\"\n",
+            );
+            wr(
+                &repo.join("proofs/lean-toolchain"),
+                &format!("{PINNED_LEAN_TOOLCHAIN}\n"),
+            );
+            wr(&repo.join("proofs/lakefile.toml"), "name = \"up-demo\"\n");
+            wr(
+                &repo.join("proofs/UpDemo/Funs.lean"),
+                &format!("{SPDX_HEADER}namespace UpDemo\nend UpDemo\n"),
+            );
+
+            let mock_charon = tmp.path().join("mock-charon");
+            wr(
+                &mock_charon,
+                "#!/bin/sh\ndest=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--dest-file\" ]; then\n    dest=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf '%s' '{\"has_errors\":false,\"translated\":{}}' > \"$dest\"\n",
+            );
+            fs::set_permissions(&mock_charon, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mock_aeneas = tmp.path().join("mock-aeneas");
+            wr(
+                &mock_aeneas,
+                "#!/bin/sh\ndest=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-dest\" ]; then\n    dest=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf '%s\\n' 'namespace UpDemo' 'end UpDemo' > \"$dest/Funs.lean\"\n",
+            );
+            fs::set_permissions(&mock_aeneas, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let args = ProofsArgs {
+                crate_name: None,
+                gen_dir: None,
+                root: None,
+                spec: None,
+                update: false,
+                extract_only: true,
+                clean: true,
+                no_nanoda: false,
+                jobs: Some(1),
+            };
+            let ctx = Ctx::new(repo.clone(), false);
+            let (plan, spec_ext) = build_plan(&args, &ctx).unwrap();
+            let tools = Tools {
+                charon: mock_charon,
+                aeneas: mock_aeneas,
+                up_lean_check: PathBuf::from("nonexistent-ulc"),
+                lake: PathBuf::from("nonexistent-lake"),
+                nanoda: None,
+                sysroot: None,
+            };
+            let out = run_with_tools(&args, plan, spec_ext, &tools, Instant::now()).unwrap();
+            assert!(out.ok);
+            assert_eq!(out.meta.get("extract_only"), Some(&json!(true)));
+            assert_eq!(out.meta.get("nanoda"), Some(&json!(false)));
+            let lake_chk = out.checks.iter().find(|c| c.id == "lake").unwrap();
+            assert_eq!(lake_chk.status, "SKIP");
+            assert_eq!(lake_chk.detail, "SKIP (--extract-only)");
+            let kernel_chk = out.checks.iter().find(|c| c.id == "kernel").unwrap();
+            assert_eq!(kernel_chk.status, "SKIP");
+            assert_eq!(kernel_chk.detail, "SKIP (--extract-only)");
+        }
     }
 
     #[test]
@@ -2055,19 +2501,43 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "NANODA_FAILED");
         assert!(err.message.contains("unpermitted axiom BadAx"));
+        let nanoda_cfg: Value =
+            serde_json::from_str(&fs::read_to_string(tmp.path().join("nanoda.json")).unwrap())
+                .unwrap();
+        let stack_bytes = nanoda_cfg["stack_size_bytes"].as_u64().unwrap();
+        assert!(stack_bytes >= DEFAULT_NANODA_STACK_BYTES);
 
-        // Failing leanexport + succeeding nanoda must report LEANEXPORT_FAILED.
+        // Exit code 141 (SIGPIPE) from leanexport + failing nanoda must also report NANODA_FAILED.
+        let sigpipe_exp = make_script("sigpipe-exp.sh", "#!/bin/sh\nexit 141\n");
+        let sigpipe_err = run_nanoda_pipe(
+            &["Mod".into()],
+            &["Mod.thm".into()],
+            OsStr::new(""),
+            &sigpipe_exp,
+            &bad_nan,
+            None,
+            1,
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert_eq!(sigpipe_err.code, "NANODA_FAILED");
+        assert!(sigpipe_err.message.contains("unpermitted axiom BadAx"));
+
+        // Failing leanexport + nanoda failing on empty EOF must report LEANEXPORT_FAILED (not NANODA_FAILED).
         let bad_exp = make_script(
             "bad-exp.sh",
             "#!/bin/sh\necho 'error: missing olean for Mod' >&2\nexit 2\n",
         );
-        let ok_nan = make_script("ok-nan.sh", "#!/bin/sh\ncat >/dev/null\nexit 0\n");
+        let eof_nan = make_script(
+            "eof-nan.sh",
+            "#!/bin/sh\ncat >/dev/null\necho 'error: unexpected EOF on stdin' >&2\nexit 1\n",
+        );
         let exp_err = run_nanoda_pipe(
             &["Mod".into()],
             &["Mod.thm".into()],
             OsStr::new(""),
             &bad_exp,
-            &ok_nan,
+            &eof_nan,
             None,
             1,
             tmp.path(),
@@ -2075,5 +2545,21 @@ mod tests {
         .unwrap_err();
         assert_eq!(exp_err.code, "LEANEXPORT_FAILED");
         assert!(exp_err.message.contains("missing olean for Mod"));
+
+        // Missing binary reports NANODA_IO with exit_code=2 and program name.
+        let spawn_err = run_nanoda_pipe(
+            &["Mod".into()],
+            &["Mod.thm".into()],
+            OsStr::new(""),
+            Path::new("up-nonexistent-leanexport-bin"),
+            &eof_nan,
+            None,
+            1,
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert_eq!(spawn_err.code, "NANODA_IO");
+        assert_eq!(spawn_err.exit_code, Some(2));
+        assert!(spawn_err.message.contains("up-nonexistent-leanexport-bin"));
     }
 }

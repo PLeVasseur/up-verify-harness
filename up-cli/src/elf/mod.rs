@@ -63,16 +63,10 @@ fn finish(
     t0: Instant,
     b: u64,
 ) -> RunOutcome {
-    let mut out = RunOutcome::from_checks("elf", repo, c, e, t0.elapsed())
+    RunOutcome::from_checks("elf", repo, c, e, t0.elapsed())
         .with_meta("mode", json!(mode))
         .with_meta("stack_budget", json!(b))
-        .with_meta("qemu_emulated_only", json!(true));
-    if out.errors.iter().any(|f| f.code == "QEMU_TIMEOUT") {
-        out.exit_code = 124;
-        out.verdict = "TIMEOUT";
-        out.ok = false;
-    }
-    out
+        .with_meta("qemu_emulated_only", json!(true))
 }
 
 fn eval_static(
@@ -308,7 +302,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let f = Failure::new("QEMU_TIMEOUT", "QEMU timed out after 30s")
             .at("thumbv7em-none-eabihf")
-            .with_next("up elf audit --target thumbv7em-none-eabihf --qemu");
+            .with_next("up elf audit --target thumbv7em-none-eabihf --qemu")
+            .with_exit_code(124);
         let chk = CheckResult::fail("qemu/thumbv7em-none-eabihf", 0, f.message.clone());
         let out = finish(
             "audit",

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::common::{
     CliError, Failure, exit_status_code, find_tool, format_cmd_failure, run_cmd_capture,
+    spawn_io_err,
 };
 use crate::elf::targets::{QemuMachine, TargetSpec};
 
@@ -188,9 +189,7 @@ pub fn run_qemu_smoke(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CliError::io(format!("spawn {}", qpath.display()), e))?;
+    let mut child = cmd.spawn().map_err(|e| spawn_io_err(&cmd, e))?;
     let (out_p, err_p) = (child.stdout.take(), child.stderr.take());
     let out_t = thread::spawn(move || out_p.map(read_capped));
     let err_t = thread::spawn(move || err_p.map(read_capped));
@@ -216,7 +215,9 @@ pub fn run_qemu_smoke(
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if timed_out {
         let msg = format!("QEMU timed out after {}s ({bin})", timeout.as_secs());
-        return Ok(Err(qerr(target.triple, "QEMU_TIMEOUT", msg)));
+        return Ok(Err(
+            qerr(target.triple, "QEMU_TIMEOUT", msg).with_exit_code(124)
+        ));
     }
     if out_capped || err_capped {
         let stream = if out_capped { "stdout" } else { "stderr" };
