@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+# Stock cargo-deny 0.22.3 policy strictly for isolated diagnostic lanes
+# (`verification/diagnostics/<lane>/`). Never use this config for product workspaces
+# (`safety-core/`, `safety-bindings/`, `qm/`).
+# Permits rev-pinned `up-verify-harness` helper crates while explicitly banning `up-cli`.
+# Offline invocation (default; no RustSec advisory-db required):
+#   CARGO_NET_OFFLINE=true cargo deny --offline --locked --config config/deny-diagnostics.toml \
+#     check bans licenses sources
+
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "thumbv7em-none-eabihf",
+  "riscv32imac-unknown-none-elf",
+  "aarch64-unknown-none-softfloat",
+]
+
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "EPL-2.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+allow-workspace = true
+# Explicit empty `default = []` / default-feature policy is enforced by `cargo-deny` itself (not `up boundary`); keep "allow" here to avoid false positives on empty workspace defaults.
+workspace-default-features = "allow"
+
+deny = [
+  { crate = "r-efi", reason = "UEFI dependency forbidden in automotive Linux/MCU stack" },
+  { crate = "up-cli", reason = "Isolated diagnostic lanes must never depend on the verifier CLI" },
+  { crate = "parking_lot:>=0.13", reason = "Unvetted parking_lot major line" },
+  { crate = "lz4_flex", reason = "RUSTSEC-2026-0041 memory safety advisory" },
+  { crate = "tokio:<1.51.6", reason = "RUSTSEC-2026-0386 fixed in tokio 1.51.6 (MSRV 1.88.0)" },
+  { crate = "up-rust@0.9.0", reason = "Legacy crate pulls protobuf-codegen and protoc" },
+  { crate = "serde@1.0.229", reason = "Yanked on crates.io" },
+  { crate = "pin-project-lite@0.2.16", reason = "Yanked on crates.io" },
+  { crate = "pin-project-lite@0.2.17", reason = "Yanked on crates.io" },
+]
+
+[bans.build]
+executables = "deny"
+interpreted = "allow"
+include-dependencies = true
+include-archives = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "rev"
+unused-allowed-source = "allow"
+# Active uProtocol upstream (`eclipse-uprotocol`) repositories and `up-verify-harness`.
+# Contributors using a fork org may supply a custom config via `UP_CONFIG_DIR`.
+allow-git = [
+  "https://github.com/eclipse-uprotocol/up-rust",
+  "https://github.com/eclipse-uprotocol/up-streamer-rust",
+  "https://github.com/eclipse-uprotocol/up-subscription-rust",
+  "https://github.com/eclipse-uprotocol/up-tck",
+  "https://github.com/eclipse-uprotocol/up-transport-dma-rust",
+  "https://github.com/eclipse-uprotocol/up-transport-iceoryx2-rust",
+  "https://github.com/eclipse-uprotocol/up-transport-lola-rust",
+  "https://github.com/eclipse-uprotocol/up-transport-mqtt5-rust",
+  "https://github.com/eclipse-uprotocol/up-transport-vsomeip-rust",
+  "https://github.com/eclipse-uprotocol/up-transport-zenoh-rust",
+  "https://github.com/eclipse-uprotocol/up-verify-harness",
+  "https://github.com/eclipse-uprotocol/up-wire-e2e-rust",
+  "https://github.com/eclipse-uprotocol/up-wire-native-rust",
+  "https://github.com/eclipse-uprotocol/up-wire-protobuf-rust",
+  "https://github.com/eclipse-uprotocol/up-wire-xcdrv2-rust",
+]

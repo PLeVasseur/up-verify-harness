@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Optional local policy: copy to $XDG_CONFIG_HOME/up/git-guard.toml
+# Fail closed when absent via UP_GIT_GUARD_REQUIRED=1 or --require-config.
+required_dco = "Your Name <you@example.com>"
+forbidden_trailers = ["Co-Authored-By:"]
+allowed_push_orgs = ["my-fork"]
+forbidden_push_orgs = ["upstream-org"]
+readonly_repos = ["archived-repo-a", "archived-repo-b"]
+protected_paths = ["frozen-mirror/upstream-spec", "sealed-tag-v1"]
+private_repos = ["my-private-ops"]
+forbidden_patterns = ["INTERNAL-ONLY-", "DO-NOT-COMMIT"]
+max_blob_bytes = 5242880

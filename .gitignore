@@ -1,5 +1,6 @@
-# Copyright (c) 2026 Contributors to the Eclipse uProtocol Project
 # SPDX-License-Identifier: Apache-2.0
-__pycache__/
-*.py[cod]
-bin/__pycache__/
+target/
+.lake/
+.DS_Store
+*.swp
+*.bak
