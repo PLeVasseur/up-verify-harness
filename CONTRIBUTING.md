@@ -8,9 +8,9 @@
 
 - Licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE) · [`NOTICE`](NOTICE) ·
   [`REUSE.toml`](REUSE.toml)).
-- Include `SPDX-License-Identifier: Apache-2.0` at the top of every new source, script,
-  config, workflow, and documentation file (`REUSE.toml` declares project-wide
-  `SPDX-FileCopyrightText` and `Apache-2.0` metadata).
+- Include <!-- REUSE-IgnoreStart -->`SPDX-License-Identifier: Apache-2.0`<!-- REUSE-IgnoreEnd -->
+  at the top of every new source, script, config, workflow, and documentation file (`REUSE.toml`
+  declares project-wide `SPDX-FileCopyrightText` and `Apache-2.0` metadata).
 - Contributors must have a signed
   [Eclipse Contributor Agreement (ECA)](https://www.eclipse.org/legal/eca/) on file and
   certify every commit with a DCO sign-off: `git commit -s` (adds
@@ -30,7 +30,8 @@ global defaults). To configure optional slot pooling, copy `config/pool.example.
 
 ```sh
 ./scripts/doctor.sh
-shellcheck -S style scripts/* git-hooks/*
+shellcheck -S style scripts/* git-hooks/* UpLeanCheck/tests/*.sh
+shfmt -d -i 2 -ci scripts/*.sh git-hooks/* UpLeanCheck/tests/*.sh
 taplo check config/*.toml .mise.toml REUSE.toml
 up verify --fast                  # boundary, fmt, clippy, nextest, machete
 up verify                         # full harness pipeline (adds doc, deny, hack)

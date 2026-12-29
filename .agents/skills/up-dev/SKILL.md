@@ -32,13 +32,17 @@ Optional `up slot` flags: `--wait`, `--burst`, `--mem-max`, `--timeout`.
 ### Proofs & Lean Spec Audit
 
 ```sh
-up proofs                                         # Auto-discovers spec cache (--spec <DIR>)
-up proofs --update                                # Regenerate committed Aeneas .lean files
-up verify --stage lean                            # In up-spec-lean4 (build, audit, nanoda)
+up proofs                                         # Auto-discovers --spec (override: --spec <DIR>)
+up proofs --update --extract-only                 # Refresh Aeneas .lean before proofs (dev-only)
+up proofs --update                                # Refresh Aeneas .lean + verify proofs
+up verify --stage lean [-- --root <MOD>]          # In up-spec-lean4 (build, audit, nanoda)
 ```
 
-`up proofs` runs `nanoda_bin` kernel replay by default (`--no-nanoda` is dev-only). In
-`up-spec-lean4`, `up verify` runs both `lean` and `boundary`.
+`up proofs` auto-discovers `--spec` (no manual `--spec` needed normally) and runs `nanoda_bin`
+kernel replay by default (`--extract-only` and `--no-nanoda` are dev-only and rejected in CI).
+In `up-spec-lean4`, `up verify` runs both `lean` and `boundary`; audit a single module with
+`up verify --stage lean -- --root <MOD>` (bare positional module args like `-- <MOD>` are
+rejected).
 
 ### Bare-Metal ELF, Kani, Miri & Sanitizers
 
@@ -90,10 +94,12 @@ up verify --stage boundary,deny,diagnostics
 ### Proof Coverage & Aeneas Naming
 
 - Every public definition in `<Gen>.Funs` must be transitively covered by a non-vacuous
-  behavioral or spec-bridge theorem reachable from `--root` (or pruned via
+  behavioral or spec-bridge theorem reachable from `--root` (refresh generated `.lean` files
+  before writing new proofs with `up proofs --update --extract-only`, or prune stale defs via
   `up proofs --update`).
-- Prefer `up verify --stage lean` for spec audits; if invoking `up-lean-check` directly,
-  always run `lake --no-cache --wfail build` first.
+- Prefer `up verify --stage lean` (or `-- --root <MOD>` for a single module; bare positional
+  module args are rejected) for spec audits; if invoking `up-lean-check` directly, always run
+  `lake --no-cache --wfail build` first.
 - Avoid the 12 Aeneas reserved names in extracted Rust code: `ok`, `fail`, `div`, `cont`,
   `done`, `lift`, `loop`, `massert`, `panic`, `undef`, `some`, `none`.
 

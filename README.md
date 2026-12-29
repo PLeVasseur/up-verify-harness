@@ -33,8 +33,8 @@ For bare-metal QEMU smoke tests, also install `qemu-system-arm qemu-system-riscv
 git clone https://github.com/eclipse-uprotocol/up-verify-harness
 ./up-verify-harness/scripts/doctor.sh --pre-install
 ./up-verify-harness/scripts/bootstrap.sh
-export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.local/bin:\
-$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.cargo/bin:\
+$HOME/.elan/bin:$HOME/.local/bin:$PATH"
 
 # 2-repo quickstart (or use clone-all.sh below)
 git clone https://github.com/eclipse-uprotocol/up-rust
@@ -78,8 +78,8 @@ just -f ../up-verify-harness/justfile status <root>
 git clone "$MIRROR/git/up-verify-harness.git"
 ./up-verify-harness/scripts/bootstrap.sh \
   --offline-mirror "$MIRROR" --tier all --with-kani
-export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.local/bin:\
-$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.cargo/bin:\
+$HOME/.elan/bin:$HOME/.local/bin:$PATH"
 ./up-verify-harness/scripts/clone-all.sh --fork-base "$MIRROR/git"
 ```
 
@@ -113,12 +113,13 @@ bare-metal targets.
 up verify --fast                                  # Tier 1 inner loop
 up verify [--elf-targets <csv>]                   # Full pipeline (optional ELF subset)
 up verify --stage nextest -- -p up-core           # Single stage with forwarded args
-up verify --stage lean                            # Lean 4 spec build, audit & nanoda
+up verify --stage lean [-- --root <MOD>]          # Lean 4 spec build, audit & nanoda
 up verify --stage boundary,deny,diagnostics       # Opt-in diagnostic lanes
 
 # Direct subcommands
 up boundary                                       # Workspace & wire-out layout check
-up proofs                                         # Auto-discovers spec (--spec <DIR>)
+up proofs                                         # Auto-discovers --spec (override: --spec <DIR>)
+up proofs --update --extract-only                 # Refresh Aeneas .lean before proofs (dev-only)
 up elf audit --qemu [--target <triple>]           # Bare-metal audit + QEMU smoke
 up elf scan target/audit.elf                      # Offline static ELF scan
 up git-hook pre-commit                            # Staged delta check
@@ -155,20 +156,26 @@ up verify --stage boundary,deny,diagnostics
 
 ### Proofs, Lean Spec Audit & RO Store Packing
 
-- **Spec discovery & replay:** `up proofs` auto-discovers the cached read-only spec store
-  (`${XDG_DATA_HOME:-$HOME/.local/share}/up/current/spec`) or a sibling `up-spec-lean4`
-  checkout (`--spec <DIR>` overrides) and runs `nanoda_bin` by default (`--no-nanoda` is
-  dev-only).
+- **Spec discovery & replay:** `up proofs` auto-discovers `--spec` from the cached read-only
+  spec store (`${XDG_DATA_HOME:-$HOME/.local/share}/up/current/spec`) or a sibling
+  `up-spec-lean4` checkout (no manual `--spec` needed normally; pass `--spec <DIR>` to
+  override) and runs `nanoda_bin` by default (`--no-nanoda` is dev-only, rejected in CI).
+- **Pre-proof extraction & refresh:** run `up proofs --update --extract-only` to refresh
+  generated Aeneas `.lean` files before writing new proofs (skips Lake and kernel replay;
+  dev-only, rejected in CI). Once proofs exist, run `up proofs --update` to refresh generated
+  files and verify coverage.
 - **Proof coverage:** every public definition in `<Gen>.Funs` needs a non-vacuous theorem
   reachable from `--root`.
 - **Aeneas reserved names (12):** avoid `ok`, `fail`, `div`, `cont`, `done`, `lift`, `loop`,
   `massert`, `panic`, `undef`, `some`, and `none` in extracted Rust code.
 - **Lean specification (`up-spec-lean4`):** run `up verify` or `up verify --stage lean`
   inside `up-spec-lean4` to run the Lake build, `up-lean-check spec-audit`, `nanoda_bin`
-  replay, and environment scrubbing together:
+  replay, and environment scrubbing together. Audit a single module with `-- --root <MOD>`
+  (bare positional module arguments like `-- <MOD>` are rejected):
 
 ```sh
 up verify --stage lean
+up verify --stage lean -- --root <MOD>
 ```
 
 - **Relocatable `.olean` stores:** pack a prebuilt Lean spec store with:

@@ -15,16 +15,30 @@ Prove `<decl>` in `proofs/` reachable from `--root` (helper `def`s do not count;
 up proofs --update
 ```
 
+To refresh generated Aeneas `.lean` files before writing proofs for new Rust items, run the
+dev-only extraction mode (rejected in CI), then write the proofs and run `up proofs`:
+
+```sh
+up proofs --update --extract-only
+```
+
 ### `TRANSITIVE_UNPERMITTED_AXIOM` / `HYGIENE_FORBIDDEN_TOKEN`
 Remove `sorry`, `admit`, `#eval`, `native_decide`, or custom `axiom` declarations in your
 proofs or imports (standard Lean axioms only), then re-run `lake build`.
 
 ### `MISSING_SPEC_MODULES` / Stale `.olean`
 - Prefer `up verify --stage lean` inside `up-spec-lean4` so build, audit, `nanoda_bin`, and
-  environment scrubbing stay aligned.
+  environment scrubbing stay aligned. To audit a single Lean module, pass `-- --root <MOD>`
+  (bare positional module arguments like `-- <MOD>` are rejected):
+
+```sh
+up verify --stage lean -- --root <MOD>
+```
+
 - When running `up-lean-check` directly, run `lake --no-cache --wfail build` first and
   import `UPProtocol.Spec.*` from `--root`.
-- Omit `--spec` to use the cached spec store (or pass `--spec <DIR>` to override), and omit
+- `up proofs` auto-discovers `--spec` from the cached spec store or a sibling `up-spec-lean4`
+  checkout (no manual `--spec` needed normally; pass `--spec <DIR>` to override), and omit
   the positional `UPProtocol` argument on multi-root `spec-audit`.
 
 ### `NO_JOINT_BRIDGE_THEOREM` / `ERROR_DISCARD_THEOREM`
@@ -77,8 +91,9 @@ up verify --stage boundary,deny,diagnostics
 ```
 
 - If running `cargo deny` directly, invoke it from the lane directory (or pass
-  `--manifest-path`) with `--config "${XDG_DATA_HOME:-$HOME/.local/share}/up/config/deny-diagnostics.toml"`
-  (or `../up-verify-harness/config/deny-diagnostics.toml`).
+  `--manifest-path`) with
+  `--config "${XDG_DATA_HOME:-$HOME/.local/share}/up/config/deny-diagnostics.toml"` (or
+  `../up-verify-harness/config/deny-diagnostics.toml`).
 
 ### Offline Sibling Git Dependency or Uncommitted Cross-Repo Edit
 Override the dependency on the CLI against the local sibling checkout (never commit `[patch]`
@@ -94,10 +109,12 @@ git checkout -- <WS>/Cargo.lock
 ## CLI, Hooks & Environment
 
 ### `up verify --fast -- <EXTRA>` Rejected
-Forwarding `-- <EXTRA>` requires an explicit `--stage`:
+Forwarding `-- <EXTRA>` requires an explicit `--stage` (for `lean`, pass `-- --root <MOD>`;
+bare positional module args are rejected):
 
 ```sh
 up verify --stage nextest -- -p up-core
+up verify --stage lean -- --root <MOD>
 ```
 
 ### Manual `up git-hook pre-push` Skips Diffs
@@ -114,8 +131,8 @@ Add `${XDG_DATA_HOME:-$HOME/.local/share}/up/bin` ahead of `$HOME/.local/bin` in
 rc (e.g. `~/.bashrc` or `~/.zshrc`) and source it:
 
 ```sh
-export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.local/bin:\
-$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.cargo/bin:\
+$HOME/.elan/bin:$HOME/.local/bin:$PATH"
 ```
 
 ### `up slot` Exits `75`
