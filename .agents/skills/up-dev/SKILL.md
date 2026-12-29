@@ -1,26 +1,106 @@
 ---
 name: up-dev
-description: "Use when editing, testing, or verifying uProtocol Rust crates (safety-core/, qm/, diagnostic lanes), workspace boundaries, Lean 4.36/Aeneas proofs, bare-metal ELF/QEMU audits, offline cross-repo deps, or git hooks/DCO with up or up-lean-check. Skip for pure math, doc-only prose edits, or unrelated repos."
+description: >-
+  Use when editing, testing, or verifying uProtocol Rust crates (safety-core/, qm/,
+  diagnostic lanes), workspace boundaries, Lean 4.36/Aeneas proofs, bare-metal ELF/QEMU
+  audits, offline cross-repo deps, or git hooks/DCO with up or up-lean-check. Skip for
+  pure math, doc-only prose edits, or unrelated repos.
 ---
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # `up-dev`
-Global flags: `-C <DIR>`, `--json`, `-q`/`--quiet`. Exits: `0` pass, `1` fail, `2` usage/config/tool, `75` slot busy/low-RAM, `124` timeout. Run `up <cmd> --help` for flags. See `references/traps.md` when diagnosing a specific build, proof, or tool error.
+
+- **Global flags:** `-C <DIR>` / `--repo <DIR>`, `--json`, `-q` / `--quiet`.
+- **Exit codes:** `0` pass, `1` fail, `2` usage/config/tool, `75` slot busy or low RAM,
+  `124` timeout.
+- **Discovery & troubleshooting:** run `up <cmd> --help` for full flags; consult
+  `references/traps.md` when diagnosing build, proof, or tool errors.
 
 ## Common Commands
-| Task | Command |
-|---|---|
-| Fast loop / full CI | `up verify --fast` · `up verify` · `up verify --stage nextest -- -p <CRATE>` (stages incl. `asan`, `tsan`) |
-| Workspace boundary | `up boundary` |
-| Proofs & regen | `up proofs` (auto-discovers spec cache; add `--update` to regen; `nanoda_bin` on by default) |
-| Lean spec audit | `lake --no-cache --wfail build && up-lean-check spec-audit --jobs 2` |
-| Bare-metal ELF + QEMU | `up elf audit --qemu` · `up elf scan <ELF...>` |
-| Kani / Miri / Sanitizers | `up verify --stage kani --jobs 2 -- --harness <NAME> --exact` · `--stage miri` · `--stage lean` · `--stage asan` · `--stage tsan` |
-| Resource slot | `up slot -- up verify` (optional `pool.toml`; `--wait`, `--burst`, `--mem-max`, `--timeout`) |
-| Git hooks | `up git-hook pre-commit` · `commit-msg .git/COMMIT_EDITMSG` · `pre-push origin <URL>` |
-| Cross-repo offline | Local sibling override: `cargo +1.88.0 check --offline --manifest-path <WS>/Cargo.toml --config 'patch."<URL>".<CRATE>.path="<ABS>"'` then `git checkout -- <WS>/Cargo.lock`. |
+
+### Verification Pipelines
+
+```sh
+up verify --fast                                  # boundary, fmt, clippy, nextest, machete
+up verify [--elf-targets <csv>]                   # Full pipeline (optional ELF subset)
+up verify --stage nextest -- -p <CRATE>           # Single stage with forwarded args
+up boundary                                       # Workspace & wire-out layout audit
+up slot -- up verify                              # Pooled run (pool.toml; --wait/--burst)
+```
+
+Optional `up slot` flags: `--wait`, `--burst`, `--mem-max`, `--timeout`.
+
+### Proofs & Lean Spec Audit
+
+```sh
+up proofs                                         # Auto-discovers spec cache (--spec <DIR>)
+up proofs --update                                # Regenerate committed Aeneas .lean files
+up verify --stage lean                            # In up-spec-lean4 (build, audit, nanoda)
+```
+
+`up proofs` runs `nanoda_bin` kernel replay by default (`--no-nanoda` is dev-only). In
+`up-spec-lean4`, `up verify` runs both `lean` and `boundary`.
+
+### Bare-Metal ELF, Kani, Miri & Sanitizers
+
+```sh
+up elf audit --qemu [--target <triple>]           # Bare-metal ELF + QEMU_EMULATED_ONLY
+up elf scan <ELF...>                              # Offline static ELF scan
+up verify --stage kani --jobs 2 -- --harness <NAME> --exact
+up verify --stage miri
+up verify --stage asan
+up verify --stage tsan
+```
+
+### Git Hooks & Offline Cross-Repo Overrides
+
+```sh
+up git-hook pre-commit
+up git-hook commit-msg .git/COMMIT_EDITMSG
+up git-hook pre-push origin <URL>
+```
+
+For local sibling overrides without editing `Cargo.toml`:
+
+```sh
+cargo +1.88.0 check --offline \
+  --manifest-path <WS>/Cargo.toml \
+  --config 'patch."<URL>".<CRATE>.path="<ABS>"'
+git checkout -- <WS>/Cargo.lock
+```
 
 ## Layout, Proofs & Guardrails
-- **Diagnostic lanes (`verification/diagnostics/<lane>/`):** standalone unpublished Edition 2024 crate (`[a-z][a-z0-9_-]*`, regular non-symlink `Cargo.toml`/`Cargo.lock`, SPDX header, `publish = false`, `license = "Apache-2.0"`, bare `[workspace]` with no `members`/inheritance, one-way in-repo subject path deps; **zero wire, Protobuf, or transport deps in `up-rust`**). From the lane dir: `cargo +1.100.1 generate-lockfile --offline && cargo +1.100.1 test --offline --locked` and `CARGO_NET_OFFLINE=true cargo deny --offline --locked --config "${XDG_DATA_HOME:-$HOME/.local/share}/up/config/deny-diagnostics.toml" check bans licenses sources` (or `../up-verify-harness/config/deny-diagnostics.toml` with `--manifest-path` from repo root).
-- **Proof coverage & non-vacuity:** every public def in `<Gen>.Funs` must be transitively covered by a non-vacuous behavioral/spec-bridge theorem reachable from `--root` (or pruned with `up proofs --update`). Always run `lake --no-cache --wfail build` before direct `up-lean-check`.
-- **Aeneas reserved names (12):** avoid `ok`, `fail`, `div`, `cont`, `done`, `lift`, `loop`, `massert`, `panic`, `undef`, `some`, `none` in extracted Rust code.
-- **Toolchains & Git:** `+1.100.1` (`qm/`, `elf`), `+1.88.0` (MSRV), `+nightly-2026-12-01` (Miri/sanitizers), Lean `v4.36.0`; no `-j`/`-D` on `lake`, no `.lake/packages` symlinks, no `[patch]` in `Cargo.toml`; Conventional Commits + Eclipse DCO `Signed-off-by:`.
+
+### Diagnostic Lanes (`verification/diagnostics/<lane>/`)
+
+- Standalone unpublished Edition 2024 crate (`publish = false`, `license = "Apache-2.0"`,
+  SPDX header, bare `[workspace]` with no `members` or workspace inheritance).
+- Lowercase lane name matching `[a-z][a-z0-9_-]*` with regular non-symlink `Cargo.toml` and
+  `Cargo.lock`.
+- One-way path dependencies into in-repo subject crates only; **zero wire, Protobuf, or
+  transport dependencies in `up-rust`**.
+
+```sh
+# Inside verification/diagnostics/<lane>/ when creating or updating Cargo.lock:
+cargo +1.100.1 generate-lockfile --offline
+
+# From the repository root (layout, cargo-deny, fmt, clippy -F unsafe_code, tests):
+up verify --stage boundary,deny,diagnostics
+```
+
+### Proof Coverage & Aeneas Naming
+
+- Every public definition in `<Gen>.Funs` must be transitively covered by a non-vacuous
+  behavioral or spec-bridge theorem reachable from `--root` (or pruned via
+  `up proofs --update`).
+- Prefer `up verify --stage lean` for spec audits; if invoking `up-lean-check` directly,
+  always run `lake --no-cache --wfail build` first.
+- Avoid the 12 Aeneas reserved names in extracted Rust code: `ok`, `fail`, `div`, `cont`,
+  `done`, `lift`, `loop`, `massert`, `panic`, `undef`, `some`, `none`.
+
+### Toolchains & Git Rules
+
+- **Toolchains:** `+1.100.1` (`qm/`, `elf`, `diagnostics`), `+1.88.0` (MSRV / `safety-core/`),
+  `+nightly-2026-12-01` (Miri/sanitizers), Lean `v4.36.0`.
+- **Forbidden:** `-j` or `-D` flags on `lake`, `.lake/packages` symlinks, and committed
+  `[patch]` sections in `Cargo.toml`.
+- **Commits:** Conventional Commits with Eclipse DCO `Signed-off-by:`.
