@@ -104,8 +104,9 @@ bare-metal targets.
 **`up verify` stages:**
 
 - `--fast` runs `boundary`, `fmt`, `clippy`, `nextest`, and `machete`.
-- Full `up verify` adds `doc`, `deny`, `hack`, plus Tier 2+ `proofs`, `elf`, `kani`,
-  `check32`, `miri`, and `lean` as applicable to the repository profile.
+- Full `up verify` adds `doc`, `deny`, `hack`, plus Tier 2+ `proofs`, `elf` (runs `--qemu` by
+  default unless overridden), `kani`, `check32`, `miri` (smart-skips pure-safe `no_std` crates
+  with zero external deps), and `lean` as applicable to the repository profile.
 - Opt-in stages (never run by default or `--fast`): `asan`, `tsan`, `diagnostics`.
 
 ```sh
@@ -120,6 +121,7 @@ up verify --stage boundary,deny,diagnostics       # Opt-in diagnostic lanes
 up boundary                                       # Workspace & wire-out layout check
 up proofs                                         # Auto-discovers --spec (override: --spec <DIR>)
 up proofs --update --extract-only                 # Refresh Aeneas .lean before proofs (dev-only)
+up proofs --lake-only --root <MOD>                # Fast Lake-only single-module build (dev-only)
 up elf audit --qemu [--target <triple>]           # Bare-metal audit + QEMU smoke
 up elf scan target/audit.elf                      # Offline static ELF scan
 up git-hook pre-commit                            # Staged delta check
@@ -164,6 +166,8 @@ up verify --stage boundary,deny,diagnostics
   generated Aeneas `.lean` files before writing new proofs (skips Lake and kernel replay;
   dev-only, rejected in CI). Once proofs exist, run `up proofs --update` to refresh generated
   files and verify coverage.
+- **Fast Lake-only iteration:** run `up proofs --lake-only --root <MOD>` to iterate on a single
+  Lean module without Charon/Aeneas extraction or kernel replay (dev-only, rejected in CI).
 - **Proof coverage:** every public definition in `<Gen>.Funs` needs a non-vacuous theorem
   reachable from `--root`.
 - **Aeneas reserved names (12):** avoid `ok`, `fail`, `div`, `cont`, `done`, `lift`, `loop`,

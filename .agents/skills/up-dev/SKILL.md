@@ -27,19 +27,23 @@ up boundary                                       # Workspace & wire-out layout 
 up slot -- up verify                              # Pooled run (pool.toml; --wait/--burst)
 ```
 
-Optional `up slot` flags: `--wait`, `--burst`, `--mem-max`, `--timeout`.
+Optional `up slot` flags: `--wait`, `--burst`, `--mem-max`, `--timeout`. Full `up verify` runs
+`elf` with `--qemu` by default unless overridden, and `miri` smart-skips pure-safe `no_std` crates
+with zero external dependencies.
 
 ### Proofs & Lean Spec Audit
 
 ```sh
 up proofs                                         # Auto-discovers --spec (override: --spec <DIR>)
 up proofs --update --extract-only                 # Refresh Aeneas .lean before proofs (dev-only)
+up proofs --lake-only --root <MOD>                # Fast Lake-only single-module build (dev-only)
 up proofs --update                                # Refresh Aeneas .lean + verify proofs
 up verify --stage lean [-- --root <MOD>]          # In up-spec-lean4 (build, audit, nanoda)
 ```
 
 `up proofs` auto-discovers `--spec` (no manual `--spec` needed normally) and runs `nanoda_bin`
-kernel replay by default (`--extract-only` and `--no-nanoda` are dev-only and rejected in CI).
+kernel replay by default (`--extract-only`, `--lake-only`, and `--no-nanoda` are dev-only and
+rejected in CI).
 In `up-spec-lean4`, `up verify` runs both `lean` and `boundary`; audit a single module with
 `up verify --stage lean -- --root <MOD>` (bare positional module args like `-- <MOD>` are
 rejected).

@@ -104,14 +104,21 @@ struct Tools {
     sysroot: Option<PathBuf>,
 }
 
+/// Whether to emit 1-line `[RUN]` progress banners on stderr (human non-quiet mode only).
+pub(crate) fn should_emit_run_banner(ctx: &Ctx) -> bool {
+    !ctx.json && !ctx.quiet
+}
+
 /// Entrypoint for `up proofs`.
 pub fn run(args: &ProofsArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     let started = Instant::now();
     reject_no_nanoda_in_ci_with(args.no_nanoda, &os_env, "up proofs")?;
     reject_extract_only_in_ci_with(args.extract_only, &os_env, "up proofs")?;
+    reject_lake_only_in_ci_with(args.lake_only, &os_env, "up proofs")?;
     let (plan, spec_ext) = build_plan(args, ctx)?;
-    let tools = resolve_tools(args.no_nanoda, args.extract_only)?;
-    run_with_tools(args, plan, spec_ext, &tools, started)
+    let tools = resolve_tools(args.no_nanoda, args.extract_only, args.lake_only)?;
+    let banner = should_emit_run_banner(ctx);
+    run_with_tools(args, plan, spec_ext, &tools, started, banner)
 }
 
 fn run_with_tools(
@@ -120,6 +127,7 @@ fn run_with_tools(
     spec_ext: bool,
     tools: &Tools,
     started: Instant,
+    banner: bool,
 ) -> Result<RunOutcome, CliError> {
     let (proofs_dir, ws_root) = (plan.repo.join("proofs"), plan.repo.join("safety-core"));
     check_lake_symlinks(&proofs_dir, "proofs/", "up proofs")?;
@@ -184,12 +192,9 @@ fn run_with_tools(
         errors.extend(ee);
     } else {
         // 2. Ephemeral Lake 5.0 --packages JSON and warm/clean layout.
-        let (pkgs, ro_pkgs) = build_lake_packages_json(
-            &proofs_dir,
-            plan.spec_dir.as_deref(),
-            Some(&tools.aeneas),
-            &os_env,
-        );
+        let aeneas_bin = (!tools.aeneas.as_os_str().is_empty()).then_some(tools.aeneas.as_path());
+        let (pkgs, ro_pkgs) =
+            build_lake_packages_json(&proofs_dir, plan.spec_dir.as_deref(), aeneas_bin, &os_env);
         plan.ro_pkgs = ro_pkgs;
         let pkg_json = tmp.path().join("lake-packages.json");
         fs::write(&pkg_json, pkgs.to_string())?;
@@ -202,52 +207,62 @@ fn run_with_tools(
             proofs_dir.clone()
         };
 
-        // 3. Extract + Lake: serialize for --update or jobs<=1; partition budget when overlapping.
-        let ((ee, extract_dur), (le, lake_dur)) = if args.update || plan.jobs <= 1 {
-            let te = Instant::now();
-            let ee = run_extract(&plan, tools, tmp.path(), args, plan.jobs)?;
-            let extract_dur = te.elapsed();
-            if !args.clean && args.update {
-                let _ = prune_orphan_lake_artifacts(&proofs_dir)?;
-            }
+        if args.lake_only {
+            checks.push(CheckResult::skip("extract", 0, "SKIP (--lake-only)"));
             let tl = Instant::now();
-            let le = (!args.update || ee.is_empty())
-                .then(|| run_lake(&plan, tools, &lake_dir, &pkg_json, plan.jobs))
-                .transpose()?;
+            let le = run_lake(&plan, tools, &lake_dir, &pkg_json, plan.jobs, banner)?;
             let lake_dur = tl.elapsed();
-            ((ee, extract_dur), (le, lake_dur))
+            checks.push(stage_check("lake", lake_dur, &le, &plan.root));
+            errors.extend(le);
+            checks.push(CheckResult::skip("kernel", 0, "SKIP (--lake-only)"));
         } else {
-            let (ch_j, lk_j) = (plan.jobs / 2, plan.jobs - plan.jobs / 2);
-            let ((er, extract_dur), (lr, lake_dur)) = std::thread::scope(|s| {
-                let eh = s.spawn(|| {
-                    let te = Instant::now();
-                    let res = run_extract(&plan, tools, tmp.path(), args, ch_j);
-                    (res, te.elapsed())
+            // 3. Extract + Lake: serialize for --update or jobs<=1; partition budget when overlapping.
+            let ((ee, extract_dur), (le, lake_dur)) = if args.update || plan.jobs <= 1 {
+                let te = Instant::now();
+                let ee = run_extract(&plan, tools, tmp.path(), args, plan.jobs)?;
+                let extract_dur = te.elapsed();
+                if !args.clean && args.update {
+                    let _ = prune_orphan_lake_artifacts(&proofs_dir)?;
+                }
+                let tl = Instant::now();
+                let le = (!args.update || ee.is_empty())
+                    .then(|| run_lake(&plan, tools, &lake_dir, &pkg_json, plan.jobs, banner))
+                    .transpose()?;
+                let lake_dur = tl.elapsed();
+                ((ee, extract_dur), (le, lake_dur))
+            } else {
+                let (ch_j, lk_j) = (plan.jobs / 2, plan.jobs - plan.jobs / 2);
+                let ((er, extract_dur), (lr, lake_dur)) = std::thread::scope(|s| {
+                    let eh = s.spawn(|| {
+                        let te = Instant::now();
+                        let res = run_extract(&plan, tools, tmp.path(), args, ch_j);
+                        (res, te.elapsed())
+                    });
+                    let lh = s.spawn(|| {
+                        let tl = Instant::now();
+                        let res = run_lake(&plan, tools, &lake_dir, &pkg_json, lk_j, banner);
+                        (res, tl.elapsed())
+                    });
+                    (eh.join().expect("extract"), lh.join().expect("lake"))
                 });
-                let lh = s.spawn(|| {
-                    let tl = Instant::now();
-                    let res = run_lake(&plan, tools, &lake_dir, &pkg_json, lk_j);
-                    (res, tl.elapsed())
-                });
-                (eh.join().expect("extract"), lh.join().expect("lake"))
+                ((er?, extract_dur), (Some(lr?), lake_dur))
+            };
+            let lake_ok = le.as_ref().is_some_and(Vec::is_empty);
+            checks.push(stage_check("extract", extract_dur, &ee, &plan.gen_dir));
+            checks.push(match &le {
+                Some(e) => stage_check("lake", lake_dur, e, &plan.root),
+                None => CheckResult::skip("lake", 0, "SKIP"),
             });
-            ((er?, extract_dur), (Some(lr?), lake_dur))
-        };
-        let lake_ok = le.as_ref().is_some_and(Vec::is_empty);
-        checks.push(stage_check("extract", extract_dur, &ee, &plan.gen_dir));
-        checks.push(match &le {
-            Some(e) => stage_check("lake", lake_dur, e, &plan.root),
-            None => CheckResult::skip("lake", 0, "SKIP"),
-        });
-        errors.extend(ee.into_iter().chain(le.into_iter().flatten()));
+            errors.extend(ee.into_iter().chain(le.into_iter().flatten()));
 
-        // 4. Thin up-lean-check proofs + zero-copy leanexport | nanoda_bin.
-        if lake_ok {
-            let (kc, ke) = run_kernel(&plan, tools, &lake_dir, &pkgs, tmp.path())?;
-            checks.extend(kc);
-            errors.extend(ke);
-        } else {
-            checks.push(CheckResult::skip("kernel", 0, "SKIP (lake failed)"));
+            // 4. Thin up-lean-check proofs + zero-copy leanexport | nanoda_bin.
+            if lake_ok {
+                let (kc, ke) = run_kernel(&plan, tools, &lake_dir, &pkgs, tmp.path())?;
+                checks.extend(kc);
+                errors.extend(ke);
+            } else {
+                checks.push(CheckResult::skip("kernel", 0, "SKIP (lake failed)"));
+            }
         }
     }
     let mut out = RunOutcome::from_checks("proofs", &plan.repo, checks, errors, started.elapsed())
@@ -255,7 +270,11 @@ fn run_with_tools(
         .with_meta("root", json!(plan.root))
         .with_meta("clean", json!(args.clean))
         .with_meta("extract_only", json!(args.extract_only))
-        .with_meta("nanoda", json!(!args.no_nanoda && !args.extract_only));
+        .with_meta("lake_only", json!(args.lake_only))
+        .with_meta(
+            "nanoda",
+            json!(!args.no_nanoda && !args.extract_only && !args.lake_only),
+        );
     if let Some(sd) = &plan.spec_dir {
         out = out.with_meta("spec_dir", json!(sd.to_string_lossy()));
     }
@@ -399,12 +418,26 @@ pub(crate) fn resolve_pinned_lake_and_sysroot() -> Result<(PathBuf, Option<PathB
     Ok((lake, sysroot))
 }
 
-fn resolve_tools(no_nanoda: bool, extract_only: bool) -> Result<Tools, CliError> {
+fn resolve_tools(no_nanoda: bool, extract_only: bool, lake_only: bool) -> Result<Tools, CliError> {
     let exe = exe_dir();
     let req = |n, lean| {
         resolve_tool_with(n, lean, &os_env, exe.as_deref())
             .ok_or_else(|| CliError::missing_tool(n, TIER2_HINT))
     };
+    if lake_only {
+        let (lake, sysroot) = resolve_pinned_lake_and_sysroot()?;
+        let _ = req("lean", true)?;
+        let aeneas =
+            resolve_tool_with("aeneas", false, &os_env, exe.as_deref()).unwrap_or_default();
+        return Ok(Tools {
+            charon: PathBuf::new(),
+            aeneas,
+            up_lean_check: PathBuf::new(),
+            lake,
+            nanoda: None,
+            sysroot,
+        });
+    }
     let charon = req("charon", false)?;
     let aeneas = req("aeneas", false)?;
     if extract_only {
@@ -709,6 +742,20 @@ pub(crate) fn reject_extract_only_in_ci_with(
         extract_only,
         "EXTRACT_ONLY_FORBIDDEN_IN_CI",
         "--extract-only",
+        env,
+        next,
+    )
+}
+
+pub(crate) fn reject_lake_only_in_ci_with(
+    lake_only: bool,
+    env: EnvFn<'_>,
+    next: &str,
+) -> Result<(), CliError> {
+    reject_ci_dev_flag_with(
+        lake_only,
+        "LAKE_ONLY_FORBIDDEN_IN_CI",
+        "--lake-only",
         env,
         next,
     )
@@ -1296,7 +1343,7 @@ fn reconcile_aeneas_stale_split_files(
     Ok(())
 }
 
-fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize) -> FailRes {
+fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize, banner: bool) -> FailRes {
     let src = p.repo.join("proofs");
     if dir != src {
         let ok = |e: &walkdir::DirEntry| !matches!(e.file_name().to_str(), Some(".lake" | ".git"));
@@ -1315,6 +1362,9 @@ fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize) -> FailRes
         .arg("--packages")
         .arg(pkg)
         .args(["build", &p.root]);
+    if banner {
+        eprintln!("[RUN] lake build {}", p.root);
+    }
     let out = run_cmd_capture(&mut cmd)?;
     let mut errs = Vec::new();
     if let Some(h) =
@@ -2504,6 +2554,7 @@ mod tests {
                 spec: None,
                 update: false,
                 extract_only: true,
+                lake_only: false,
                 clean: true,
                 no_nanoda: false,
                 jobs: Some(1),
@@ -2518,7 +2569,7 @@ mod tests {
                 nanoda: None,
                 sysroot: None,
             };
-            let out = run_with_tools(&args, plan, spec_ext, &tools, Instant::now()).unwrap();
+            let out = run_with_tools(&args, plan, spec_ext, &tools, Instant::now(), false).unwrap();
             assert!(out.ok);
             assert_eq!(out.meta.get("extract_only"), Some(&json!(true)));
             assert_eq!(out.meta.get("nanoda"), Some(&json!(false)));
@@ -2792,6 +2843,7 @@ mod tests {
             spec: None,
             update: false,
             extract_only: false,
+            lake_only: false,
             clean: true,
             no_nanoda: true,
             jobs: Some(1),
@@ -2806,7 +2858,7 @@ mod tests {
             nanoda: None,
             sysroot: None,
         };
-        let out = run_with_tools(&args, plan, spec_ext, &tools, Instant::now()).unwrap();
+        let out = run_with_tools(&args, plan, spec_ext, &tools, Instant::now(), false).unwrap();
         assert!(!out.ok);
         let extract_chk = out.checks.iter().find(|c| c.id == "extract").unwrap();
         let lake_chk = out.checks.iter().find(|c| c.id == "lake").unwrap();
@@ -2821,5 +2873,132 @@ mod tests {
                 .iter()
                 .any(|e| e.code == "LEAN_CHECK_INVALID_JSON")
         );
+    }
+
+    #[test]
+    fn lake_only_ci_guard_banner_helper_and_flow() {
+        let ci = |k: &str| (k == "CI").then(|| OsString::from("1"));
+        let gha = |k: &str| (k == "GITHUB_ACTIONS").then(|| OsString::from("true"));
+        let none = |_: &str| None;
+
+        let ci_err = reject_lake_only_in_ci_with(true, &ci, "up proofs").unwrap_err();
+        assert_eq!(ci_err.exit_code, 2);
+        assert_eq!(ci_err.failure.code, "LAKE_ONLY_FORBIDDEN_IN_CI");
+
+        let gha_err = reject_lake_only_in_ci_with(true, &gha, "up proofs").unwrap_err();
+        assert_eq!(gha_err.exit_code, 2);
+        assert_eq!(gha_err.failure.code, "LAKE_ONLY_FORBIDDEN_IN_CI");
+
+        assert!(reject_lake_only_in_ci_with(false, &ci, "up proofs").is_ok());
+        assert!(reject_lake_only_in_ci_with(true, &none, "up proofs").is_ok());
+
+        let mut ctx = Ctx::new(PathBuf::from("."), false);
+        assert!(should_emit_run_banner(&ctx));
+        ctx.json = true;
+        assert!(!should_emit_run_banner(&ctx));
+        ctx.json = false;
+        ctx.quiet = true;
+        assert!(!should_emit_run_banner(&ctx));
+        ctx.json = true;
+        assert!(!should_emit_run_banner(&ctx));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("demo");
+            wr(
+                &repo.join("safety-core/crates/up-demo/Cargo.toml"),
+                "[package]\nname = \"up-demo\"\nversion = \"0.1.0\"\n",
+            );
+            wr(
+                &repo.join("safety-core/crates/up-demo/src/lib.rs"),
+                "pub fn ok() {}\n",
+            );
+            wr(
+                &repo.join("safety-core/Cargo.lock"),
+                "version = 4\n[[package]]\nname = \"up-demo\"\nversion = \"0.1.0\"\n",
+            );
+            wr(
+                &repo.join("proofs/lean-toolchain"),
+                &format!("{PINNED_LEAN_TOOLCHAIN}\n"),
+            );
+            wr(&repo.join("proofs/lakefile.toml"), "name = \"up-demo\"\n");
+            wr(
+                &repo.join("proofs/UpDemo/Funs.lean"),
+                &format!("{SPDX_HEADER}namespace UpDemo\nend UpDemo\n"),
+            );
+
+            let make_exec = |name: &str, body: &str| {
+                let p = tmp.path().join(name);
+                wr(&p, body);
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+                p
+            };
+            let lake_args_log = tmp.path().join("lake-args.txt");
+            let forbidden_sentinel = tmp.path().join("must-not-run");
+            let mock_lake = make_exec(
+                "mock-lake",
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+                    lake_args_log.display()
+                ),
+            );
+            let forbidden_script = format!(
+                "#!/bin/sh\ntouch \"{}\"\nexit 99\n",
+                forbidden_sentinel.display()
+            );
+            let mock_charon = make_exec("mock-charon", &forbidden_script);
+            let mock_ulc = make_exec("mock-ulc", &forbidden_script);
+
+            let args = ProofsArgs {
+                crate_name: None,
+                gen_dir: None,
+                root: Some("UpDemo.SingleMod".into()),
+                spec: None,
+                update: false,
+                extract_only: false,
+                lake_only: true,
+                clean: true,
+                no_nanoda: false,
+                jobs: Some(2),
+            };
+            let run_ctx = Ctx::new(repo, false);
+            let (plan, spec_ext) = build_plan(&args, &run_ctx).unwrap();
+            let tools = Tools {
+                charon: mock_charon,
+                aeneas: PathBuf::new(),
+                up_lean_check: mock_ulc,
+                lake: mock_lake,
+                nanoda: None,
+                sysroot: None,
+            };
+            let out = run_with_tools(&args, plan, spec_ext, &tools, Instant::now(), false).unwrap();
+            assert!(out.ok);
+            assert_eq!(out.meta.get("lake_only"), Some(&json!(true)));
+            assert_eq!(out.meta.get("extract_only"), Some(&json!(false)));
+            assert_eq!(out.meta.get("nanoda"), Some(&json!(false)));
+
+            let extract_chk = out.checks.iter().find(|c| c.id == "extract").unwrap();
+            assert_eq!(extract_chk.status, "SKIP");
+            assert_eq!(extract_chk.detail, "SKIP (--lake-only)");
+
+            let lake_chk = out.checks.iter().find(|c| c.id == "lake").unwrap();
+            assert_eq!(lake_chk.status, "PASS");
+            assert_eq!(lake_chk.detail, "UpDemo.SingleMod");
+
+            let kernel_chk = out.checks.iter().find(|c| c.id == "kernel").unwrap();
+            assert_eq!(kernel_chk.status, "SKIP");
+            assert_eq!(kernel_chk.detail, "SKIP (--lake-only)");
+
+            let recorded = fs::read_to_string(&lake_args_log).unwrap();
+            let argv: Vec<&str> = recorded.lines().collect();
+            assert!(argv.contains(&"--packages"));
+            assert!(argv.iter().any(|a| a.ends_with("lake-packages.json")));
+            assert!(argv.contains(&"build"));
+            assert!(argv.contains(&"UpDemo.SingleMod"));
+            assert!(!forbidden_sentinel.exists());
+        }
     }
 }

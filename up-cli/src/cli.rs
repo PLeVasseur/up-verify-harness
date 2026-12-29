@@ -36,7 +36,7 @@ const HELP_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "proofs",
-        "  up proofs\n  up proofs --update --extract-only\n  up proofs --spec \"${UP_SPEC_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/up/current/spec}\" --json",
+        "  up proofs\n  up proofs --update --extract-only\n  up proofs --lake-only --root <MOD>\n  up proofs --spec \"${UP_SPEC_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/up/current/spec}\" --json",
     ),
     (
         "boundary",
@@ -64,7 +64,7 @@ const HELP_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "verify",
-        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n  up verify --stage lean -- --root <MOD>  # scope lake/spec-audit/nanoda\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, diagnostics",
+        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n  up verify --stage lean -- --root <MOD>  # scope lake/spec-audit/nanoda\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, diagnostics\nNotes: full verify runs elf --qemu unless overridden; miri smart-skips no_std without unsafe.",
     ),
 ];
 
@@ -243,6 +243,9 @@ pub struct ProofsArgs {
     /// Stop after Charon/LLBC/Aeneas extraction (skip Lake/kernel; dev-only).
     #[arg(long)]
     pub extract_only: bool,
+    /// Run Lake build only (skip Charon/Aeneas extraction & kernel replay; dev-only).
+    #[arg(long, conflicts_with_all = ["extract_only", "update"])]
+    pub lake_only: bool,
     /// Run a cold scratch Lake/Charon build instead of warm caches.
     #[arg(long)]
     pub clean: bool,
@@ -491,6 +494,7 @@ mod tests {
         assert_eq!(p.crate_name.as_deref(), Some("up-core"));
         assert_eq!(p.jobs, Some(2));
         assert!(!p.extract_only);
+        assert!(!p.lake_only);
 
         let proofs_extract =
             Cli::try_parse_styled(["up", "proofs", "--update", "--extract-only"]).unwrap();
@@ -499,6 +503,7 @@ mod tests {
         };
         assert!(pe.update);
         assert!(pe.extract_only);
+        assert!(!pe.lake_only);
 
         let verify = Cli::try_parse_styled([
             "up",
@@ -545,5 +550,32 @@ mod tests {
             };
             assert_eq!((no_strip, file), (want_no_strip, PathBuf::from("msg.txt")));
         }
+    }
+
+    #[test]
+    fn proofs_lake_only_parsing_and_conflicts() {
+        let default_proofs = Cli::try_parse_styled(["up", "proofs"]).unwrap();
+        let Command::Proofs(def) = default_proofs.command else {
+            panic!("expected proofs command");
+        };
+        assert!(!def.lake_only);
+
+        let lake_only =
+            Cli::try_parse_styled(["up", "proofs", "--lake-only", "--root", "Foo"]).unwrap();
+        let Command::Proofs(lo) = lake_only.command else {
+            panic!("expected proofs command");
+        };
+        assert!(lo.lake_only);
+        assert!(!lo.extract_only);
+        assert!(!lo.update);
+        assert_eq!(lo.root.as_deref(), Some("Foo"));
+
+        let conflict_extract =
+            Cli::try_parse_styled(["up", "proofs", "--lake-only", "--extract-only"]).unwrap_err();
+        assert_eq!(conflict_extract.kind(), ErrorKind::ArgumentConflict);
+
+        let conflict_update =
+            Cli::try_parse_styled(["up", "proofs", "--lake-only", "--update"]).unwrap_err();
+        assert_eq!(conflict_update.kind(), ErrorKind::ArgumentConflict);
     }
 }

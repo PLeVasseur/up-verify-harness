@@ -4,8 +4,10 @@
 ## Proofs & Lean 4
 
 ### `VACUOUS_TRIVIAL_THEOREM(<thm>)`
-Replace tautologies (`x = x`, `True`) with behavioral or spec-bridge theorems
-(`gen x = spec x := rfl` is valid).
+Replace tautologies (`True`, `x = x`, `HEq x x`, `P ↔ P`, vacuous `Or`, unconstrained
+`∃ r, fn x = r`, or `Aeneas.Std.WP.spec _ (fun _ => True)`) with concrete behavioral or
+spec-bridge postconditions (`gen x = spec x := rfl` and non-trivial `WP.spec`/`WP.dspec`
+postconditions are accepted).
 
 ### `UNREFERENCED_GEN_DEF(<decl>)`
 Prove `<decl>` in `proofs/` reachable from `--root` (helper `def`s do not count; proving
@@ -20,6 +22,13 @@ dev-only extraction mode (rejected in CI), then write the proofs and run `up pro
 
 ```sh
 up proofs --update --extract-only
+```
+
+For fast single-module Lean iteration without Charon/Aeneas extraction or kernel replay (dev-only,
+rejected in CI):
+
+```sh
+up proofs --lake-only --root <MOD>
 ```
 
 ### `TRANSITIVE_UNPERMITTED_AXIOM` / `HYGIENE_FORBIDDEN_TOKEN`
@@ -42,8 +51,10 @@ up verify --stage lean -- --root <MOD>
   the positional `UPProtocol` argument on multi-root `spec-audit`.
 
 ### `NO_JOINT_BRIDGE_THEOREM` / `ERROR_DISCARD_THEOREM`
-Link the `<Gen>.Funs` output variable directly to `UPProtocol.Spec.*` in one joint theorem
-(never `.isOk`-only or split `And`/`Or`).
+Conclude with a direct equality/equivalence (`gen x = spec x`), `∃ r, gen x = ok r ∧ Spec...`,
+or `Aeneas.Std.WP.spec (gen x) (fun r => Spec...)` linking `<Gen>.Funs` to `UPProtocol.Spec.*`
+(never discard-only `.isOk`/`.isErr`/`.isSome`/`.isNone`/`.toOption`, top-level `Or`,
+hypothesis-only `gen x = ok r → Spec r`, or disconnected `And`).
 
 ### Lean 4.36 `String.Slice` Type Mismatch
 Lean `v4.36.0` string slicing and split operations return `String.Slice`. Convert with

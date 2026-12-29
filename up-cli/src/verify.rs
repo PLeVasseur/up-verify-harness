@@ -34,8 +34,8 @@ use crate::common::{
 use crate::proofs::{
     EnvFn, LEAN_ENV, LEAN_ENV_SCRUB, LeanCheckJson, TIER2_HINT, check_lake_symlinks,
     format_invalid_lean_check_msg, parse_lean_check_json, reject_extract_only_in_ci_with,
-    reject_no_nanoda_in_ci_with, resolve_pinned_lake_and_sysroot, resolve_tool_with,
-    run_nanoda_pipe, validate_lean_check_ok_json,
+    reject_lake_only_in_ci_with, reject_no_nanoda_in_ci_with, resolve_pinned_lake_and_sysroot,
+    resolve_tool_with, run_nanoda_pipe, should_emit_run_banner, validate_lean_check_ok_json,
 };
 use crate::registry::{Registry, WorkspaceProfile};
 
@@ -237,6 +237,12 @@ fn has_extract_only_flag(extra: &[String]) -> bool {
         .any(|a| a == "--extract-only" || a.starts_with("--extract-only="))
 }
 
+fn has_lake_only_flag(extra: &[String]) -> bool {
+    extra
+        .iter()
+        .any(|a| a == "--lake-only" || a.starts_with("--lake-only="))
+}
+
 fn extract_spec_audit_failures(
     parsed: Option<&Value>,
     stderr: &str,
@@ -381,6 +387,11 @@ pub fn run(args: &VerifyArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     )?;
     reject_extract_only_in_ci_with(
         has_extract_only_flag(&args.extra),
+        &os_env,
+        "up verify --stage proofs",
+    )?;
+    reject_lake_only_in_ci_with(
+        has_lake_only_flag(&args.extra),
         &os_env,
         "up verify --stage proofs",
     )?;
@@ -1623,8 +1634,12 @@ impl Runner<'_> {
         }
         build.args(&lake_args);
         prep(&mut build);
-        let mut meta =
-            Map::from_iter([("root".to_string(), json!(root.as_deref().unwrap_or("auto")))]);
+        let root_label = root.as_deref().unwrap_or("auto");
+        let banner = should_emit_run_banner(self.ctx);
+        let mut meta = Map::from_iter([("root".to_string(), json!(root_label))]);
+        if banner {
+            eprintln!("[RUN] lean.build (root={root_label})");
+        }
         let built = match run_cmd_capture(&mut build) {
             Ok(cap) if cap.success() => {
                 out.checks
@@ -1664,6 +1679,9 @@ impl Runner<'_> {
 
         let mut audit = build_lean_spec_audit_command(&ulc, self.repo, root.as_deref(), &thr);
         prep(&mut audit);
+        if banner {
+            eprintln!("[RUN] lean.spec-audit (root={root_label})");
+        }
         let cap = run_cmd_capture(&mut audit)?;
         let roots: Vec<String> = cap
             .stdout
@@ -1724,6 +1742,9 @@ impl Runner<'_> {
                 env::join_paths(dirs).unwrap_or_default(),
                 tempfile::tempdir()?,
             );
+            if banner {
+                eprintln!("[RUN] lean.nanoda ({} roots)", roots.len());
+            }
             match run_nanoda_pipe(
                 &mods,
                 &roots,
@@ -3703,5 +3724,32 @@ mod tests {
         assert_eq!(fail_nonzero.len(), 1);
         assert_eq!(fail_nonzero[0].code, "SPEC_AUDIT_FAILED");
         assert_eq!(fail_nonzero[0].message, "SORRY_FORBIDDEN(UPProtocol.C)");
+    }
+
+    #[test]
+    fn lake_only_flag_detection_and_ci_guard_in_verify() {
+        assert!(has_lake_only_flag(&["--lake-only".into()]));
+        assert!(has_lake_only_flag(&["--lake-only=true".into()]));
+        assert!(!has_lake_only_flag(&["--root".into(), "Foo".into()]));
+
+        let flag = has_lake_only_flag(&["--lake-only".into()]);
+        for (k, v) in [("CI", "true"), ("CI", "1"), ("GITHUB_ACTIONS", "true")] {
+            let lk = |key: &str| (key == k).then(|| OsString::from(v));
+            let err =
+                reject_lake_only_in_ci_with(flag, &lk, "up verify --stage proofs").unwrap_err();
+            assert_eq!(err.exit_code, 2);
+            assert_eq!(err.failure.code, "LAKE_ONLY_FORBIDDEN_IN_CI");
+        }
+        assert!(
+            reject_lake_only_in_ci_with(flag, &|_: &str| None, "up verify --stage proofs").is_ok()
+        );
+        assert!(
+            reject_lake_only_in_ci_with(
+                false,
+                &|k: &str| (k == "CI").then(|| OsString::from("true")),
+                "up verify --stage proofs"
+            )
+            .is_ok()
+        );
     }
 }
