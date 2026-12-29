@@ -251,7 +251,7 @@ fn audit_inner<E: FileHeader<Endian = Endianness>>(
 ) -> Result<BinaryAudit, CliError> {
     let (end, hdr, sh_tbl) = (ef.endian(), ef.elf_header(), ef.elf_section_table());
     let (e_machine, e_type) = (hdr.e_machine(end), hdr.e_type(end));
-    let mut entry: u64 = hdr.e_entry(end).into();
+    let entry: u64 = hdr.e_entry(end).into();
     let mut errors: Vec<Failure> = Vec::new();
     let mut err = |c: &str, m: String| errors.push(Failure::new(c, m).at(loc));
 
@@ -280,9 +280,6 @@ fn audit_inner<E: FileHeader<Endian = Endianness>>(
         inf
     };
     let isa = target.isa;
-    if isa.is_arm_family() {
-        entry &= !1;
-    }
     if end != Endianness::Little {
         err("ELF_ENDIAN_UNSUPPORTED", "ELF must be little-endian".into());
     }
@@ -523,20 +520,23 @@ fn audit_inner<E: FileHeader<Endian = Endianness>>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::elf::targets::{EM_ARM, find_target};
 
-    struct Elf32Opts<'a> {
-        wx: bool,
-        interp: bool,
-        dynamic: bool,
-        data: &'a [u8],
-        syms: &'a [(&'a str, u32, u32, u8, bool)],
-        ss: &'a [u8],
+    pub(crate) struct Elf32Opts<'a> {
+        pub(crate) entry: u32,
+        pub(crate) text_vaddr: u32,
+        pub(crate) text_size: u32,
+        pub(crate) wx: bool,
+        pub(crate) interp: bool,
+        pub(crate) dynamic: bool,
+        pub(crate) data: &'a [u8],
+        pub(crate) syms: &'a [(&'a str, u32, u32, u8, bool)],
+        pub(crate) ss: &'a [u8],
     }
 
-    fn build_elf32(o: &Elf32Opts<'_>) -> Vec<u8> {
+    pub(crate) fn build_elf32(o: &Elf32Opts<'_>) -> Vec<u8> {
         let add = |buf: &mut Vec<u8>, s: &str| -> u32 {
             let off = buf.len() as u32;
             buf.extend_from_slice(s.as_bytes());
@@ -563,11 +563,13 @@ mod tests {
             symtab.extend_from_slice(&[(elf::STB_GLOBAL << 4) | (stype & 0xf), 0]);
             symtab.extend_from_slice(&if undef { 0u16 } else { 1 }.to_le_bytes());
         }
-        let text = [0x00u8, 0xbf, 0x70, 0x47];
+        let text_len = o.text_size.max(4);
+        let mut text = vec![0u8; text_len as usize];
+        text[..4].copy_from_slice(&[0x00, 0xbf, 0x70, 0x47]);
         let ph_n =
             1u16 + u16::from(!o.data.is_empty()) + u16::from(o.interp) + u16::from(o.dynamic);
         let text_off = 52 + u32::from(ph_n) * 32;
-        let data_off = text_off + 4;
+        let data_off = text_off + text_len;
         let ss_off = data_off + o.data.len() as u32;
         let sym_off = ss_off + o.ss.len() as u32;
         let str_off = sym_off + symtab.len() as u32;
@@ -579,7 +581,7 @@ mod tests {
         for w in [elf::ET_EXEC, EM_ARM] {
             out.extend_from_slice(&w.to_le_bytes());
         }
-        for w in [1u32, 0x100, 52, shoff, 0x0500_0400] {
+        for w in [1u32, o.entry, 52, shoff, 0x0500_0400] {
             out.extend_from_slice(&w.to_le_bytes());
         }
         for w in [52u16, 32, ph_n, 40, 7, 6] {
@@ -593,10 +595,10 @@ mod tests {
         ph([
             elf::PT_LOAD,
             text_off,
-            0x100,
-            0x100,
-            4,
-            4,
+            o.text_vaddr,
+            o.text_vaddr,
+            text_len,
+            text_len,
             elf::PF_R | elf::PF_X | if o.wx { elf::PF_W } else { 0 },
             4,
         ]);
@@ -614,10 +616,28 @@ mod tests {
             ]);
         }
         if o.interp {
-            ph([elf::PT_INTERP, text_off, 0x100, 0x100, 4, 4, elf::PF_R, 4]);
+            ph([
+                elf::PT_INTERP,
+                text_off,
+                o.text_vaddr,
+                o.text_vaddr,
+                4,
+                4,
+                elf::PF_R,
+                4,
+            ]);
         }
         if o.dynamic {
-            ph([elf::PT_DYNAMIC, text_off, 0x100, 0x100, 4, 4, elf::PF_R, 4]);
+            ph([
+                elf::PT_DYNAMIC,
+                text_off,
+                o.text_vaddr,
+                o.text_vaddr,
+                4,
+                4,
+                elf::PF_R,
+                4,
+            ]);
         }
         for c in [&text[..], o.data, o.ss, &symtab, &strtab, &shstr] {
             out.extend_from_slice(c);
@@ -629,9 +649,9 @@ mod tests {
                 sn[0],
                 elf::SHT_PROGBITS,
                 elf::SHF_ALLOC | elf::SHF_EXECINSTR,
-                0x100,
+                o.text_vaddr,
                 text_off,
-                4,
+                text_len,
                 0,
                 0,
                 4,
@@ -733,6 +753,9 @@ mod tests {
         let mut ss = 0x101u32.to_le_bytes().to_vec();
         ss.push(16);
         let ok = build_elf32(&Elf32Opts {
+            entry: 0x100,
+            text_vaddr: 0x100,
+            text_size: 4,
             wx: false,
             interp: false,
             dynamic: false,
@@ -745,6 +768,9 @@ mod tests {
         assert_eq!((a.data_bytes, a.stack_sizes.get(&0x100)), (0, Some(&16)));
 
         let bad = build_elf32(&Elf32Opts {
+            entry: 0x100,
+            text_vaddr: 0x100,
+            text_size: 4,
             wx: true,
             interp: true,
             dynamic: true,
@@ -782,6 +808,9 @@ mod tests {
             ("malloc", 0x10d, 4, elf::STT_FUNC, false),
         ];
         let fb = build_elf32(&Elf32Opts {
+            entry: 0x100,
+            text_vaddr: 0x100,
+            text_size: 4,
             wx: false,
             interp: false,
             dynamic: false,

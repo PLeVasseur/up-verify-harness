@@ -1049,10 +1049,16 @@ fn split_top_level_commas(s: &str) -> Option<Vec<&str>> {
 
 fn cfg_attr_kind(head: &str) -> Option<&'static str> {
     let compact: String = head.split_whitespace().collect();
-    if !compact.bytes().all(|b| is_ident_byte(b) || b == b':') {
-        return None;
+    let path = compact.strip_prefix("::").unwrap_or(&compact);
+    let mut last = None;
+    for seg in path.split("::") {
+        let ident = seg.strip_prefix("r#").unwrap_or(seg);
+        if ident.is_empty() || !ident.bytes().all(is_ident_byte) {
+            return None;
+        }
+        last = Some(ident);
     }
-    match compact.rsplit("::").next()? {
+    match last? {
         "cfg" => Some("cfg"),
         "cfg_attr" => Some("cfg_attr"),
         _ => None,
@@ -3396,5 +3402,51 @@ mod tests {
         assert!(reject_no_nanoda_in_ci_with(true, &unset, "up proofs").is_ok());
         assert!(reject_extract_only_in_ci_with(true, &unset, "up proofs").is_ok());
         assert!(reject_lake_only_in_ci_with(true, &unset, "up proofs").is_ok());
+    }
+
+    #[test]
+    fn cfg_charon_enforces_raw_identifier_cfg_and_cfg_attr_consistently() {
+        assert_eq!(cfg_attr_kind("r#cfg"), Some("cfg"));
+        assert_eq!(cfg_attr_kind("::core::r#cfg"), Some("cfg"));
+        assert_eq!(cfg_attr_kind("r#core::r#cfg_attr"), Some("cfg_attr"));
+        assert_eq!(cfg_attr_kind("r#"), None);
+        assert_eq!(cfg_attr_kind("core::::cfg"), None);
+        assert_eq!(cfg_attr_kind("r#r#cfg"), None);
+
+        let mut scope_errs = Vec::new();
+        check_cfg_charon_source(
+            "raw_scope.rs",
+            "#[r#cfg(not(charon))]\npub fn hidden() -> u32 { 1 }\n",
+            &mut scope_errs,
+        );
+        assert_eq!(scope_errs.len(), 1, "got {scope_errs:?}");
+        assert_eq!(scope_errs[0].code, "CHARON_SCOPE_ESCAPE");
+        assert_eq!(scope_errs[0].location.as_deref(), Some("raw_scope.rs:1"));
+
+        for (file, src) in [
+            ("raw_inner.rs", "#![r#cfg(not(charon))]\nmod cold {}\n"),
+            ("raw_pos.rs", "#[r#cfg(charon)]\nfn only_charon() {}\n"),
+            (
+                "raw_inline.rs",
+                "#[r#cfg_attr(not(charon), inline(never))]\npub fn hot() {}\n",
+            ),
+            (
+                "raw_path.rs",
+                "#[::core::r#cfg(charon)]\nfn qualified() {}\n",
+            ),
+        ] {
+            let mut errs = Vec::new();
+            check_cfg_charon_source(file, src, &mut errs);
+            assert_eq!(errs.len(), 1, "expected 1 error for {src:?}: {errs:?}");
+            assert_eq!(errs[0].code, "CHARON_CFG_FORBIDDEN");
+        }
+
+        let mut ok_errs = Vec::new();
+        check_cfg_charon_source(
+            "raw_ok.rs",
+            "#[r#cfg_attr(not(charon), allow(dead_code))]\npub fn ok() -> u32 { 0 }\n",
+            &mut ok_errs,
+        );
+        assert!(ok_errs.is_empty(), "unexpected errors: {ok_errs:?}");
     }
 }

@@ -1135,7 +1135,9 @@ impl Auditor<'_> {
             for (sec, normal) in [
                 ("dependencies", true),
                 ("dev-dependencies", false),
+                ("dev_dependencies", false),
                 ("build-dependencies", false),
+                ("build_dependencies", false),
             ] {
                 for (key, spec) in toml_table(owner, sec).into_iter().flatten() {
                     let tbl = spec.as_table();
@@ -2700,5 +2702,48 @@ mod tests {
             "qm/crates/up-rust/Cargo.toml",
             "up_core",
         ));
+    }
+
+    #[test]
+    fn edition_2021_legacy_dep_tables_enforced_in_safety_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let bad_dma = "[package]\nname = \"up-transport-dma\"\nversion = \"0.1.0\"\n\
+            edition = \"2021\"\nrust-version = \"1.88\"\n\
+            [dev_dependencies]\nserde = \"1.0\"\n\
+            [target.'cfg(unix)'.build_dependencies]\ncc = \"1.0\"\n";
+        mk_ws(
+            p,
+            "safety-bindings",
+            "up-transport-dma",
+            bad_dma,
+            "#![no_std]\n",
+        );
+        let bad = run_b(p, "up-transport-dma-rust");
+        assert_eq!(bad.verdict, "FAIL");
+        assert_at(
+            &bad,
+            "SAFETY_BINDINGS_EXTERNAL_DEP_FORBIDDEN",
+            "safety-bindings/crates/up-transport-dma/Cargo.toml",
+            "serde",
+        );
+        assert_at(
+            &bad,
+            "SAFETY_BINDINGS_EXTERNAL_DEP_FORBIDDEN",
+            "safety-bindings/crates/up-transport-dma/Cargo.toml",
+            "cc",
+        );
+
+        // Passing control: Edition 2021 safety-bindings crate with only allowed first-party [dev_dependencies].
+        let ok_dma = "[package]\nname = \"up-transport-dma\"\nversion = \"0.1.0\"\n\
+            edition = \"2021\"\nrust-version = \"1.88\"\n\
+            [dev_dependencies]\nup-core = { version = \"0.1.0\", default-features = false }\n";
+        wr(
+            p,
+            "safety-bindings/crates/up-transport-dma/Cargo.toml",
+            ok_dma,
+        );
+        let ok = run_b(p, "up-transport-dma-rust");
+        assert_eq!(ok.verdict, "PASS", "unexpected errors: {:?}", ok.errors);
     }
 }

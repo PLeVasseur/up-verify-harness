@@ -974,6 +974,8 @@ pub fn analyze_stack_from_disasm(
     };
     let root = if audit.entry != 0 {
         g.nodes.contains_key(&entry_addr).then_some(entry_addr)
+    } else if g.nodes.contains_key(&0) {
+        Some(0)
     } else {
         g.names.get("_start").copied()
     };
@@ -1083,9 +1085,12 @@ pub fn analyze_stack_from_disasm(
         }
     } else {
         let m = if audit.entry != 0 {
-            format!("ELF entry 0x{entry_addr:x} missing in `.text`")
+            format!(
+                "ELF entry 0x{entry_addr:x} (raw 0x{:x}) missing in `.text`",
+                audit.entry
+            )
         } else {
-            "ELF entry is 0x0 and `_start` missing in `.text`".to_string()
+            "ELF entry is 0x0 and neither 0x0 nor `_start` found in `.text`".to_string()
         };
         g.err("MISSING_ENTRY_ROOT", m);
     }
@@ -1115,8 +1120,10 @@ pub fn analyze_stack_from_disasm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::elf::binary::FunctionSym;
+    use crate::elf::binary::tests::{Elf32Opts, build_elf32};
+    use crate::elf::binary::{FunctionSym, audit_elf_bytes};
     use crate::elf::targets::find_target;
+    use object::elf;
 
     fn make_audit(
         target: &'static TargetSpec,
@@ -1882,5 +1889,257 @@ mod tests {
                 .iter()
                 .any(|e| e.code == "STACK_BUDGET_EXCEEDED")
         );
+    }
+
+    fn encode_ss32(entries: &[(u32, u64)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(addr, mut frame) in entries {
+            out.extend_from_slice(&addr.to_le_bytes());
+            loop {
+                let mut byte = (frame & 0x7f) as u8;
+                frame >>= 7;
+                if frame != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if frame == 0 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rom_origin_zero_thumb_and_arm_entries_end_to_end() {
+        let thumb = find_target("thumbv7em-none-eabihf").unwrap();
+        let arm = find_target("armv7r-none-eabihf").unwrap();
+
+        let disasm_both = r#"Disassembly of section .text:
+00000000 <Reset>:
+       0:	bx lr
+00000010 <_start>:
+      10:	bx lr
+"#;
+        let disasm_reset_only = r#"Disassembly of section .text:
+00000000 <Reset>:
+       0:	bx lr
+"#;
+        let disasm_start_only = r#"Disassembly of section .text:
+00000010 <_start>:
+      10:	bx lr
+"#;
+        let disasm_other_only = r#"Disassembly of section .text:
+00000010 <other>:
+      10:	bx lr
+"#;
+
+        // (a) Thumb raw e_entry = 1 at 0x0 with decoy _start at 0x10:
+        // must preserve raw e_entry = 1, walk 0x0 (Reset), and fail budget.
+        let thumb_overrun_ss = encode_ss32(&[(0x1, 8192), (0x11, 0)]);
+        let thumb_overrun_elf = build_elf32(&Elf32Opts {
+            entry: 1,
+            text_vaddr: 0x0,
+            text_size: 0x20,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[
+                ("Reset", 0x1, 4, elf::STT_FUNC, false),
+                ("_start", 0x11, 4, elf::STT_FUNC, false),
+            ],
+            ss: &thumb_overrun_ss,
+        });
+        let thumb_overrun_audit =
+            audit_elf_bytes(&thumb_overrun_elf, Some(thumb), false, "thumb_overrun.elf").unwrap();
+        assert!(
+            thumb_overrun_audit.errors.is_empty(),
+            "{:?}",
+            thumb_overrun_audit.errors
+        );
+        assert_eq!(thumb_overrun_audit.entry, 1);
+        let thumb_overrun_rep = analyze_stack_from_disasm(
+            &thumb_overrun_audit,
+            disasm_both,
+            thumb,
+            4096,
+            "thumb_overrun.elf",
+        );
+        assert!(!thumb_overrun_rep.ok);
+        assert_eq!(thumb_overrun_rep.worst_chain[0].name, "Reset");
+        assert_eq!(thumb_overrun_rep.worst_chain[0].addr, 0);
+        assert_eq!(thumb_overrun_rep.call_bytes, 8192);
+        assert_eq!(thumb_overrun_rep.total_bytes, 8192 + thumb.irq_reserve);
+        assert!(
+            thumb_overrun_rep
+                .errors
+                .iter()
+                .any(|e| e.code == "STACK_BUDGET_EXCEEDED")
+        );
+
+        // Fail-closed companion to (a): Thumb raw e_entry = 1 with missing 0x0 must NOT fall back to _start.
+        let thumb_miss_ss = encode_ss32(&[(0x11, 0)]);
+        let thumb_miss_elf = build_elf32(&Elf32Opts {
+            entry: 1,
+            text_vaddr: 0x10,
+            text_size: 0x10,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[("_start", 0x11, 4, elf::STT_FUNC, false)],
+            ss: &thumb_miss_ss,
+        });
+        let thumb_miss_audit =
+            audit_elf_bytes(&thumb_miss_elf, Some(thumb), false, "thumb_miss.elf").unwrap();
+        assert!(
+            thumb_miss_audit.errors.is_empty(),
+            "{:?}",
+            thumb_miss_audit.errors
+        );
+        assert_eq!(thumb_miss_audit.entry, 1);
+        let thumb_miss_rep = analyze_stack_from_disasm(
+            &thumb_miss_audit,
+            disasm_start_only,
+            thumb,
+            4096,
+            "thumb_miss.elf",
+        );
+        assert!(!thumb_miss_rep.ok);
+        assert!(thumb_miss_rep.errors.iter().any(|e| {
+            e.code == "MISSING_ENTRY_ROOT" && e.message.contains("ELF entry 0x0 (raw 0x1) missing")
+        }));
+
+        // (b) Valid Thumb raw e_entry = 1 at 0x0 with no _start must PASS.
+        let thumb_ok_ss = encode_ss32(&[(0x1, 64)]);
+        let thumb_ok_elf = build_elf32(&Elf32Opts {
+            entry: 1,
+            text_vaddr: 0x0,
+            text_size: 0x10,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[("Reset", 0x1, 4, elf::STT_FUNC, false)],
+            ss: &thumb_ok_ss,
+        });
+        let thumb_ok_audit =
+            audit_elf_bytes(&thumb_ok_elf, Some(thumb), false, "thumb_ok.elf").unwrap();
+        assert!(
+            thumb_ok_audit.errors.is_empty(),
+            "{:?}",
+            thumb_ok_audit.errors
+        );
+        assert_eq!(thumb_ok_audit.entry, 1);
+        let thumb_ok_rep = analyze_stack_from_disasm(
+            &thumb_ok_audit,
+            disasm_reset_only,
+            thumb,
+            4096,
+            "thumb_ok.elf",
+        );
+        assert!(
+            thumb_ok_rep.ok,
+            "unexpected errors: {:?}",
+            thumb_ok_rep.errors
+        );
+        assert_eq!(thumb_ok_rep.worst_chain[0].name, "Reset");
+        assert_eq!(thumb_ok_rep.worst_chain[0].addr, 0);
+        assert_eq!(thumb_ok_rep.call_bytes, 64);
+
+        // (c) ARM raw e_entry = 0 with symbol at 0x0 and decoy _start at 0x10:
+        // must prefer 0x0 (Reset) over _start.
+        let arm_zero_ss = encode_ss32(&[(0x0, 8192), (0x10, 0)]);
+        let arm_zero_elf = build_elf32(&Elf32Opts {
+            entry: 0,
+            text_vaddr: 0x0,
+            text_size: 0x20,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[
+                ("Reset", 0x0, 4, elf::STT_FUNC, false),
+                ("_start", 0x10, 4, elf::STT_FUNC, false),
+            ],
+            ss: &arm_zero_ss,
+        });
+        let arm_zero_audit =
+            audit_elf_bytes(&arm_zero_elf, Some(arm), false, "arm_zero.elf").unwrap();
+        assert!(
+            arm_zero_audit.errors.is_empty(),
+            "{:?}",
+            arm_zero_audit.errors
+        );
+        assert_eq!(arm_zero_audit.entry, 0);
+        let arm_zero_rep =
+            analyze_stack_from_disasm(&arm_zero_audit, disasm_both, arm, 4096, "arm_zero.elf");
+        assert!(!arm_zero_rep.ok);
+        assert_eq!(arm_zero_rep.worst_chain[0].name, "Reset");
+        assert_eq!(arm_zero_rep.worst_chain[0].addr, 0);
+        assert_eq!(arm_zero_rep.call_bytes, 8192);
+        assert!(
+            arm_zero_rep
+                .errors
+                .iter()
+                .any(|e| e.code == "STACK_BUDGET_EXCEEDED")
+        );
+
+        // (d) Raw e_entry = 0 with no symbol at 0x0 falls back to _start.
+        let arm_fb_ss = encode_ss32(&[(0x10, 32)]);
+        let arm_fb_elf = build_elf32(&Elf32Opts {
+            entry: 0,
+            text_vaddr: 0x10,
+            text_size: 0x10,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[("_start", 0x10, 4, elf::STT_FUNC, false)],
+            ss: &arm_fb_ss,
+        });
+        let arm_fb_audit = audit_elf_bytes(&arm_fb_elf, Some(arm), false, "arm_fb.elf").unwrap();
+        assert!(arm_fb_audit.errors.is_empty(), "{:?}", arm_fb_audit.errors);
+        assert_eq!(arm_fb_audit.entry, 0);
+        let arm_fb_rep =
+            analyze_stack_from_disasm(&arm_fb_audit, disasm_start_only, arm, 4096, "arm_fb.elf");
+        assert!(arm_fb_rep.ok, "unexpected errors: {:?}", arm_fb_rep.errors);
+        assert_eq!(arm_fb_rep.worst_chain[0].name, "_start");
+        assert_eq!(arm_fb_rep.worst_chain[0].addr, 0x10);
+        assert_eq!(arm_fb_rep.call_bytes, 32);
+
+        // Fail-closed companion to (d): raw e_entry = 0 with neither 0x0 nor _start reports updated diagnostic.
+        let arm_miss_elf = build_elf32(&Elf32Opts {
+            entry: 0,
+            text_vaddr: 0x10,
+            text_size: 0x10,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[("other", 0x10, 4, elf::STT_FUNC, false)],
+            ss: &arm_fb_ss,
+        });
+        let arm_miss_audit =
+            audit_elf_bytes(&arm_miss_elf, Some(arm), false, "arm_miss.elf").unwrap();
+        assert!(
+            arm_miss_audit.errors.is_empty(),
+            "{:?}",
+            arm_miss_audit.errors
+        );
+        let arm_miss_rep = analyze_stack_from_disasm(
+            &arm_miss_audit,
+            disasm_other_only,
+            arm,
+            4096,
+            "arm_miss.elf",
+        );
+        assert!(!arm_miss_rep.ok);
+        assert!(arm_miss_rep.errors.iter().any(|e| {
+            e.code == "MISSING_ENTRY_ROOT"
+                && e.message
+                    .contains("ELF entry is 0x0 and neither 0x0 nor `_start` found")
+        }));
     }
 }
