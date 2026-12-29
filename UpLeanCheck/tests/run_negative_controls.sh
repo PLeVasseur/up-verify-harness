@@ -36,8 +36,15 @@ cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT INT TERM
 
 cp "$ULC_DIR/lean-toolchain" "$WORK/lean-toolchain"
-CASES=(Clean Sorry Axiom Native CharLit Vacuous Wire NoBridge)
-mkdir -p "$WORK/UPProtocol/Spec/Wires" "$WORK/UPProtocol/Spec/Safety" "$WORK/ModA" "$WORK/ModB"
+CASES=(
+  Clean Sorry Axiom Native CharLit Vacuous Wire NoBridge
+  SetOptStr AttrCsimp WireE2E WireNeutral
+)
+mkdir -p \
+  "$WORK/UPProtocol/Spec/Wires" \
+  "$WORK/UPProtocol/Spec/Profile/Wires" \
+  "$WORK/UPProtocol/Spec/Safety" \
+  "$WORK/ModA" "$WORK/ModB" "$WORK/CaseSetOptEof"
 for c in "${CASES[@]}"; do mkdir -p "$WORK/Case$c"; done
 
 cat <<'EOF' >"$WORK/lakefile.toml"
@@ -53,6 +60,10 @@ defaultTargets = [
   "CaseVacuous",
   "CaseWire",
   "CaseNoBridge",
+  "CaseSetOptStr",
+  "CaseAttrCsimp",
+  "CaseWireE2E",
+  "CaseWireNeutral",
 ]
 [leanOptions]
 autoImplicit = false
@@ -63,7 +74,14 @@ roots = [
   "UPProtocol.Spec.Core",
   "UPProtocol.Spec.Wires.Protobuf",
   "UPProtocol.Spec.Wires",
+  "UPProtocol.Spec.Wires.Profile",
+  "UPProtocol.Spec.Wires.Identity",
+  "UPProtocol.Spec.Wires.Slots",
+  "UPProtocol.Spec.Wires.E2E",
+  "UPProtocol.Spec.Profile.Wires.Identity",
   "UPProtocol.Spec.Safety.WireLeak",
+  "UPProtocol.Spec.Safety.E2ELeak",
+  "UPProtocol.Spec.Safety.NeutralOk",
 ]
 [[lean_lib]]
 name = "ModA"
@@ -100,6 +118,55 @@ import UPProtocol.Spec.Wires
 namespace UPProtocol.Spec.Safety.WireLeak
 def leakedTag : Nat := UPProtocol.Spec.Wires.umbrellaTag
 end UPProtocol.Spec.Safety.WireLeak
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Wires/Profile.lean"
+namespace UPProtocol.Spec.Wires.Profile
+def profileTag : Nat := 1
+end UPProtocol.Spec.Wires.Profile
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Wires/Identity.lean"
+import UPProtocol.Spec.Wires.Profile
+namespace UPProtocol.Spec.Wires.Identity
+def idTag : Nat := UPProtocol.Spec.Wires.Profile.profileTag
+end UPProtocol.Spec.Wires.Identity
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Wires/Slots.lean"
+import UPProtocol.Spec.Wires.Profile
+namespace UPProtocol.Spec.Wires.Slots
+def slotTag : Nat := UPProtocol.Spec.Wires.Profile.profileTag
+end UPProtocol.Spec.Wires.Slots
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Wires/E2E.lean"
+namespace UPProtocol.Spec.Wires.E2E
+def e2eTag : Nat := 2
+end UPProtocol.Spec.Wires.E2E
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Profile/Wires/Identity.lean"
+import UPProtocol.Spec.Wires.Identity
+namespace UPProtocol.Spec.Profile.Wires.Identity
+def profIdTag : Nat := UPProtocol.Spec.Wires.Identity.idTag
+end UPProtocol.Spec.Profile.Wires.Identity
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/E2ELeak.lean"
+import UPProtocol.Spec.Wires.E2E
+namespace UPProtocol.Spec.Safety.E2ELeak
+def leakedE2E : Nat := UPProtocol.Spec.Wires.E2E.e2eTag
+end UPProtocol.Spec.Safety.E2ELeak
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/NeutralOk.lean"
+import UPProtocol.Spec.Wires.Slots
+import UPProtocol.Spec.Profile.Wires.Identity
+namespace UPProtocol.Spec.Safety.NeutralOk
+def neutralTag : Nat :=
+  UPProtocol.Spec.Wires.Slots.slotTag + UPProtocol.Spec.Profile.Wires.Identity.profIdTag
+end UPProtocol.Spec.Safety.NeutralOk
 EOF
 
 cat <<'EOF' >"$WORK/ModA/Funs.lean"
@@ -175,6 +242,43 @@ theorem double_bridge (n : Nat) :
 theorem inc_no_spec_bridge (n : Nat) :
     ∃ r, ModB.inc n = Except.ok r ∧ r = n + 1 := ⟨n + 1, rfl, rfl⟩
 EOF
+cat <<'EOF' >"$WORK/CaseSetOptStr/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+set_option trace.profiler.output "x"
+@[simp] theorem double_setopt (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseAttrCsimp/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+def idA (n : Nat) : Nat := n + 0
+def idB (n : Nat) : Nat := n
+theorem csimp_id_eq : idA = idB := funext fun n => Nat.add_zero n
+attribute [csimp] csimp_id_eq
+theorem double_csimp (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseWireE2E/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+import UPProtocol.Spec.Wires.E2E
+theorem double_wire_e2e (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseWireNeutral/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+import UPProtocol.Spec.Wires.Slots
+import UPProtocol.Spec.Profile.Wires.Identity
+theorem double_wire_neutral (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+EOF
+cat <<'EOF' >"$WORK/CaseSetOptEof/Bad.lean"
+set_option maxHeartbeats (0)
+set_option trace.profiler.output "x"
+set_option trace.foo
+EOF
 
 if ! (cd "$WORK" && lake --no-cache build) >"$WORK/lake.log" 2>&1; then
   printf 'FAIL [setup]: lake build of ephemeral fixtures failed:\n' >&2
@@ -189,8 +293,9 @@ FAIL=0
 check_pass() {
   local label="$1" root="$2" sdir="$3"
   shift 3
+  local mode="${ULC_MODE:-proofs}"
   local out rc=0
-  if out="$("$ULC" proofs "$root" --olean-dir "$OLEAN_DIR" --src-dir "$sdir" --jobs 2 "$@" 2>&1)"; then
+  if out="$("$ULC" "$mode" "$root" --olean-dir "$OLEAN_DIR" --src-dir "$sdir" --jobs 2 "$@" 2>&1)"; then
     PASS=$((PASS + 1))
     printf 'PASS [%s]: %s\n' "$label" "$out"
   else
@@ -235,6 +340,38 @@ check_fail "h:no_bridge_h1.3" CaseNoBridge.Proof "$WORK/CaseNoBridge" "NO_JOINT_
 ULC_MODE=spec-audit check_fail \
   "i:spec_wire_t3" UPProtocol.Spec.Safety.WireLeak "$WORK/UPProtocol/Spec/Safety" \
   "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.Wires.Protobuf"
+check_fail "j:set_opt_str" CaseSetOptStr.Proof "$WORK/CaseSetOptStr" \
+  "HYGIENE_FORBIDDEN_SET_OPTION" "trace.profiler.output"
+check_fail "k:set_opt_eof" CaseClean.Proof "$WORK/CaseSetOptEof" \
+  "HYGIENE_FORBIDDEN_SET_OPTION" "maxHeartbeats" "trace.profiler.output" "trace.foo"
+check_fail "l:attr_csimp" CaseAttrCsimp.Proof "$WORK/CaseAttrCsimp" \
+  "HYGIENE_FORBIDDEN_ATTR" "FORBIDDEN_COMPILER_EXT"
+check_fail "m:wire_e2e" CaseWireE2E.Proof "$WORK/CaseWireE2E" \
+  "WIRE_NEUTRALITY_VIOLATION" "UPProtocol.Spec.Wires.E2E"
+check_pass "n:wire_neutral_ok" CaseWireNeutral.Proof "$WORK/CaseWireNeutral"
+ULC_MODE=spec-audit check_fail \
+  "o:spec_e2e_leak" UPProtocol.Spec.Safety.E2ELeak "$WORK/UPProtocol/Spec/Safety" \
+  "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.Wires.E2E"
+ULC_MODE=spec-audit check_pass \
+  "p:spec_neutral_ok" UPProtocol.Spec.Safety.NeutralOk "$WORK/UPProtocol/Spec/Safety"
+
+q_out=""
+q_rc=0
+if q_out="$("$ULC" proofs CaseClean.Proof --olean-dir "$OLEAN_DIR" \
+  --project "$WORK/CaseClean" --project "$WORK/CaseSetOptEof" --jobs 2 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [q:multi_project]: expected FAIL, got PASS:\n%s\n' "$q_out" >&2
+else
+  q_rc=$?
+  if grep -Fq -- "HYGIENE_FORBIDDEN_SET_OPTION" <<<"$q_out"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [q:multi_project]: rejected as expected (exit %d)\n' "$q_rc"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [q:multi_project]: exit %d missing HYGIENE_FORBIDDEN_SET_OPTION:\n%s\n' \
+      "$q_rc" "$q_out" >&2
+  fi
+fi
 
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

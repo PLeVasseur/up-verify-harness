@@ -137,7 +137,7 @@ def stripLeanCommentsAndStrings (raw : String) : ByteArray := Id.run do
         i := i + 1
     else if b == 0x22 then -- '"'
       inStr := true
-      out := out.push 0x20 -- ' '
+      out := out.push 0x22 -- '"' (string sentinel for set_option)
       i := i + 1
     else
       out := out.push b
@@ -169,6 +169,15 @@ private def checkSetOption (opt rawVal : String) : Option String :=
     else some s!"set_option {o} {v} (positive integer required)"
   else some s!"forbidden set_option {o} {v}"
 
+private def pushPendingOptErr (errs : Array String) (path : FilePath) (lineNo : Nat)
+    (pendingOpt : Nat) (optName val : String) : Array String :=
+  if pendingOpt == 0 then errs
+  else
+    let o := if pendingOpt == 1 || optName.isEmpty then "<missing>" else optName
+    match checkSetOption o val with
+    | some msg => errs.push s!"HYGIENE_FORBIDDEN_SET_OPTION({path}:{lineNo}: {msg})"
+    | none => errs
+
 /-- Audit one `.lean` source file after comment/string stripping, reporting exact line numbers. -/
 def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false) : IO (Array String) := do
   let raw ← IO.FS.readFile path
@@ -186,7 +195,8 @@ def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false) : IO (Arra
   let n := bs.size
   let mut i := 0
   let mut lineNo := 1
-  let mut inAttr := false
+  let mut attrDepth : Nat := 0
+  let mut pendingAttr := false
   let mut pendingOpt := 0
   let mut optName := ""
   let mut prevNonWs : UInt8 := 0
@@ -197,26 +207,14 @@ def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false) : IO (Arra
       i := i + 1
     else if b == 0x20 || b == 0x09 || b == 0x0D then -- ' ', '\t', '\r'
       i := i + 1
-    else if b == 0x40 && i + 1 < n && bs.get! (i + 1) == 0x5B then -- "@["
-      inAttr := true
-      pendingOpt := 0
-      prevNonWs := 0x5B -- '['
-      i := i + 2
-    else if b == 0x5D then -- ']'
-      inAttr := false
-      pendingOpt := 0
-      prevNonWs := 0x5D -- ']'
+    else if b == 0x22 then -- '"' (stripped string sentinel)
+      if pendingOpt > 0 then
+        errs := pushPendingOptErr errs path lineNo pendingOpt optName "\"\""
+        pendingOpt := 0
+        optName := ""
+      pendingAttr := false
+      prevNonWs := 0x22
       i := i + 1
-    else if b == 0x23 then -- '#'
-      let start := i
-      i := i + 1
-      while i < n && isIdentByte (bs.get! i) do
-        i := i + 1
-      let tok := String.fromUTF8! (bs.extract start i)
-      if bannedHashCmds.contains tok && !(allowEval && tok == "#eval") then
-        errs := errs.push s!"HYGIENE_FORBIDDEN_TOKEN({path}:{lineNo}: {tok})"
-      pendingOpt := 0
-      prevNonWs := 0x23 -- '#'
     else if isIdentStartByte b then
       let start := i
       i := i + 1
@@ -225,6 +223,7 @@ def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false) : IO (Arra
       let tok := String.fromUTF8! (bs.extract start i)
       let dotPrefixed := start > 0 && bs.get! (start - 1) == 0x2E -- '.'
       let ctorCtx := (prevNonWs == 0x7C || dotPrefixed) && ctorContextKeywords.contains tok -- '|'
+      pendingAttr := false
       if pendingOpt == 1 then
         optName := tok
         pendingOpt := 2
@@ -232,19 +231,52 @@ def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false) : IO (Arra
         if let some msg := checkSetOption optName tok then
           errs := errs.push s!"HYGIENE_FORBIDDEN_SET_OPTION({path}:{lineNo}: {msg})"
         pendingOpt := 0
+        optName := ""
       else if tok == "set_option" then
         pendingOpt := 1
+        optName := ""
       else if !ctorCtx && bannedKeywords.contains tok then
         errs := errs.push s!"HYGIENE_FORBIDDEN_TOKEN({path}:{lineNo}: {tok})"
-      else if inAttr && bannedAttrs.contains tok then
+      else if attrDepth > 0 && bannedAttrs.contains tok then
         errs := errs.push s!"HYGIENE_FORBIDDEN_ATTR({path}:{lineNo}: @[{tok}])"
       else if tok == "implemented_by" || tok == "extern" then
         errs := errs.push s!"HYGIENE_FORBIDDEN_ATTR_TOKEN({path}:{lineNo}: {tok})"
+      else if !dotPrefixed && tok == "attribute" then
+        pendingAttr := true
       prevNonWs := 0x61 -- 'a' (identifier sentinel; distinct from '|' / 0x7C)
     else
-      pendingOpt := 0
-      prevNonWs := b
-      i := i + 1
+      if pendingOpt > 0 then
+        errs := pushPendingOptErr errs path lineNo pendingOpt optName "<non-ident>"
+        pendingOpt := 0
+        optName := ""
+      let openAttrBracket := pendingAttr || attrDepth > 0
+      pendingAttr := false
+      if b == 0x40 && i + 1 < n && bs.get! (i + 1) == 0x5B then -- "@["
+        attrDepth := attrDepth + 1
+        prevNonWs := 0x5B -- '['
+        i := i + 2
+      else if b == 0x5B && openAttrBracket then -- '['
+        attrDepth := attrDepth + 1
+        prevNonWs := 0x5B -- '['
+        i := i + 1
+      else if b == 0x5D then -- ']'
+        if attrDepth > 0 then attrDepth := attrDepth - 1
+        prevNonWs := 0x5D -- ']'
+        i := i + 1
+      else if b == 0x23 then -- '#'
+        let start := i
+        i := i + 1
+        while i < n && isIdentByte (bs.get! i) do
+          i := i + 1
+        let tok := String.fromUTF8! (bs.extract start i)
+        if bannedHashCmds.contains tok && !(allowEval && tok == "#eval") then
+          errs := errs.push s!"HYGIENE_FORBIDDEN_TOKEN({path}:{lineNo}: {tok})"
+        prevNonWs := 0x23 -- '#'
+      else
+        prevNonWs := b
+        i := i + 1
+  if pendingOpt > 0 then
+    errs := pushPendingOptErr errs path lineNo pendingOpt optName "<non-ident>"
   return errs
 
 private def isUpExamplesRelPath : List String → Bool
@@ -942,15 +974,21 @@ private def closeGenFunRefs (pEnv : Environment) (genFunSet : Std.HashSet Name)
           stack := stack.push c
   return covered
 
-/-- Concrete wire codecs prohibited in wire-neutral repos and neutral spec roots. -/
-def concreteWirePrefixes : Array Name := #[
-  `UPProtocol.Spec.Wires.Protobuf, `UPProtocol.Spec.Wires.Xcdr, `UPProtocol.Spec.Wires.Xcdr2,
-  `UPProtocol.Spec.Wires.Native, `UPProtocol.Spec.Wires.Serialized, `UPProtocol.Spec.Wires.Json,
-  `UPProtocol.Spec.Wires.SomeIp, `UPProtocol.Spec.Wires.Zenoh, `UPProtocol.Spec.Wires.Mqtt,
-  `UPProtocol.Spec.Wires.DDS, `UPProtocol.Spec.Profile.Wires.Native,
-  `UPProtocol.Spec.Profile.Wires.Serialized]
+/-- Codec-free wire foundation submodules permitted in wire-neutral repos and neutral spec roots. -/
+def neutralWireSubs : Array String :=
+  #["Profile", "Window", "Epoch", "Identity", "Slots", "Rpc"]
 
-def isConcreteWireMod (m : Name) : Bool := concreteWirePrefixes.any fun p => p == m || p.isPrefixOf m
+def neutralProfileWireSubs : Array String :=
+  #["Identity", "Rpc"]
+
+/-- Concrete wire codecs prohibited in wire-neutral repos and neutral spec roots. -/
+def isConcreteWireMod (m : Name) : Bool :=
+  match m.toString.splitOn "." with
+  | "UPProtocol" :: role :: "Wires" :: sub :: _ =>
+    (role == "Spec" || role == "Thm") && !neutralWireSubs.contains sub
+  | "UPProtocol" :: role :: "Profile" :: "Wires" :: sub :: _ =>
+    (role == "Spec" || role == "Thm") && !neutralProfileWireSubs.contains sub
+  | _ => false
 def isSpecMod (m : Name) : Bool := m == `UPProtocol.Spec || (`UPProtocol.Spec).isPrefixOf m
 
 private def matchesGenFuns (genPrefix? : Option Name) : Name → Bool
@@ -1136,7 +1174,8 @@ structure AuditResult where
     error-discard checks + transitive wire-neutrality + per-module/namespace joint bridges +
     optional source hygiene. -/
 def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool)
-    (srcDir? exportFile? : Option FilePath) (emitStdout : Bool) (workers : Nat) : IO AuditResult := do
+    (srcDirs : List FilePath) (exportFile? : Option FilePath) (emitStdout : Bool)
+    (workers : Nat) : IO AuditResult := do
   let pEnv ← loadEnv roots
   let mut localModIdxs : Array Nat := #[]
   let mut hasSpecLoaded := false
@@ -1301,7 +1340,8 @@ def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool
       errs := errs.push <|
         s!"UNREFERENCED_GEN_DEF({d}: not transitively covered by any public non-vacuous theorem " ++
         s!"postcondition reachable from [{rootsStr}]; helper defs, private theorems, hypotheses, " ++
-        "and fail/.isOk-only specs do not count; add a public theorem or prune stale defs with " ++
+        "and fail/.isOk-only specs do not count; add a public theorem (extract before writing " ++
+        "proofs with 'up proofs --update --extract-only') or prune stale defs with " ++
         "'up proofs --update')"
   if !hasSpecLoaded then
     errs := errs.push <|
@@ -1336,7 +1376,7 @@ def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool
             s!"UPProtocol.Spec.* for unbridged defs such as {sample}; add a public non-vacuous " ++
             "theorem concluding '∃ r, gen x = ok r ∧ Spec...' or 'WP.spec (gen x) (fun r => Spec...)', " ++
             "not a top-level 'Or' or hypothesis-only 'gen x = ok r → Spec r')"
-  if let some dir := srcDir? then
+  for dir in srcDirs.eraseDups do
     errs := errs ++ (← auditSourceDir dir workers (allowExamplesEval := false))
   return {
     mode := "proofs", roots, modulesCount := localModIdxs.size,
@@ -1396,7 +1436,7 @@ private def isUpCiMod (m : Name) : Bool := m == `UPProtocolCI || (`UPProtocolCI)
 
 private def classifyUpMod (mod : Name) : Except String (Layer × Role) := do
   if mod == `UPProtocol then return (.root, .root)
-  if (`UPProtocol.Proof).isPrefixOf mod then return (.basics, .proof)
+  if mod == `UPProtocol.Proof.Platform.AeneasBridge then return (.basics, .proof)
   match mod.toString.splitOn "." with
   | "UPProtocol" :: roleStr :: dom :: rest =>
     let role ← match roleStr with
@@ -1406,17 +1446,24 @@ private def classifyUpMod (mod : Name) : Except String (Layer × Role) := do
       | _ =>
         throw <|
           s!"UNKNOWN_ROLE({mod}: unknown role '{roleStr}'; " ++
-          "allowed roles: Spec|Thm|Examples, or UPProtocol.Proof.*)"
+          "allowed roles: Spec|Thm|Examples, or UPProtocol.Proof.Platform.AeneasBridge)"
     let layer ← match dom, rest with
-      | "Platform", ["Arch"] => pure Layer.basics
-      | "Platform", ["Memory"] | "Platform", ["Ordering"]
-      | "Platform", ["Dma"] | "Platform", ["Faults"] => pure Layer.profile
-      | "Platform", ["Clock"] | "Platform", ["Entropy"] | "Platform", ["Contract"] => pure Layer.safety
+      | "Platform", ["Contract"] => pure Layer.safety
       | "Platform", _ =>
-        let sub := if rest.isEmpty then "<none>" else ".".intercalate rest
-        throw <|
-          s!"UNKNOWN_DOMAIN({mod}: unknown Platform submodule '{sub}'; " ++
-          "allowed Platform submodules: Arch|Memory|Ordering|Dma|Faults|Clock|Entropy|Contract)"
+        if role == .examples then
+          let sub := if rest.isEmpty then "<none>" else ".".intercalate rest
+          throw <|
+            s!"UNKNOWN_DOMAIN({mod}: unknown Examples.Platform submodule '{sub}'; " ++
+            "allowed Examples.Platform submodule: Contract)"
+        else match rest with
+          | ["Arch"] => pure Layer.basics
+          | ["Memory"] | ["Ordering"] | ["Dma"] | ["Faults"] => pure Layer.profile
+          | ["Clock"] | ["Entropy"] => pure Layer.safety
+          | _ =>
+            let sub := if rest.isEmpty then "<none>" else ".".intercalate rest
+            throw <|
+              s!"UNKNOWN_DOMAIN({mod}: unknown Platform submodule '{sub}'; " ++
+              "allowed Platform submodules: Arch|Memory|Ordering|Dma|Faults|Clock|Entropy|Contract)"
       | "Prelude", _ => pure Layer.prelude
       | "Basics", _ => pure Layer.basics
       | "Transport", _ => pure Layer.transport
@@ -1432,14 +1479,16 @@ private def classifyUpMod (mod : Name) : Except String (Layer × Role) := do
   | _ =>
     throw <|
       s!"UNCLASSIFIED_UP_MODULE({mod}: expected UPProtocol.<Spec|Thm|Examples>.<Domain>[.<Sub>], " ++
-      "UPProtocol.Proof.*, or UPProtocol)"
+      "UPProtocol.Proof.Platform.AeneasBridge, or UPProtocol)"
 
 private def isNeutralSpecRoot (mod : Name) : Bool :=
-  (`UPProtocol.Proof).isPrefixOf mod || match mod.toString.splitOn "." with
+  mod == `UPProtocol.Proof.Platform.AeneasBridge || match mod.toString.splitOn "." with
     | "UPProtocol" :: roleStr :: dom :: rest =>
       (roleStr == "Spec" || roleStr == "Thm") && (
         ["Prelude", "Basics", "Transport", "Execution", "Safety", "Platform"].contains dom ||
-        (dom == "Wires" && rest == ["Slots"]) || (dom == "Profile" && rest == ["Execution", "Clock"]))
+        (dom == "Wires" && match rest with | sub :: _ => neutralWireSubs.contains sub | [] => false) ||
+        (dom == "Profile" && (rest == ["Execution", "Clock"] ||
+          match rest with | "Wires" :: sub :: _ => neutralProfileWireSubs.contains sub | _ => false)))
     | _ => false
 
 /-- Check `UPProtocol` role/layer DAG monotonicity, `UPProtocol ↛ UPProtocolCI`, and wire neutrality. -/
@@ -1493,7 +1542,7 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
 
 /-- Run `spec-audit` mode: load env, immediately flush `ROOTS_READY`, then run parallel kernel
     soundness + layering + optional source hygiene. -/
-def runSpecAudit (roots : Array Name) (srcDir? exportFile? : Option FilePath)
+def runSpecAudit (roots : Array Name) (srcDirs : List FilePath) (exportFile? : Option FilePath)
     (emitStdout : Bool) (workers : Nat) (pruneRoots : Bool := false) : IO AuditResult := do
   let pEnv ← loadEnv roots
   let mut targetModIdxs : Array Nat := #[]
@@ -1520,7 +1569,7 @@ def runSpecAudit (roots : Array Name) (srcDir? exportFile? : Option FilePath)
     errs := errs.push <|
       s!"ZERO_MODULES_AUDITED(spec-audit found 0 UPProtocol/UPProtocolCI modules for roots [{rs}]; " ++
       "run `lake build` and pass a UPProtocol root or --project <up-spec-lean4-dir>)"
-  if let some dir := srcDir? then
+  for dir in srcDirs.eraseDups do
     errs := errs ++ (← auditSourceDir dir workers (allowExamplesEval := true))
   return { mode := "spec-audit", roots := outRoots, modulesCount := targetModIdxs.size,
            nanodaRoots, errors := errs }

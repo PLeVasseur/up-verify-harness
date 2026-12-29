@@ -14,7 +14,7 @@ private structure CliOpts where
   mode            : String := ""
   roots           : Array String := #[]
   genPrefix?      : Option String := none
-  srcDir?         : Option FilePath := none
+  srcDirs         : List FilePath := []
   projectDirs     : List FilePath := []
   packagesJson?   : Option FilePath := none
   extraOleanDirs  : List FilePath := []
@@ -92,15 +92,14 @@ private def parseArgs (args : List String) : Except String CliOpts := do
       opts := { opts with genPrefix? := some v }
       rem := tl
     | "--src-dir" :: v :: tl =>
-      opts := { opts with srcDir? := some (FilePath.mk v) }
+      opts := { opts with srcDirs := opts.srcDirs ++ [FilePath.mk v] }
       rem := tl
     | "--project" :: v :: tl =>
       let p := FilePath.mk v
       opts := {
         opts with
         projectDirs := opts.projectDirs ++ [p],
-        extraOleanDirs := opts.extraOleanDirs ++ [p / ".lake" / "build" / "lib" / "lean"],
-        srcDir? := opts.srcDir?.orElse fun _ => some p
+        extraOleanDirs := opts.extraOleanDirs ++ [p / ".lake" / "build" / "lib" / "lean"]
       }
       rem := tl
     | "--spec" :: v :: tl =>
@@ -149,8 +148,7 @@ private def parseArgs (args : List String) : Except String CliOpts := do
     opts := {
       opts with
       projectDirs := [p],
-      extraOleanDirs := [p / ".lake" / "build" / "lib" / "lean"],
-      srcDir? := opts.srcDir?.orElse fun _ => some p
+      extraOleanDirs := [p / ".lake" / "build" / "lib" / "lean"]
     }
   return opts
 
@@ -228,7 +226,6 @@ def main (args : List String) : IO UInt32 := do
   try
     let mut projectDirs := opts.projectDirs
     let mut extraOleanDirs := opts.extraOleanDirs
-    let mut srcDir? := opts.srcDir?
     let mut rootNames : Array Name := #[]
     for r in opts.roots do
       let p := FilePath.mk r
@@ -237,14 +234,12 @@ def main (args : List String) : IO UInt32 := do
         if opts.mode == "spec-audit" && projectDirs.isEmpty && (← isLakeProjectDir p) then
           projectDirs := projectDirs ++ [p]
           extraOleanDirs := extraOleanDirs ++ [p / ".lake" / "build" / "lib" / "lean"]
-          srcDir? := srcDir?.orElse fun _ => some p
         else
           rootNames := rootNames.push nm
       | none =>
         if opts.mode == "spec-audit" && (← isLakeProjectDir p) then
           projectDirs := projectDirs ++ [p]
           extraOleanDirs := extraOleanDirs ++ [p / ".lake" / "build" / "lib" / "lean"]
-          srcDir? := srcDir?.orElse fun _ => some p
         else
           let msg :=
             s!"CLI_ERROR(invalid module name '{r}'; pass project directories with --project <Dir>)"
@@ -272,10 +267,12 @@ def main (args : List String) : IO UInt32 := do
           return ← emitFatal opts.jsonOut opts.mode rootNames s!"CLI_ERROR(invalid --gen-prefix '{p}')"
     initEnvSearchPath extraOleanDirs opts.packagesJson?
     let workers ← resolveWorkers opts.jobs?
+    let auditSrcDirs := if !opts.srcDirs.isEmpty then opts.srcDirs else projectDirs
     let res ← if opts.mode == "proofs" then
-        runProofs rootNames genPrefix? opts.nonNeutral srcDir? opts.exportRoots? opts.emitNanodaRoots workers
+        runProofs rootNames genPrefix? opts.nonNeutral auditSrcDirs opts.exportRoots?
+          opts.emitNanodaRoots workers
       else
-        runSpecAudit rootNames srcDir? opts.exportRoots? opts.emitNanodaRoots workers
+        runSpecAudit rootNames auditSrcDirs opts.exportRoots? opts.emitNanodaRoots workers
           (pruneRoots := autoDiscovered)
     let sortedErrs := res.errors.qsort (· < ·)
     let res := { res with errors := sortedErrs }
