@@ -127,18 +127,19 @@ private def isNatLitExpr (e : Expr) (expected : Nat) : Bool :=
 /-- Strict verifier for compiler-emitted `<Ind>.ctorIdx._impl`: non-`Prop` inductive with
     `ctors.length >= 2`, pure safe `<Ind>.ctorIdx` returning `0..numCtors-1`, and `_impl` body
     strictly `getObjTagNat (Ind bvar...) (bvar 0)` with zero extraneous constants. -/
-def isVerifiedCtorIdxImpl (e : Environment) (implName : Name) : Bool :=
+def isVerifiedCtorIdxImpl (env : Environment) (implName : Name) : Bool :=
   match implName with
   | .str (.str indName "ctorIdx") "_impl" =>
-    match e.find? indName, e.find? (Name.str indName "ctorIdx"), e.find? implName with
+    match env.find? indName, env.find? (Name.str indName "ctorIdx"), env.find? implName with
     | some (.inductInfo iv), some (.defnInfo pDef), some (.defnInfo uDef) =>
-      let indMod := ownerMod? e indName
-      let sameMod := indMod == ownerMod? e pDef.name && indMod == ownerMod? e implName
+      let indMod := ownerMod? env indName
+      let sameMod := indMod == ownerMod? env pDef.name && indMod == ownerMod? env implName
       let sigOk := pDef.safety == .safe && pDef.levelParams == uDef.levelParams &&
         Expr.equal pDef.type uDef.type
       if !(sameMod && !isPropFormerType iv.type && iv.ctors.length >= 2 && sigOk) then false
       else
-        let body := stripLambdas pDef.value; let args := body.getAppArgs
+        let body := stripLambdas pDef.value
+        let args := body.getAppArgs
         let fnOk := match body.getAppFn with
           | .const fnNm _ => fnNm == Name.str indName "casesOn" || fnNm == Name.str indName "rec"
           | _ => false
@@ -150,9 +151,9 @@ def isVerifiedCtorIdxImpl (e : Environment) (implName : Name) : Bool :=
           return true
         let bodyShapeOk := match stripLambdas uDef.value with
           | .app (.app (.const `getObjTagNat _) typeArg) (.bvar 0) =>
-            let ta := typeArg.consumeMData
-            (match ta.getAppFn.consumeMData with | .const nm _ => nm == indName | _ => false) &&
-            ta.getAppArgs.all (·.consumeMData.isBVar)
+            let typeExpr := typeArg.consumeMData
+            (match typeExpr.getAppFn.consumeMData with | .const nm _ => nm == indName | _ => false) &&
+            typeExpr.getAppArgs.all (·.consumeMData.isBVar)
           | _ => false
         let allowed := pDef.type.foldConsts
           (({} : Std.HashSet Name).insert `getObjTagNat |>.insert indName) fun c s => s.insert c
@@ -166,17 +167,19 @@ private def forbiddenUnsafeRecConsts : NameSet :=
     (init := {}) NameSet.insert
 
 private def isSafePureStdlibMod (om : Name) : Bool :=
-  let r := nameRootStr om; let s := om.toString
+  let r := nameRootStr om
+  let s := om.toString
   (r == "Init" || r == "Std") && !s.startsWith "Init.System" &&
   !s.startsWith "Std.Internal" && !s.startsWith "IO." && s != "IO"
 
 /-- Strict verifier for compiler-generated `<fn>._unsafe_rec` backed by a same-module safe `.defnInfo`. -/
-def isVerifiedUnsafeRec (e : Environment) (uName : Name) : Bool :=
+def isVerifiedUnsafeRec (env : Environment) (uName : Name) : Bool :=
   match uName with
   | .str pName "_unsafe_rec" =>
-    match e.find? pName, e.find? uName with
+    match env.find? pName, env.find? uName with
     | some (.defnInfo pDef), some (.defnInfo uDef) =>
-      let uMod := ownerMod? e uName; let pMod := ownerMod? e pName
+      let uMod := ownerMod? env uName
+      let pMod := ownerMod? env pName
       if uMod != pMod || pDef.safety != .safe ||
          uDef.levelParams != pDef.levelParams || !Expr.equal uDef.type pDef.type then false
       else Id.run do
@@ -184,24 +187,26 @@ def isVerifiedUnsafeRec (e : Environment) (uName : Name) : Bool :=
         let mut stack := pDef.value.getUsedConstants ++ pDef.all.toArray
         let mut steps := 0
         while !stack.isEmpty && steps < 4096 do
-          steps := steps + 1; let c := stack.back!; stack := stack.pop
+          steps := steps + 1
+          let c := stack.back!
+          stack := stack.pop
           if pClosure.contains c then continue
           pClosure := pClosure.insert c
-          if ownerMod? e c == pMod then
-            if let some (.defnInfo dv) := e.find? c then
+          if ownerMod? env c == pMod then
+            if let some (.defnInfo dv) := env.find? c then
               if dv.safety == .safe then
                 stack := dv.value.foldConsts stack fun d st => if pClosure.contains d then st else st.push d
         let uUsed := uDef.value.getUsedConstants
         let isSameModUnsafeRec (c : Name) : Bool := c == uName || match c with
-          | .str base "_unsafe_rec" => ownerMod? e c == uMod && pClosure.contains base
+          | .str base "_unsafe_rec" => ownerMod? env c == uMod && pClosure.contains base
           | _ => false
         if !uUsed.any isSameModUnsafeRec then return false
         return uUsed.all fun c =>
           if forbiddenUnsafeRecConsts.contains c then false
-          else if pClosure.contains c || isVerifiedCtorIdxImpl e c || isSameModUnsafeRec c then true
-          else match ownerMod? e c, e.find? c with
-            | some om, some cci =>
-              isSafePureStdlibMod om && !cci.isUnsafe && match cci with
+          else if pClosure.contains c || isVerifiedCtorIdxImpl env c || isSameModUnsafeRec c then true
+          else match ownerMod? env c, env.find? c with
+            | some om, some constInfo =>
+              isSafePureStdlibMod om && !constInfo.isUnsafe && match constInfo with
                 | .axiomInfo _ => c == `propext || c == `Classical.choice || c == `Quot.sound
                 | _ => true
             | _, _ => false
@@ -239,7 +244,8 @@ private def isSafeDecl : ConstantInfo → Bool
 
 private def scanEntries (tag : String) (mod : Name) (entries : Array (Name × Array EnvExtensionEntry)) :
     Array String × Nat := Id.run do
-  let mut errs : Array String := #[]; let mut implCount : Nat := 0
+  let mut errs : Array String := #[]
+  let mut implCount : Nat := 0
   for (extName, arr) in entries do
     if arr.isEmpty then continue
     if bannedCompilerExts.contains extName then
@@ -251,8 +257,10 @@ private def scanEntries (tag : String) (mod : Name) (entries : Array (Name × Ar
     `md.entries`, AND `.ir`/`.ir.sig` parts via `Lean.readModuleDataParts`. -/
 def auditTargetModule (pEnv : Environment) (modIdx : Nat)
     (allowSafetyExampleLean : Bool) : IO (Array String) := do
-  let mod := pEnv.header.moduleNames[modIdx]!; let md := pEnv.header.moduleData[modIdx]!
-  let mut errs : Array String := #[]; let mut verifiedCtorIdxCount : Nat := 0
+  let mod := pEnv.header.moduleNames[modIdx]!
+  let md := pEnv.header.moduleData[modIdx]!
+  let mut errs : Array String := #[]
+  let mut verifiedCtorIdxCount : Nat := 0
   for imp in md.imports do
     let m := imp.module
     let allowSafety := allowSafetyExampleLean && mod == `UPProtocol.Examples.Safety && m == `Lean
@@ -280,13 +288,15 @@ def auditTargetModule (pEnv : Environment) (modIdx : Nat)
   errs := errs ++ oleanExtErrs
   let mut irImplCount : Nat := 0
   try
-    let oleanPath ← Lean.findOLean mod; let irPath := oleanPath.withExtension "ir"
+    let oleanPath ← Lean.findOLean mod
+    let irPath := oleanPath.withExtension "ir"
     if ← irPath.pathExists then
       let irSigPath := oleanPath.withExtension "ir.sig"
       let partFiles := if ← irSigPath.pathExists then #[irSigPath, irPath] else #[irPath]
       for (partMd, _) in (← Lean.readModuleDataParts partFiles) do
         let (irErrs, cnt) := scanEntries ".ir" mod partMd.entries
-        errs := errs ++ irErrs; irImplCount := irImplCount + cnt
+        errs := errs ++ irErrs
+        irImplCount := irImplCount + cnt
   catch ex => errs := errs.push s!"IR_INSPECT_ERROR({mod}: {ex})"
   let maxImpl := max oleanImplCount irImplCount
   if maxImpl > verifiedCtorIdxCount then
@@ -325,17 +335,20 @@ private def isAllowedCoreOpaque (om : Name) (nm : Name) : Bool :=
     `sorryAx`, non-standard axioms, forbidden opaques, unsafe recursors, non-Init `Quot`, and
     unsafe/non-stdlib partial defs. -/
 def auditTransitiveClosure (pEnv : Environment) (targetModIdxs : Array Nat) : Array String := Id.run do
-  let mut visited : Std.HashSet Name := {}; let mut stack : Array (Name × Name) := #[]
+  let mut visited : Std.HashSet Name := {}
+  let mut stack : Array (Name × Name) := #[]
   for idx in targetModIdxs do
     for ci in pEnv.header.moduleData[idx]!.constants do
       let verifiedHelper := !isSafeDecl ci &&
         (isVerifiedCtorIdxImpl pEnv ci.name || isVerifiedUnsafeRec pEnv ci.name)
       if !verifiedHelper && !visited.contains ci.name then
-        visited := visited.insert ci.name; stack := stack.push (ci.name, ci.name)
+        visited := visited.insert ci.name
+        stack := stack.push (ci.name, ci.name)
 
   let mut errs : Array String := #[]
   while !stack.isEmpty do
-    let (nm, origin) := stack.back!; stack := stack.pop
+    let (nm, origin) := stack.back!
+    stack := stack.pop
     match pEnv.find? nm with
     | none =>
       errs := errs.push s!"MISSING_CONSTANT({nm}, via {origin})"
@@ -396,10 +409,12 @@ def canPassToLeanExportCli (c : Name) : Bool :=
 
 private def reachableFrom (pEnv : Environment) (init : Std.HashSet Name)
     (seeds : Array Name) : Std.HashSet Name := Id.run do
-  let mut visited := init; let mut stack := seeds
+  let mut visited := init
+  let mut stack := seeds
   for c in seeds do visited := visited.insert c
   while !stack.isEmpty do
-    let c := stack.back!; stack := stack.pop
+    let c := stack.back!
+    stack := stack.pop
     if let some ci := pEnv.find? c then
       stack := foldConstDeps ci stack fun d st => if visited.contains d then st else st.push d
       visited := foldConstDeps ci visited fun d v => v.insert d
@@ -410,16 +425,20 @@ private def reachableFrom (pEnv : Environment) (init : Std.HashSet Name)
     nor transitively reached from the exported CLI roots. -/
 def selectNanodaCliRoots (pEnv : Environment) (targetModIdxs : Array Nat) :
     Array Name × Array String := Id.run do
-  let mut cliArr : Array Name := #[]; let mut cliSet : Std.HashSet Name := {}
-  let mut unexpArr : Array Name := #[]; let mut unexpSet : Std.HashSet Name := {}
+  let mut cliArr : Array Name := #[]
+  let mut cliSet : Std.HashSet Name := {}
+  let mut unexpArr : Array Name := #[]
+  let mut unexpSet : Std.HashSet Name := {}
   for idx in targetModIdxs do
     for ci in pEnv.header.moduleData[idx]!.constants do
       if isSafeDecl ci then
         if canPassToLeanExportCli ci.name then
           if !cliSet.contains ci.name then
-            cliSet := cliSet.insert ci.name; cliArr := cliArr.push ci.name
+            cliSet := cliSet.insert ci.name
+            cliArr := cliArr.push ci.name
         else if !unexpSet.contains ci.name then
-          unexpSet := unexpSet.insert ci.name; unexpArr := unexpArr.push ci.name
+          unexpSet := unexpSet.insert ci.name
+          unexpArr := unexpArr.push ci.name
   let mut referenced : Std.HashSet Name := {}
   for c in cliArr do
     if let some ci := pEnv.find? c then
@@ -429,7 +448,9 @@ def selectNanodaCliRoots (pEnv : Environment) (targetModIdxs : Array Nat) :
   let mut roots := sorted.filter fun c => !referenced.contains c
   let mut reached := reachableFrom pEnv {} roots
   for c in sorted do
-    if !reached.contains c then roots := roots.push c; reached := reachableFrom pEnv reached #[c]
+    if !reached.contains c then
+      roots := roots.push c
+      reached := reachableFrom pEnv reached #[c]
   let mut errs : Array String := #[]
   for c in unexpArr.qsort Name.lt do
     if !reached.contains c then
@@ -445,6 +466,8 @@ def emitNanodaRoots (roots : Array Name) (exportFile? : Option FilePath) (emitSt
   if let some f := exportFile? then
     IO.FS.writeFile f ("\n".intercalate names.toList ++ (if names.isEmpty then "" else "\n"))
   if emitStdout then
-    let out ← IO.getStdout; out.putStrLn ("ROOTS_READY " ++ " ".intercalate names.toList); out.flush
+    let out ← IO.getStdout
+    out.putStrLn ("ROOTS_READY " ++ " ".intercalate names.toList)
+    out.flush
 
 end UpLeanCheck.Kernel

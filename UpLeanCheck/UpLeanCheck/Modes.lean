@@ -80,45 +80,68 @@ private def matchCharLitEnd? (bs : ByteArray) (i : Nat) : Option Nat :=
     and `"..."` string literals directly over UTF-8 bytes while preserving `\n` line numbers
     (UTF-8 multi-byte safe). -/
 def stripLeanCommentsAndStrings (raw : String) : ByteArray := Id.run do
-  let bs := raw.toUTF8; let n := bs.size
+  let bs := raw.toUTF8
+  let n := bs.size
   let mut out := ByteArray.emptyWithCapacity n
-  let mut i := 0; let mut depth := 0; let mut inLine := false; let mut inStr := false
+  let mut i := 0
+  let mut depth := 0
+  let mut inLine := false
+  let mut inStr := false
   while i < n do
     let b := bs.get! i
     if inLine then
-      if b == 0x0A then inLine := false; out := out.push 0x0A
+      if b == 0x0A then -- '\n'
+        inLine := false
+        out := out.push 0x0A
       i := i + 1
     else if depth > 0 then
-      if b == 0x2F && i + 1 < n && bs.get! (i + 1) == 0x2D then depth := depth + 1; i := i + 2
-      else if b == 0x2D && i + 1 < n && bs.get! (i + 1) == 0x2F then
+      if b == 0x2F && i + 1 < n && bs.get! (i + 1) == 0x2D then -- "/-"
+        depth := depth + 1
+        i := i + 2
+      else if b == 0x2D && i + 1 < n && bs.get! (i + 1) == 0x2F then -- "-/"
         depth := depth - 1
-        out := out.push 0x20
+        out := out.push 0x20 -- ' '
         i := i + 2
       else
-        if b == 0x0A then out := out.push 0x0A
+        if b == 0x0A then -- '\n'
+          out := out.push 0x0A
         i := i + 1
     else if inStr then
-      if b == 0x5C && i + 1 < n then
-        if bs.get! (i + 1) == 0x0A then out := out.push 0x0A
+      if b == 0x5C && i + 1 < n then -- '\\' escape
+        if bs.get! (i + 1) == 0x0A then -- '\n'
+          out := out.push 0x0A
         i := i + 2
-      else if b == 0x22 then inStr := false; out := out.push 0x20; i := i + 1
-      else
-        if b == 0x0A then out := out.push 0x0A
+      else if b == 0x22 then -- '"'
+        inStr := false
+        out := out.push 0x20 -- ' '
         i := i + 1
-    else if b == 0x2D && i + 1 < n && bs.get! (i + 1) == 0x2D then
+      else
+        if b == 0x0A then -- '\n'
+          out := out.push 0x0A
+        i := i + 1
+    else if b == 0x2D && i + 1 < n && bs.get! (i + 1) == 0x2D then -- "--"
       inLine := true
-      out := out.push 0x20
+      out := out.push 0x20 -- ' '
       i := i + 2
-    else if b == 0x2F && i + 1 < n && bs.get! (i + 1) == 0x2D then
+    else if b == 0x2F && i + 1 < n && bs.get! (i + 1) == 0x2D then -- "/-"
       depth := 1
-      out := out.push 0x20
+      out := out.push 0x20 -- ' '
       i := i + 2
-    else if b == 0x27 && (i == 0 || !isCharLitPrevIdentByte (bs.get! (i - 1))) then
+    else if b == 0x27 && (i == 0 || !isCharLitPrevIdentByte (bs.get! (i - 1))) then -- '\''
       match matchCharLitEnd? bs i with
-      | some nextIdx => out := out.push 0x20; i := nextIdx
-      | none => out := out.push b; i := i + 1
-    else if b == 0x22 then inStr := true; out := out.push 0x20; i := i + 1
-    else out := out.push b; i := i + 1
+      | some nextIdx =>
+        out := out.push 0x20 -- ' '
+        i := nextIdx
+      | none =>
+        out := out.push b
+        i := i + 1
+    else if b == 0x22 then -- '"'
+      inStr := true
+      out := out.push 0x20 -- ' '
+      i := i + 1
+    else
+      out := out.push b
+      i := i + 1
   return out
 
 private def bannedKeywords : Array String := #[
@@ -132,7 +155,8 @@ private def bannedAttrs : Array String :=
   #["implemented_by", "extern", "cpass", "csimp", "init", "builtin_init", "export"]
 
 private def checkSetOption (opt rawVal : String) : Option String :=
-  let o := (opt.replace "«" "").replace "»" ""; let v := rawVal.trimAscii.toString
+  let o := (opt.replace "«" "").replace "»" ""
+  let v := rawVal.trimAscii.toString
   if o.startsWith "linter." || o.startsWith "weak.linter." || o.startsWith "pp." then none
   else if o == "autoImplicit" || o == "relaxedAutoImplicit" then
     if v == "false" then none else some s!"set_option {o} {v} (only false allowed)"
@@ -147,52 +171,80 @@ private def checkSetOption (opt rawVal : String) : Option String :=
 
 /-- Audit one `.lean` source file after comment/string stripping, reporting exact line numbers. -/
 def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false) : IO (Array String) := do
-  let raw ← IO.FS.readFile path; let rawBs := raw.toUTF8
+  let raw ← IO.FS.readFile path
+  let rawBs := raw.toUTF8
   let mut errs : Array String := #[]
   let mut crLine := 1
   for i in [:rawBs.size] do
     let b := rawBs.get! i
-    if b == 0x0A then crLine := crLine + 1
-    else if b == 0x0D && (i + 1 >= rawBs.size || rawBs.get! (i + 1) != 0x0A) then
+    if b == 0x0A then -- '\n'
+      crLine := crLine + 1
+    else if b == 0x0D && (i + 1 >= rawBs.size || rawBs.get! (i + 1) != 0x0A) then -- bare '\r'
       errs := errs.push s!"HYGIENE_LONE_CR({path}:{crLine}: bare CR without LF; normalize line endings to LF)"
       break
-  let bs := stripLeanCommentsAndStrings raw; let n := bs.size
-  let mut i := 0; let mut lineNo := 1; let mut inAttr := false
-  let mut pendingOpt := 0; let mut optName := ""; let mut prevNonWs : UInt8 := 0
+  let bs := stripLeanCommentsAndStrings raw
+  let n := bs.size
+  let mut i := 0
+  let mut lineNo := 1
+  let mut inAttr := false
+  let mut pendingOpt := 0
+  let mut optName := ""
+  let mut prevNonWs : UInt8 := 0
   while i < n do
     let b := bs.get! i
-    if b == 0x0A then lineNo := lineNo + 1; i := i + 1
-    else if b == 0x20 || b == 0x09 || b == 0x0D then i := i + 1
-    else if b == 0x40 && i + 1 < n && bs.get! (i + 1) == 0x5B then
-      inAttr := true; pendingOpt := 0; prevNonWs := 0x5B; i := i + 2
-    else if b == 0x5D then inAttr := false; pendingOpt := 0; prevNonWs := 0x5D; i := i + 1
-    else if b == 0x23 then
-      let start := i; i := i + 1
-      while i < n && isIdentByte (bs.get! i) do i := i + 1
+    if b == 0x0A then -- '\n'
+      lineNo := lineNo + 1
+      i := i + 1
+    else if b == 0x20 || b == 0x09 || b == 0x0D then -- ' ', '\t', '\r'
+      i := i + 1
+    else if b == 0x40 && i + 1 < n && bs.get! (i + 1) == 0x5B then -- "@["
+      inAttr := true
+      pendingOpt := 0
+      prevNonWs := 0x5B -- '['
+      i := i + 2
+    else if b == 0x5D then -- ']'
+      inAttr := false
+      pendingOpt := 0
+      prevNonWs := 0x5D -- ']'
+      i := i + 1
+    else if b == 0x23 then -- '#'
+      let start := i
+      i := i + 1
+      while i < n && isIdentByte (bs.get! i) do
+        i := i + 1
       let tok := String.fromUTF8! (bs.extract start i)
       if bannedHashCmds.contains tok && !(allowEval && tok == "#eval") then
         errs := errs.push s!"HYGIENE_FORBIDDEN_TOKEN({path}:{lineNo}: {tok})"
-      pendingOpt := 0; prevNonWs := 0x23
+      pendingOpt := 0
+      prevNonWs := 0x23 -- '#'
     else if isIdentStartByte b then
-      let start := i; i := i + 1
-      while i < n && (isIdentByte (bs.get! i) || bs.get! i == 0x2E) do i := i + 1
+      let start := i
+      i := i + 1
+      while i < n && (isIdentByte (bs.get! i) || bs.get! i == 0x2E) do -- '.'
+        i := i + 1
       let tok := String.fromUTF8! (bs.extract start i)
-      let dotPrefixed := start > 0 && bs.get! (start - 1) == 0x2E
-      let ctorCtx := (prevNonWs == 0x7C || dotPrefixed) && ctorContextKeywords.contains tok
-      if pendingOpt == 1 then optName := tok; pendingOpt := 2
+      let dotPrefixed := start > 0 && bs.get! (start - 1) == 0x2E -- '.'
+      let ctorCtx := (prevNonWs == 0x7C || dotPrefixed) && ctorContextKeywords.contains tok -- '|'
+      if pendingOpt == 1 then
+        optName := tok
+        pendingOpt := 2
       else if pendingOpt == 2 then
         if let some msg := checkSetOption optName tok then
           errs := errs.push s!"HYGIENE_FORBIDDEN_SET_OPTION({path}:{lineNo}: {msg})"
         pendingOpt := 0
-      else if tok == "set_option" then pendingOpt := 1
+      else if tok == "set_option" then
+        pendingOpt := 1
       else if !ctorCtx && bannedKeywords.contains tok then
         errs := errs.push s!"HYGIENE_FORBIDDEN_TOKEN({path}:{lineNo}: {tok})"
       else if inAttr && bannedAttrs.contains tok then
         errs := errs.push s!"HYGIENE_FORBIDDEN_ATTR({path}:{lineNo}: @[{tok}])"
       else if tok == "implemented_by" || tok == "extern" then
         errs := errs.push s!"HYGIENE_FORBIDDEN_ATTR_TOKEN({path}:{lineNo}: {tok})"
-      prevNonWs := 0x61
-    else pendingOpt := 0; prevNonWs := b; i := i + 1
+      prevNonWs := 0x61 -- 'a' (identifier sentinel; distinct from '|' / 0x7C)
+    else
+      pendingOpt := 0
+      prevNonWs := b
+      i := i + 1
   return errs
 
 private def isUpExamplesRelPath : List String → Bool
@@ -241,10 +293,12 @@ private def isMatchAuxSeg (seg : String) : Bool :=
   seg.startsWith "match_" && !rest.isEmpty && rest.all Char.isDigit
 
 private def isAuxOrInternalName : Name → Bool
-  | .anonymous => false | .num p _ => isAuxOrInternalName p
-  | .str p seg => seg.startsWith "_" || isMatchAuxSeg seg || isEqAuxSeg seg ||
-      seg.startsWith "below" || seg.startsWith "brecOn" || auxSuffixes.contains seg ||
-      isAuxOrInternalName p
+  | .anonymous => false
+  | .num p _ => isAuxOrInternalName p
+  | .str p seg =>
+    seg.startsWith "_" || isMatchAuxSeg seg || isEqAuxSeg seg ||
+    seg.startsWith "below" || seg.startsWith "brecOn" || auxSuffixes.contains seg ||
+    isAuxOrInternalName p
 
 private def isAeneasLoopSeg (seg : String) : Bool :=
   match (seg.splitOn "_loop").reverse with
@@ -472,6 +526,11 @@ where
           else e
         | _ => e
 
+private def whnfApp (pEnv : Environment) (genFunSet : Std.HashSet Name)
+    (e : Expr) : Expr × Expr × Array Expr :=
+  let e := whnfHead pEnv genFunSet e
+  (e, e.getAppFn, e.getAppArgs)
+
 private def isTrivialPropInductive (pEnv : Environment) (indName : Name) : Bool :=
   match pEnv.find? indName with
   | some (.inductInfo iv) =>
@@ -492,7 +551,8 @@ private partial def natLitVal? (pEnv : Environment) (genFunSet : Std.HashSet Nam
     | .lit (.natVal n) => some n
     | .const `Nat.zero _ => some 0
     | _ =>
-      let fn := e.getAppFn.consumeMData; let args := e.getAppArgs
+      let fn := e.getAppFn.consumeMData
+      let args := e.getAppArgs
       if fn.isConstOf `Nat.succ && args.size == 1 then
         (natLitVal? pEnv genFunSet args[0]! fuel).map (· + 1)
       else if fn.isConstOf `OfNat.ofNat && args.size == 3 &&
@@ -502,7 +562,8 @@ private partial def natLitVal? (pEnv : Environment) (genFunSet : Std.HashSet Nam
 
 private def areDistinctGroundVals (pEnv : Environment) (genFunSet : Std.HashSet Name)
     (a b : Expr) : Bool :=
-  let a := whnfHead pEnv genFunSet a; let b := whnfHead pEnv genFunSet b
+  let a := whnfHead pEnv genFunSet a
+  let b := whnfHead pEnv genFunSet b
   match natLitVal? pEnv genFunSet a, natLitVal? pEnv genFunSet b with
   | some x, some y => x != y
   | _, _ =>
@@ -548,7 +609,8 @@ private partial def isFreshWitnessPattern (pEnv : Environment) (genFunSet : Std.
       else none
     | none => none
   | _ =>
-    let fn := e.getAppFn.consumeMData; let args := e.getAppArgs
+    let fn := e.getAppFn.consumeMData
+    let args := e.getAppArgs
     if (fn.isConstOf `Prod.mk || fn.isConstOf `PProd.mk || fn.isConstOf `MProd.mk) &&
        args.size == 4 then
       match isFreshWitnessPattern pEnv genFunSet binderStack existVars forbidden args[2]! seen with
@@ -559,7 +621,7 @@ private partial def isFreshWitnessPattern (pEnv : Environment) (genFunSet : Std.
 
 private def isUnconstrainedWitnessEq (pEnv : Environment) (genFunSet : Std.HashSet Name)
     (binderStack : List Nat) (existVars otherAtomVars : Std.HashSet Nat) (e : Expr) : Bool :=
-  let e := whnfHead pEnv genFunSet e; let fn := e.getAppFn; let args := e.getAppArgs
+  let (_, fn, args) := whnfApp pEnv genFunSet e
   let pair? :=
     if fn.isConstOf `Eq && args.size == 3 then some (args[1]!, args[2]!)
     else if fn.isConstOf `HEq && args.size == 4 then some (args[1]!, args[3]!)
@@ -594,7 +656,7 @@ private partial def peelForalls (pEnv : Environment) (genFunSet : Std.HashSet Na
 
 private partial def isFalseConcl (pEnv : Environment) (genFunSet : Std.HashSet Name)
     (e : Expr) : Bool :=
-  let e := whnfHead pEnv genFunSet e; let fn := e.getAppFn; let args := e.getAppArgs
+  let (_, fn, args) := whnfApp pEnv genFunSet e
   fn.isConstOf `False || fn.isConstOf `Empty || fn.isConstOf `PEmpty ||
   (fn.isConstOf `And && args.size == 2 &&
     (isFalseConcl pEnv genFunSet args[0]! || isFalseConcl pEnv genFunSet args[1]!)) ||
@@ -607,7 +669,7 @@ mutual
   private partial def collectConjAtoms (pEnv : Environment) (genFunSet : Std.HashSet Name)
       (binderStack : List Nat) (nextId : Nat) (existVars : Std.HashSet Nat) (e : Expr)
       (acc : Array ConjAtom := #[]) : Array ConjAtom × Nat × Std.HashSet Nat :=
-    let e := whnfHead pEnv genFunSet e; let fn := e.getAppFn; let args := e.getAppArgs
+    let (e, fn, args) := whnfApp pEnv genFunSet e
     if fn.isConstOf `And && args.size == 2 then
       let (acc1, id1, ev1) :=
         collectConjAtoms pEnv genFunSet binderStack nextId existVars args[0]! acc
@@ -645,7 +707,7 @@ mutual
 
   private partial def isAbsurdHyp (pEnv : Environment) (genFunSet : Std.HashSet Name)
       (h : Expr) : Bool :=
-    let h := whnfHead pEnv genFunSet h; let fn := h.getAppFn; let args := h.getAppArgs
+    let (_, fn, args) := whnfApp pEnv genFunSet h
     if fn.isConstOf `False || fn.isConstOf `Empty || fn.isConstOf `PEmpty then true
     else if fn.isConstOf `Not && args.size == 1 then isTrivialConcl pEnv genFunSet args[0]!
     else if fn.isConstOf `Eq && args.size == 3 then
@@ -655,23 +717,27 @@ mutual
       areDistinctGroundVals pEnv genFunSet args[1]! args[3]!
     else if fn.isConstOf `Nat.lt && args.size == 2 then
       match natLitVal? pEnv genFunSet args[0]!, natLitVal? pEnv genFunSet args[1]! with
-      | some x, some y => x >= y | _, _ => false
+      | some x, some y => x >= y
+      | _, _ => false
     else if fn.isConstOf `LT.lt && args.size == 4 && args[0]!.consumeMData.isConstOf `Nat then
       match natLitVal? pEnv genFunSet args[2]!, natLitVal? pEnv genFunSet args[3]! with
-      | some x, some y => x >= y | _, _ => false
+      | some x, some y => x >= y
+      | _, _ => false
     else if fn.isConstOf `Nat.le && args.size == 2 then
       match natLitVal? pEnv genFunSet args[0]!, natLitVal? pEnv genFunSet args[1]! with
-      | some x, some y => x > y | _, _ => false
+      | some x, some y => x > y
+      | _, _ => false
     else if fn.isConstOf `LE.le && args.size == 4 && args[0]!.consumeMData.isConstOf `Nat then
       match natLitVal? pEnv genFunSet args[2]!, natLitVal? pEnv genFunSet args[3]! with
-      | some x, some y => x > y | _, _ => false
+      | some x, some y => x > y
+      | _, _ => false
     else false
 
   /-- Reject tautologies (`True`, 0-field `Prop` wrappers, `x = x`, `HEq x x`, `P ↔ P`, `False ↔ _`,
       vacuous `Or`, vacuous `∃ r, fn x = r`, `WP.spec _ (fun _ => True)`), unfolding local aliases. -/
   private partial def isTrivialConcl (pEnv : Environment) (genFunSet : Std.HashSet Name)
       (e : Expr) : Bool :=
-    let e := whnfHead pEnv genFunSet e; let fn := e.getAppFn; let args := e.getAppArgs
+    let (e, fn, args) := whnfApp pEnv genFunSet e
     if fn.isConstOf `True then true
     else if (match fn with | .const c _ => isTrivialPropInductive pEnv c | _ => false) then true
     else if fn.isConstOf `Eq && args.size == 3 then
@@ -679,7 +745,8 @@ mutual
     else if fn.isConstOf `HEq && args.size == 4 then
       Expr.equal (whnfHead pEnv genFunSet args[1]!) (whnfHead pEnv genFunSet args[3]!)
     else if fn.isConstOf `Iff && args.size == 2 then
-      let a := whnfHead pEnv genFunSet args[0]!; let b := whnfHead pEnv genFunSet args[1]!
+      let a := whnfHead pEnv genFunSet args[0]!
+      let b := whnfHead pEnv genFunSet args[1]!
       Expr.equal a b || isFalseConcl pEnv genFunSet a || isFalseConcl pEnv genFunSet b ||
       (isTrivialConcl pEnv genFunSet a && isTrivialConcl pEnv genFunSet b)
     else if fn.isConstOf `Or && args.size == 2 then
@@ -725,7 +792,7 @@ end
 
 private partial def flattenAndHyps (pEnv : Environment) (genFunSet : Std.HashSet Name)
     (e : Expr) (acc : Array Expr := #[]) : Array Expr :=
-  let e := whnfHead pEnv genFunSet e; let fn := e.getAppFn; let args := e.getAppArgs
+  let (e, fn, args) := whnfApp pEnv genFunSet e
   if fn.isConstOf `And && args.size == 2 then
     flattenAndHyps pEnv genFunSet args[1]! (flattenAndHyps pEnv genFunSet args[0]! acc)
   else acc.push e
@@ -737,16 +804,22 @@ private def hasContradictoryHyps (pEnv : Environment) (genFunSet : Std.HashSet N
   if flat.any (isAbsurdHyp pEnv genFunSet) then return true
   let cap := min flat.size 64
   for i in [:cap] do
-    let hi := flat[i]!; let fni := hi.getAppFn; let argsi := hi.getAppArgs
+    let hi := flat[i]!
+    let fni := hi.getAppFn
+    let argsi := hi.getAppArgs
     for j in [i + 1 : cap] do
-      let hj := flat[j]!; let fnj := hj.getAppFn; let argsj := hj.getAppArgs
+      let hj := flat[j]!
+      let fnj := hj.getAppFn
+      let argsj := hj.getAppArgs
       if fni.isConstOf `Not && argsi.size == 1 &&
          Expr.equal (whnfHead pEnv genFunSet argsi[0]!) hj then return true
       if fnj.isConstOf `Not && argsj.size == 1 &&
          Expr.equal (whnfHead pEnv genFunSet argsj[0]!) hi then return true
       if fni.isConstOf `Eq && argsi.size == 3 && fnj.isConstOf `Eq && argsj.size == 3 then
-        let a1 := whnfHead pEnv genFunSet argsi[1]!; let b1 := whnfHead pEnv genFunSet argsi[2]!
-        let a2 := whnfHead pEnv genFunSet argsj[1]!; let b2 := whnfHead pEnv genFunSet argsj[2]!
+        let a1 := whnfHead pEnv genFunSet argsi[1]!
+        let b1 := whnfHead pEnv genFunSet argsi[2]!
+        let a2 := whnfHead pEnv genFunSet argsj[1]!
+        let b2 := whnfHead pEnv genFunSet argsj[2]!
         if (Expr.equal a1 a2 && areDistinctGroundVals pEnv genFunSet b1 b2) ||
            (Expr.equal a1 b2 && areDistinctGroundVals pEnv genFunSet b1 a2) ||
            (Expr.equal b1 a2 && areDistinctGroundVals pEnv genFunSet a1 b2) ||
@@ -769,7 +842,7 @@ private partial def isTrivialProofBody (pEnv : Environment) (genFunSet : Std.Has
 
 private def trivialConclReason (pEnv : Environment) (genFunSet : Std.HashSet Name)
     (e : Expr) : String :=
-  let e := whnfHead pEnv genFunSet e; let fn := e.getAppFn; let args := e.getAppArgs
+  let (_, fn, args) := whnfApp pEnv genFunSet e
   if fn.isConstOf `True then "tautological True conclusion"
   else if (match fn with | .const c _ => isTrivialPropInductive pEnv c | _ => false) then
     "tautological 0-field Prop conclusion"
@@ -807,14 +880,21 @@ private def isFailOnlyConjunct (e : Expr) : Bool :=
   !used.any fun c => isValueBinderConst c || c == `Aeneas.Std.WP.spec || c == `Aeneas.Std.WP.dspec
 
 private partial def splitConjuncts (e : Expr) (acc : Array Expr := #[]) : Array Expr :=
-  let e := e.consumeMData; let fn := e.getAppFn; let args := e.getAppArgs
-  if fn.isConstOf `And && args.size == 2 then splitConjuncts args[1]! (splitConjuncts args[0]! acc)
+  let e := e.consumeMData
+  let fn := e.getAppFn
+  let args := e.getAppArgs
+  if fn.isConstOf `And && args.size == 2 then
+    splitConjuncts args[1]! (splitConjuncts args[0]! acc)
   else if fn.isConstOf `Exists && args.size == 2 then
-    match args[1]!.consumeMData with | .lam _ _ body _ => splitConjuncts body acc | _ => acc.push e
+    match args[1]!.consumeMData with
+    | .lam _ _ body _ => splitConjuncts body acc
+    | _ => acc.push e
   else acc.push e
 
 private partial def appliesOptionDiscardToGen (genFunSet : Std.HashSet Name) (e : Expr) : Bool :=
-  let e := e.consumeMData; let fn := e.getAppFn.consumeMData; let args := e.getAppArgs
+  let e := e.consumeMData
+  let fn := e.getAppFn.consumeMData
+  let args := e.getAppArgs
   let here := match fn with
     | .const c _ => isOptionDiscardConst c &&
         args.any (·.foldConsts false fun nm ok => ok || genFunSet.contains nm)
@@ -831,7 +911,9 @@ private partial def appliesOptionDiscardToGen (genFunSet : Std.HashSet Name) (e 
     | _ => false
 
 private partial def isDiscardOnlyConjunct (genFunSet : Std.HashSet Name) (e : Expr) : Bool :=
-  let e := e.consumeMData; let fn := e.getAppFn; let args := e.getAppArgs
+  let e := e.consumeMData
+  let fn := e.getAppFn
+  let args := e.getAppArgs
   if (fn.isConstOf `Aeneas.Std.WP.spec || fn.isConstOf `Aeneas.Std.WP.dspec) && args.size >= 3 then
     match args[args.size - 1]!.consumeMData with
     | .lam _ _ body _ =>
@@ -851,11 +933,13 @@ private def closeGenFunRefs (pEnv : Environment) (genFunSet : Std.HashSet Name)
   let mut covered := directRefs
   let mut stack := directRefs.toArray
   while !stack.isEmpty do
-    let d := stack.back!; stack := stack.pop
+    let d := stack.back!
+    stack := stack.pop
     if let some (.defnInfo dv) := pEnv.find? d then
       for c in dv.value.getUsedConstants do
         if genFunSet.contains c && !covered.contains c && !isNonClosureTraitDef pEnv c then
-          covered := covered.insert c; stack := stack.push c
+          covered := covered.insert c
+          stack := stack.push c
   return covered
 
 /-- Concrete wire codecs prohibited in wire-neutral repos and neutral spec roots. -/
@@ -895,7 +979,7 @@ private partial def collectBridgeAtoms (pEnv : Environment) (genFunSet : Std.Has
     (outVars existVars : Std.HashSet Nat) (e : Expr)
     (acc : Array BridgeAtom := #[]) :
     Array BridgeAtom × Nat × Std.HashSet Nat × Std.HashSet Nat :=
-  let e := whnfHead pEnv genFunSet e; let fn := e.getAppFn; let args := e.getAppArgs
+  let (e, fn, args) := whnfApp pEnv genFunSet e
   if fn.isConstOf `And && args.size == 2 then
     let (acc1, id1, ov1, ev1) :=
       collectBridgeAtoms pEnv genFunSet binderStack nextId outVars existVars args[0]! acc
@@ -948,14 +1032,17 @@ private partial def collectBridgeAtoms (pEnv : Environment) (genFunSet : Std.Has
       (acc.push { expr := mkConst `True, binderStack, vars := {},
                   hasGen := false, hasSpec := false }, nextId, outVars, existVars)
     else
-      let lg := exprHasGen genFunSet lhs; let ls := exprHasSpec pEnv lhs
-      let rg := exprHasGen genFunSet rhs; let rs := exprHasSpec pEnv rhs
-      if (lg && !ls && rs && !rg) || (ls && !lg && rg && !rs) then
+      let lhsHasGen := exprHasGen genFunSet lhs
+      let lhsHasSpec := exprHasSpec pEnv lhs
+      let rhsHasGen := exprHasGen genFunSet rhs
+      let rhsHasSpec := exprHasSpec pEnv rhs
+      if (lhsHasGen && !lhsHasSpec && rhsHasSpec && !rhsHasGen) ||
+         (lhsHasSpec && !lhsHasGen && rhsHasGen && !rhsHasSpec) then
         let lhsVars := collectFreeVarIds binderStack 0 lhs
         let rhsVars := collectFreeVarIds binderStack 0 rhs
         let sharesVar := lhsVars.toArray.any rhsVars.contains
         let okGen :=
-          if lg then !isDiscardOnlyConjunct genFunSet lhs && !isFailOnlyConjunct lhs
+          if lhsHasGen then !isDiscardOnlyConjunct genFunSet lhs && !isFailOnlyConjunct lhs
           else !isDiscardOnlyConjunct genFunSet rhs && !isFailOnlyConjunct rhs
         if sharesVar && okGen then
           let allVars := lhsVars.fold (init := rhsVars) fun s v => s.insert v
@@ -973,7 +1060,8 @@ private partial def collectBridgeAtoms (pEnv : Environment) (genFunSet : Std.Has
       else
         let okGen := !isDiscardOnlyConjunct genFunSet e && !isFailOnlyConjunct e
         (acc.push { expr := e, binderStack, vars := collectFreeVarIds binderStack 0 e,
-                    hasGen := okGen && (lg || rg), hasSpec := ls || rs },
+                    hasGen := okGen && (lhsHasGen || rhsHasGen),
+                    hasSpec := lhsHasSpec || rhsHasSpec },
          nextId, outVars, existVars)
   else
     let okGen := !isDiscardOnlyConjunct genFunSet e && !isFailOnlyConjunct e
@@ -1260,29 +1348,48 @@ def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool
 private inductive Layer where
   | prelude | basics | transport | wires | execution | profile | safety | root
   deriving BEq
-private inductive Role where | spec | thm | examples | proof | root deriving BEq
+
+private inductive Role where
+  | spec | thm | examples | proof | root
+  deriving BEq
 
 private def layerName : Layer → String
-  | .prelude => "Prelude" | .basics => "Basics" | .transport => "Transport"
-  | .wires => "Wires" | .execution => "Execution" | .profile => "Profile"
-  | .safety => "Safety" | .root => "Root"
+  | .prelude => "Prelude"
+  | .basics => "Basics"
+  | .transport => "Transport"
+  | .wires => "Wires"
+  | .execution => "Execution"
+  | .profile => "Profile"
+  | .safety => "Safety"
+  | .root => "Root"
 
 private def roleName : Role → String
-  | .spec => "Spec" | .thm => "Thm" | .examples => "Examples"
-  | .proof => "Proof" | .root => "Root"
+  | .spec => "Spec"
+  | .thm => "Thm"
+  | .examples => "Examples"
+  | .proof => "Proof"
+  | .root => "Root"
 
 private def layerRank : Layer → Nat
-  | .prelude => 0 | .basics => 1 | .transport | .wires | .execution => 2
-  | .profile => 3 | .safety => 4 | .root => 5
+  | .prelude => 0
+  | .basics => 1
+  | .transport | .wires | .execution => 2
+  | .profile => 3
+  | .safety => 4
+  | .root => 5
 
 private def allowedLayer : Layer → Layer → Bool
-  | .prelude, d => d == .prelude | .basics, d => layerRank d <= 1
+  | .prelude, d => d == .prelude
+  | .basics, d => layerRank d <= 1
   | s@(.transport), d | s@(.wires), d | s@(.execution), d => layerRank d <= 1 || d == s
-  | .profile, d => layerRank d <= 3 | .safety, d | .root, d => layerRank d <= 4
+  | .profile, d => layerRank d <= 3
+  | .safety, d | .root, d => layerRank d <= 4
 
 private def allowedRole : Role → Role → Bool
-  | .spec, d | .proof, d => d == .spec | .thm, d => d == .spec || d == .thm
-  | .examples, d => d == .spec || d == .thm || d == .examples | .root, d => d != .proof
+  | .spec, d | .proof, d => d == .spec
+  | .thm, d => d == .spec || d == .thm
+  | .examples, d => d == .spec || d == .thm || d == .examples
+  | .root, d => d != .proof
 
 private def isUpMod (m : Name) : Bool := m == `UPProtocol || (`UPProtocol).isPrefixOf m
 private def isUpCiMod (m : Name) : Bool := m == `UPProtocolCI || (`UPProtocolCI).isPrefixOf m
@@ -1293,7 +1400,9 @@ private def classifyUpMod (mod : Name) : Except String (Layer × Role) := do
   match mod.toString.splitOn "." with
   | "UPProtocol" :: roleStr :: dom :: rest =>
     let role ← match roleStr with
-      | "Spec" => pure Role.spec | "Thm" => pure Role.thm | "Examples" => pure Role.examples
+      | "Spec" => pure Role.spec
+      | "Thm" => pure Role.thm
+      | "Examples" => pure Role.examples
       | _ =>
         throw <|
           s!"UNKNOWN_ROLE({mod}: unknown role '{roleStr}'; " ++
@@ -1308,9 +1417,12 @@ private def classifyUpMod (mod : Name) : Except String (Layer × Role) := do
         throw <|
           s!"UNKNOWN_DOMAIN({mod}: unknown Platform submodule '{sub}'; " ++
           "allowed Platform submodules: Arch|Memory|Ordering|Dma|Faults|Clock|Entropy|Contract)"
-      | "Prelude", _ => pure Layer.prelude | "Basics", _ => pure Layer.basics
-      | "Transport", _ => pure Layer.transport | "Wires", _ => pure Layer.wires
-      | "Execution", _ => pure Layer.execution | "Profile", _ => pure Layer.profile
+      | "Prelude", _ => pure Layer.prelude
+      | "Basics", _ => pure Layer.basics
+      | "Transport", _ => pure Layer.transport
+      | "Wires", _ => pure Layer.wires
+      | "Execution", _ => pure Layer.execution
+      | "Profile", _ => pure Layer.profile
       | "Safety", _ => pure Layer.safety
       | _, _ =>
         throw <|
@@ -1334,6 +1446,16 @@ private def isNeutralSpecRoot (mod : Name) : Bool :=
 def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array String := Id.run do
   let mut errs : Array String := #[]
   let mut seenClassErrs : Std.HashSet String := {}
+  let mut wireOf : Std.HashMap Name Name := {}
+  for idx in [:pEnv.header.moduleNames.size] do
+    let m := pEnv.header.moduleNames[idx]!
+    if isConcreteWireMod m then
+      wireOf := wireOf.insert m m
+    else
+      for imp in pEnv.header.moduleData[idx]!.imports do
+        if let some w := wireOf.get? imp.module then
+          wireOf := wireOf.insert m w
+          break
   for idx in targetModIdxs do
     let mod := pEnv.header.moduleNames[idx]!
     if isUpCiMod mod then continue
@@ -1345,24 +1467,28 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
     | .ok (srcL, srcR) =>
       for imp in pEnv.header.moduleData[idx]!.imports do
         let dst := imp.module
-        if isUpCiMod dst then errs := errs.push s!"LAYERING_CI_LEAK({mod} -> {dst})"
-        else if isUpMod dst then
-          if isNeutralSpecRoot mod && isConcreteWireMod dst then
-            errs := errs.push s!"LAYERING_WIRE_IN_NEUTRAL({mod} -> {dst})"
-          match classifyUpMod dst with
-          | .error e =>
-            if !seenClassErrs.contains e then
-              seenClassErrs := seenClassErrs.insert e
-              errs := errs.push e
-          | .ok (dstL, dstR) =>
-            if !allowedRole srcR dstR then
-              errs := errs.push <|
-                s!"LAYERING_ROLE_VIOLATION({mod} -> {dst}: " ++
-                s!"role {roleName srcR} cannot import {roleName dstR})"
-            if !allowedLayer srcL dstL then
-              errs := errs.push <|
-                s!"LAYERING_RANK_VIOLATION({mod} -> {dst}: " ++
-                s!"[{layerName srcL}:{layerRank srcL} -> {layerName dstL}:{layerRank dstL}])"
+        if isUpCiMod dst then
+          errs := errs.push s!"LAYERING_CI_LEAK({mod} -> {dst})"
+        else
+          if isNeutralSpecRoot mod then
+            if let some w := wireOf.get? dst then
+              let chain := if w == dst then s!"{dst}" else s!"{dst} ->* {w}"
+              errs := errs.push s!"LAYERING_WIRE_IN_NEUTRAL({mod} -> {chain})"
+          if isUpMod dst then
+            match classifyUpMod dst with
+            | .error e =>
+              if !seenClassErrs.contains e then
+                seenClassErrs := seenClassErrs.insert e
+                errs := errs.push e
+            | .ok (dstL, dstR) =>
+              if !allowedRole srcR dstR then
+                errs := errs.push <|
+                  s!"LAYERING_ROLE_VIOLATION({mod} -> {dst}: " ++
+                  s!"role {roleName srcR} cannot import {roleName dstR})"
+              if !allowedLayer srcL dstL then
+                errs := errs.push <|
+                  s!"LAYERING_RANK_VIOLATION({mod} -> {dst}: " ++
+                  s!"[{layerName srcL}:{layerRank srcL} -> {layerName dstL}:{layerRank dstL}])"
   return errs
 
 /-- Run `spec-audit` mode: load env, immediately flush `ROOTS_READY`, then run parallel kernel

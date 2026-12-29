@@ -60,8 +60,11 @@ private def jsonEscape (s : String) : String := Id.run do
   let mut out := "\""
   for c in s.toList do
     out := match c with
-      | '"' => out ++ "\\\"" | '\\' => out ++ "\\\\" | '\n' => out ++ "\\n"
-      | '\r' => out ++ "\\r" | '\t' => out ++ "\\t"
+      | '"' => out ++ "\\\""
+      | '\\' => out ++ "\\\\"
+      | '\n' => out ++ "\\n"
+      | '\r' => out ++ "\\r"
+      | '\t' => out ++ "\\t"
       | _ => if c.toNat < 0x20 then out ++ " " else out.push c
   return out ++ "\""
 
@@ -76,51 +79,80 @@ private def renderJson (r : AuditResult) : String :=
 
 private def parseArgs (args : List String) : Except String CliOpts := do
   let mode :: rest := args | throw "missing subcommand (expected 'proofs', 'spec-audit', or '--version')"
-  if mode != "proofs" && mode != "spec-audit" then throw s!"unknown subcommand '{mode}'"
-  let mut o : CliOpts := { mode }; let mut rem := rest
+  if mode != "proofs" && mode != "spec-audit" then
+    throw s!"unknown subcommand '{mode}'"
+  let mut opts : CliOpts := { mode }
+  let mut rem := rest
   while !rem.isEmpty do
     match rem with
-    | "--root" :: v :: tl => o := { o with roots := o.roots.push v }; rem := tl
-    | "--gen-prefix" :: v :: tl | "--gen" :: v :: tl => o := { o with genPrefix? := some v }; rem := tl
-    | "--src-dir" :: v :: tl => o := { o with srcDir? := some (FilePath.mk v) }; rem := tl
+    | "--root" :: v :: tl =>
+      opts := { opts with roots := opts.roots.push v }
+      rem := tl
+    | "--gen-prefix" :: v :: tl | "--gen" :: v :: tl =>
+      opts := { opts with genPrefix? := some v }
+      rem := tl
+    | "--src-dir" :: v :: tl =>
+      opts := { opts with srcDir? := some (FilePath.mk v) }
+      rem := tl
     | "--project" :: v :: tl =>
       let p := FilePath.mk v
-      o := { o with projectDirs := o.projectDirs ++ [p],
-                    extraOleanDirs := o.extraOleanDirs ++ [p / ".lake" / "build" / "lib" / "lean"],
-                    srcDir? := o.srcDir?.orElse fun _ => some p }; rem := tl
+      opts := {
+        opts with
+        projectDirs := opts.projectDirs ++ [p],
+        extraOleanDirs := opts.extraOleanDirs ++ [p / ".lake" / "build" / "lib" / "lean"],
+        srcDir? := opts.srcDir?.orElse fun _ => some p
+      }
+      rem := tl
     | "--spec" :: v :: tl =>
       let specDir := FilePath.mk v / ".lake" / "build" / "lib" / "lean"
-      o := { o with extraOleanDirs := o.extraOleanDirs ++ [specDir] }
+      opts := { opts with extraOleanDirs := opts.extraOleanDirs ++ [specDir] }
       rem := tl
     | "--olean-dir" :: v :: tl =>
-      o := { o with extraOleanDirs := o.extraOleanDirs ++ [FilePath.mk v] }
+      opts := { opts with extraOleanDirs := opts.extraOleanDirs ++ [FilePath.mk v] }
       rem := tl
-    | "--packages" :: v :: tl => o := { o with packagesJson? := some (FilePath.mk v) }; rem := tl
-    | "--export-roots" :: v :: tl => o := { o with exportRoots? := some (FilePath.mk v) }; rem := tl
-    | "--emit-nanoda-roots" :: tl => o := { o with emitNanodaRoots := true }; rem := tl
-    | "--non-neutral" :: tl => o := { o with nonNeutral := true }; rem := tl
-    | "--json" :: tl => o := { o with jsonOut := true }; rem := tl
+    | "--packages" :: v :: tl =>
+      opts := { opts with packagesJson? := some (FilePath.mk v) }
+      rem := tl
+    | "--export-roots" :: v :: tl =>
+      opts := { opts with exportRoots? := some (FilePath.mk v) }
+      rem := tl
+    | "--emit-nanoda-roots" :: tl =>
+      opts := { opts with emitNanodaRoots := true }
+      rem := tl
+    | "--non-neutral" :: tl =>
+      opts := { opts with nonNeutral := true }
+      rem := tl
+    | "--json" :: tl =>
+      opts := { opts with jsonOut := true }
+      rem := tl
     | "--jobs" :: v :: tl | "-j" :: v :: tl =>
       match v.toNat? with
       | some n =>
         if n > 0 then
-          o := { o with jobs? := some n }
+          opts := { opts with jobs? := some n }
           rem := tl
         else
           throw "--jobs must be positive"
       | none => throw s!"--jobs expects positive integer, got '{v}'"
     | flag :: tl =>
-      if flag.startsWith "-" then throw s!"unknown or incomplete option '{flag}'"
-      else o := { o with roots := o.roots.push flag }; rem := tl
+      if flag.startsWith "-" then
+        throw s!"unknown or incomplete option '{flag}'"
+      else
+        opts := { opts with roots := opts.roots.push flag }
+        rem := tl
     | [] => break
-  if mode == "proofs" && o.roots.isEmpty then
+  if mode == "proofs" && opts.roots.isEmpty then
     throw "mode 'proofs' requires at least one root module"
-  if mode == "spec-audit" && o.roots.isEmpty && o.projectDirs.isEmpty && o.extraOleanDirs.isEmpty then
+  if mode == "spec-audit" && opts.roots.isEmpty && opts.projectDirs.isEmpty &&
+     opts.extraOleanDirs.isEmpty then
     let p := FilePath.mk "."
-    o := { o with projectDirs := [p],
-                  extraOleanDirs := [p / ".lake" / "build" / "lib" / "lean"],
-                  srcDir? := o.srcDir?.orElse fun _ => some p }
-  return o
+    opts := {
+      opts with
+      projectDirs := [p],
+      extraOleanDirs := [p / ".lake" / "build" / "lib" / "lean"],
+      srcDir? := opts.srcDir?.orElse fun _ => some p
+    }
+  return opts
 
 private def isLakeProjectDir (p : FilePath) : IO Bool := do
   if !(← p.isDir) then return false
@@ -164,7 +196,8 @@ private def formatTopLevelError (exMsg : String) (hasPackages : Bool) : String :
       else "pass --packages <lake-packages.json> (or --olean-dir <aeneas-lib-dir>) after `lake build`"
     s!"LOAD_ENV_ERROR({base}; {hint})"
   else if hasSubstr base "unknown module prefix" || hasSubstr base "does not exist" then
-    s!"LOAD_ENV_ERROR({base}; run `lake build` first and pass --project <Dir> / --spec <Dir> / --packages <File> / --olean-dir <Dir>)"
+    s!"LOAD_ENV_ERROR({base}; run `lake build` first and pass " ++
+    "--project <Dir> / --spec <Dir> / --packages <File> / --olean-dir <Dir>)"
   else
     s!"RUNTIME_ERROR({base})"
 
@@ -180,9 +213,12 @@ private def emitFatal (jsonOut : Bool) (mode : String) (roots : Array Name)
   return 1
 
 def main (args : List String) : IO UInt32 := do
-  if args == ["--version"] || args == ["-V"] then IO.println s!"up-lean-check {toolVersion}"; return 0
+  if args == ["--version"] || args == ["-V"] then
+    IO.println s!"up-lean-check {toolVersion}"
+    return 0
   if args.isEmpty || args.contains "--help" || args.contains "-h" then
-    IO.println usageText; return (if args.isEmpty then 1 else 0)
+    IO.println usageText
+    return (if args.isEmpty then 1 else 0)
   let wantJson := args.contains "--json"
   let opts ← match parseArgs args with
     | .ok o => pure o
