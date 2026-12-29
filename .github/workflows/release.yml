@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: { contents: read }
+concurrency:
+  group: "release-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  RUSTUP_AUTO_INSTALL: "0"
+  UP_DISCLOSURES: "PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO · QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false"
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: { contents: write, id-token: write, attestations: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      - name: Resolve and validate release tag
+        id: meta
+        shell: bash
+        env:
+          GITHUB_REF: "${{ github.ref }}"
+          GITHUB_REF_NAME: "${{ github.ref_name }}"
+        run: |
+          set -euo pipefail
+          pkg_ver="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' up-cli/Cargo.toml)"
+          [[ "$pkg_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?$ ]] || { echo "::error::Invalid up-cli version: $pkg_ver"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"; publish="true"
+          else tag="v${pkg_ver}"; publish="false"; fi
+          [[ "$tag" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::Invalid release tag: $tag"; exit 1; }
+          if [ "$publish" = "true" ] && [[ "$tag" != "v${pkg_ver}" && "$tag" != "v${pkg_ver}-"* ]]; then
+            echo "::error::Release tag ($tag) does not match up-cli version (v${pkg_ver})"; exit 1
+          fi
+          printf 'tag=%s\npublish=%s\n' "$tag" "$publish" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            up-cli/target
+          key: "release-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('up-cli/Cargo.lock', '.github/workflows/release.yml') }}"
+          restore-keys: "release-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-"
+      - name: Build, verify, and pack static musl binaries
+        shell: bash
+        env: { REL_TAG: "${{ steps.meta.outputs.tag }}" }
+        run: |
+          set -euo pipefail
+          command -v zstd strings file gh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zstd binutils file; }
+          targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
+          rustup toolchain install "$RUST_VERSION" --profile minimal -t "${targets[0]}" -t "${targets[1]}"
+          rm -rf dist && mkdir -p dist
+          tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+
+          musl_flags="-C linker=rust-lld -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static --remap-path-prefix=${HOME}=/build-home --remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/build-cargo --remap-path-prefix=${PWD}=/build-src"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$musl_flags"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$musl_flags"
+          cargo "+${RUST_VERSION}" fetch --locked --manifest-path up-cli/Cargo.toml
+
+          for target in "${targets[@]}"; do
+            cargo "+${RUST_VERSION}" build --offline --release --locked --target "$target" --manifest-path up-cli/Cargo.toml
+            bin="up-cli/target/${target}/release/up"
+            grep -Eq 'static(-pie)? linked' < <(file "$bin") || { echo "::error::Non-static binary: $bin"; exit 1; }
+            if [ "$target" = "x86_64-unknown-linux-musl" ]; then "$bin" --version && "$bin" --help >/dev/null; fi
+
+            strings "$bin" > "$tmp/${target}.strings"
+            bad="$(grep -oE 'github\.com[/:][A-Za-z0-9._-]+' "$tmp/${target}.strings" \
+              | grep -Ev '^github\.com[/:](eclipse-uprotocol|eclipse-score|example-org|rust-lang|rust-lang-nursery|rustsec|leanprover|jdx|clap-rs|serde-rs|tokio-rs|dtolnay|BurntSushi)$' \
+              | sort -u || true)"
+            [ -z "$bad" ] || { printf '::error::Unexpected GitHub org in %s:\n%s\n' "$bin" "$bad"; exit 1; }
+            if grep -En '(/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|@gmail\.com|@users\.noreply\.github\.com|GNU MP|__gmpn_)' "$tmp/${target}.strings"; then
+              echo "::error::Forbidden string leaked into $bin"; exit 1
+            fi
+
+            stage="$tmp/stage-${target}"
+            mkdir -p "$stage/bin"
+            install -m 0755 -- "$bin" "$stage/bin/up"
+            install -m 0644 -- LICENSE NOTICE "$stage/"
+            tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$stage" -I "zstd -T2 -19" -cf "dist/up-${REL_TAG}-${target}.tar.zst" .
+            zstd -tq -- "dist/up-${REL_TAG}-${target}.tar.zst"
+          done
+
+          (cd dist && LC_ALL=C sha256sum "up-${REL_TAG}-${targets[0]}.tar.zst" "up-${REL_TAG}-${targets[1]}.tar.zst" > SHA256SUMS && sha256sum -c --strict SHA256SUMS)
+      - name: Attest build provenance
+        if: steps.meta.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/up-*.tar.zst
+            dist/SHA256SUMS
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}", REL_TAG: "${{ steps.meta.outputs.tag }}" }
+        run: |
+          set -euo pipefail
+          notes="$(mktemp)"; trap 'rm -f "$notes"' EXIT
+          cat <<'EOF' > "$notes"
+          Pure Apache-2.0 static musl `up` CLI binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) and LF-only `SHA256SUMS`.
+          Zero LGPL binaries are included in this release (`UpLeanCheck` builds from Apache-2.0 source against the user's Lean 4 toolchain).
+
+          ### Mandatory Scope & Safety Disclosures
+          - `PRODUCTION = NO-GO`
+          - `SILICON_QUALIFICATION = NO-GO`
+          - `ASIL-B = NO-GO`
+          - `QEMU_EMULATED_ONLY`
+          - `PRODUCT_QUALIFICATION_PASS = false`
+          EOF
+          gh release create "$REL_TAG" dist/up-"$REL_TAG"-*.tar.zst dist/SHA256SUMS --verify-tag --title "up-verify-harness ${REL_TAG}" --notes-file "$notes"
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        env: { REL_TAG: "${{ steps.meta.outputs.tag }}" }
+        run: printf '### release (%s)\n> %s\n' "${REL_TAG:-unknown}" "$UP_DISCLOSURES" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Verify Harness
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions: { contents: read }
+concurrency:
+  group: "verify-harness-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UP_DISCLOSURES: "PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO · QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false"
+
+jobs:
+  rust-and-scripts:
+    name: up-cli (+1.88.0 & +1.100.1), hygiene, shellcheck, taplo, self-verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ci-setup
+        with:
+          lane: harness
+          harness-dir: "."
+          repo-dir: ""
+          build-up: "false"
+          harness-repo: "${{ github.repository }}"
+          release-tag: "v2.0.0"
+      - name: Check hygiene, scripts, TOML, up-cli build, leak gate, and self-verify
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for d in "PRODUCTION = NO-GO" "SILICON_QUALIFICATION = NO-GO" "ASIL-B = NO-GO" \
+            "QEMU_EMULATED_ONLY" "PRODUCT_QUALIFICATION_PASS = false"; do
+            grep -Fq -- "$d" THREAT_MODEL.md || { echo "::error file=THREAT_MODEL.md::Missing disclosure: $d"; exit 1; }
+          done
+          py_hits="$(find . \( -name .git -o -name target -o -name .lake \) -prune -o -type f \
+            \( -name '*.py' -o -name 'pyproject.toml' -o -name 'requirements*.txt' \) -print)"
+          [ -z "$py_hits" ] || { printf '::error::Banned Python files:\n%s\n' "$py_hits"; exit 1; }
+          if grep -Eq '^[[:space:]]*supportInterpreter[[:space:]]*=[[:space:]]*true' UpLeanCheck/lakefile.toml; then
+            echo "::error file=UpLeanCheck/lakefile.toml::supportInterpreter = true is forbidden"; exit 1
+          fi
+
+          shellcheck -S style scripts/* git-hooks/*
+          taplo check config/*.toml .mise.toml REUSE.toml
+
+          cargo +1.88.0 check --manifest-path up-cli/Cargo.toml --locked --all-targets
+          cargo +1.100.1 fetch --locked --manifest-path up-cli/Cargo.toml
+          RUSTFLAGS="--remap-path-prefix=${HOME}=/build-home --remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/build-cargo --remap-path-prefix=${PWD}=/build-src" \
+            cargo +1.100.1 build --release --locked --manifest-path up-cli/Cargo.toml
+          up-cli/target/release/up --help >/dev/null
+
+          s="$(mktemp)"; trap 'rm -f "$s"' EXIT
+          strings up-cli/target/release/up > "$s"
+          bad="$(grep -oE 'github\.com[/:][A-Za-z0-9._-]+' "$s" \
+            | grep -Ev '^github\.com[/:](eclipse-uprotocol|eclipse-score|example-org|rust-lang|rust-lang-nursery|rustsec|leanprover|jdx|clap-rs|serde-rs|tokio-rs|dtolnay|BurntSushi)$' \
+            | sort -u || true)"
+          [ -z "$bad" ] || { printf '::error::Unexpected GitHub org in up:\n%s\n' "$bad"; exit 1; }
+          if grep -En '(/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|@gmail\.com|@users\.noreply\.github\.com)' "$s"; then
+            echo "::error::Personal path or email leaked into up"; exit 1
+          fi
+
+          ./up-cli/target/release/up verify --repo .
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: printf '### verify-harness (rust-and-scripts)\n> %s\n' "$UP_DISCLOSURES" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+  lean-tools:
+    name: UpLeanCheck source build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ci-setup
+        with:
+          lane: lean
+          harness-dir: "."
+          repo-dir: ""
+          install-mise: "false"
+          build-up: "false"
+          require-nanoda: "false"
+          harness-repo: "${{ github.repository }}"
+          release-tag: "v2.0.0"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: UpLeanCheck/.lake/build
+          key: "harness-ulc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('UpLeanCheck/lean-toolchain', 'UpLeanCheck/lakefile.toml', 'UpLeanCheck/lake-manifest.json', 'UpLeanCheck/UpLeanCheck/**/*.lean') }}"
+          restore-keys: "harness-ulc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('UpLeanCheck/lean-toolchain') }}-"
+      - name: Build and test UpLeanCheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd UpLeanCheck && lake --no-cache build up-lean-check)
+          ulc_bin="${PWD}/UpLeanCheck/.lake/build/bin/up-lean-check"
+          "$ulc_bin" --version
+          UP_LEAN_CHECK="$ulc_bin" ./UpLeanCheck/tests/run_negative_controls.sh "$ulc_bin"
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: printf '### verify-harness (lean-tools)\n> %s\n' "$UP_DISCLOSURES" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
