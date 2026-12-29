@@ -1,0 +1,1593 @@
+// SPDX-License-Identifier: Apache-2.0
+#![forbid(unsafe_code)]
+
+//! Delta-only git hooks (`commit-msg`, `pre-commit`, `pre-push`) with optional declarative policy.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::{borrow::Cow, env, ffi::OsString, fs, sync::LazyLock, time::Instant};
+
+use regex::Regex;
+use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
+use serde::Deserialize;
+
+use crate::cli::{GitHookArgs, GitHookCommand};
+use crate::common::{CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path};
+
+const MAX_SUBJECT_CHARS: usize = 72;
+const DEFAULT_MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
+const DEFAULT_PUSH_HOST: &str = "github.com";
+const STDIN_CHUNK_OIDS: usize = 200;
+const DIFF_FLAGS: &str = "--no-ext-diff --no-textconv --no-color";
+
+type Blobs = Vec<(String, String)>;
+type Patterns = Vec<(String, BytesRegex)>;
+type Remote<'a> = (Option<&'a str>, Vec<&'a str>, Option<&'a str>, bool);
+type RepoCtx = (PathBuf, Option<String>, BTreeSet<String>);
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GitGuardConfig {
+    required_dco: Option<String>,
+    forbidden_trailers: Vec<String>,
+    allowed_push_orgs: Vec<String>,
+    forbidden_push_orgs: Vec<String>,
+    allowed_push_hosts: Vec<String>,
+    readonly_repos: Vec<String>,
+    protected_paths: Vec<String>,
+    private_repos: Vec<String>,
+    forbidden_patterns: Vec<String>,
+    max_blob_bytes: Option<u64>,
+}
+
+struct Guard {
+    repo: PathBuf,
+    required_dco: Option<String>,
+    forbidden_trailers: Vec<(String, String)>,
+    allowed_orgs: BTreeSet<String>,
+    forbid_orgs: BTreeSet<String>,
+    allowed_hosts: BTreeSet<String>,
+    readonly_repos: BTreeSet<String>,
+    protected_paths: Vec<String>,
+    private_repos: BTreeSet<String>,
+    cfg_forbidden: Patterns,
+    deny_forbidden: Patterns,
+    max_blob: u64,
+}
+
+/// Dispatch `up git-hook <commit-msg|pre-commit|pre-push>`.
+pub fn run(args: &GitHookArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
+    let started = Instant::now();
+    let cfg = (args.config.as_deref(), args.require_config);
+    let deny = args.deny_file.as_deref();
+    let g = Guard::load(ctx.repo.clone(), cfg, deny, |k| env::var_os(k))?;
+    let (id, errs) = match &args.command {
+        GitHookCommand::CommitMsg { no_strip, file } => {
+            ("commit-msg", g.commit_msg(file, !*no_strip)?)
+        }
+        GitHookCommand::PreCommit => ("pre-commit", g.pre_commit()?),
+        GitHookCommand::PrePush { remote, url } => {
+            let mut stdin = String::new();
+            if !io::stdin().is_terminal() {
+                io::stdin().read_to_string(&mut stdin)?;
+            }
+            ("pre-push", g.pre_push(remote, url, &stdin)?)
+        }
+    };
+    let dt = started.elapsed();
+    let ms = u64::try_from(dt.as_millis()).unwrap_or(u64::MAX);
+    let chk = match errs.len() {
+        0 => CheckResult::pass(id, ms, format!("{id} clean")),
+        n => CheckResult::fail(id, ms, format!("{n} violation(s)")),
+    };
+    let out = RunOutcome::from_checks_no_git("git-hook", &ctx.repo, vec![chk], errs, dt);
+    Ok(out)
+}
+
+impl Guard {
+    fn load(
+        repo: PathBuf,
+        (cli_cfg, cli_req): (Option<&Path>, bool),
+        deny: Option<&Path>,
+        env_get: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, CliError> {
+        let env_s = |k: &str| env_get(k)?.into_string().ok().and_then(|s| trim_opt(&s));
+        let is_on = |k: &str| env_s(k).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let req = cli_req || is_on("UP_GIT_GUARD_REQUIRED") || is_on("UP_REQUIRE_GUARD_CONFIG");
+        let explicit = cli_cfg.map(Path::to_path_buf);
+        let explicit = explicit.or_else(|| env_path(&env_get, "UP_GIT_GUARD_CONFIG"));
+        let xdg = || env_path(&env_get, "XDG_CONFIG_HOME").map(|d| d.join("up/git-guard.toml"));
+        let home = || env_path(&env_get, "HOME").map(|h| h.join(".config/up/git-guard.toml"));
+        let cfg_p = explicit.clone().or_else(xdg).or_else(home);
+        let (rc, gc) = ("GUARD_CONFIG_REQUIRED", "GIT_GUARD_CONFIG");
+        let code = if req { rc } else { gc };
+        let ce = |c: &str, m: String| match cfg_p.as_deref() {
+            Some(p) => CliError::config(c, m).at(p.display().to_string()),
+            None => CliError::config(c, m),
+        };
+        let mut cfg = GitGuardConfig::default();
+        if let Some(p) = cfg_p.as_deref() {
+            match fs::symlink_metadata(p) {
+                Err(e) if !req && explicit.is_none() && e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ce(code, format!("cannot access git-guard.toml: {e}"))),
+                Ok(_) if !p.is_file() => return Err(ce(code, "not a regular file".into())),
+                Ok(_) => {
+                    let raw = fs::read_to_string(p).map_err(|e| ce(code, format!("read: {e}")))?;
+                    cfg = toml::from_str(&raw).map_err(|e| ce(gc, format!("TOML: {e}")))?;
+                }
+            }
+        } else if req {
+            return Err(CliError::config(code, "guard config required"));
+        }
+        if cfg.max_blob_bytes == Some(0) {
+            return Err(ce(gc, "max_blob_bytes must be > 0".into()));
+        }
+        let dco = |r: String| trim_opt(r.trim().strip_prefix("Signed-off-by:").unwrap_or(&r));
+        let raw_dco = env_s("UP_DCO_SIGNER").or(cfg.required_dco).and_then(dco);
+        let split_csv = |s: String| s.split(',').map(str::to_string).collect();
+        let allow_raw = env_s("UP_ALLOW_ORG").map_or(cfg.allowed_push_orgs, split_csv);
+        let (allowed_orgs, forbid_orgs) =
+            (lower_set(allow_raw), lower_set(cfg.forbidden_push_orgs));
+        let (readonly_repos, private_repos) =
+            (lower_set(cfg.readonly_repos), lower_set(cfg.private_repos));
+        let hosts = if cfg.allowed_push_hosts.is_empty() {
+            vec![DEFAULT_PUSH_HOST.into()]
+        } else {
+            cfg.allowed_push_hosts
+        };
+        let allowed_hosts = lower_set(hosts);
+        if allowed_hosts.is_empty() {
+            return Err(ce(gc, "allowed_push_hosts empty".into()));
+        }
+        if !private_repos.is_empty() {
+            if allowed_orgs.difference(&forbid_orgs).next().is_none() {
+                return Err(ce(gc, "private_repos needs allowed_push_orgs".into()));
+            }
+            if let Some(ov) = private_repos.intersection(&readonly_repos).next() {
+                return Err(ce(gc, format!("private/readonly overlap `{ov}`")));
+            }
+        }
+        let mut forbidden_trailers = Vec::new();
+        for raw in cfg.forbidden_trailers {
+            if let Some(l) = trim_opt(&raw) {
+                let k = l.trim_end_matches(':').trim_end().to_ascii_lowercase();
+                if k.is_empty() {
+                    return Err(ce(gc, format!("invalid forbidden_trailers `{l}`")));
+                }
+                forbidden_trailers.push((l, k));
+            }
+        }
+        let cfg_forbidden = compile_patterns(cfg.forbidden_patterns)?;
+        let deny_txt = match deny {
+            Some(p) => fs::read_to_string(p)
+                .map_err(|e| CliError::io("deny file", e).at(p.display().to_string()))?,
+            None => String::new(),
+        };
+        let deny_ls = deny_txt
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'));
+        let deny_forbidden = compile_patterns(deny_ls.map(str::to_string))?;
+        let norm_p = |s: String| trim_opt(&s).map(|t| t.replace('\\', "/").to_ascii_lowercase());
+        Ok(Self {
+            repo,
+            required_dco: raw_dco.map(|s| format!("Signed-off-by: {s}")),
+            forbidden_trailers,
+            allowed_orgs,
+            forbid_orgs,
+            allowed_hosts,
+            readonly_repos,
+            protected_paths: cfg.protected_paths.into_iter().filter_map(norm_p).collect(),
+            private_repos,
+            cfg_forbidden,
+            deny_forbidden,
+            max_blob: cfg.max_blob_bytes.unwrap_or(DEFAULT_MAX_BLOB_BYTES),
+        })
+    }
+
+    fn commit_msg(&self, file: &Path, strip: bool) -> Result<Vec<Failure>, CliError> {
+        let joined = self.repo.join(file);
+        let path = if joined.exists() { &joined } else { file };
+        let (mut errs, loc) = (Vec::new(), path.display().to_string());
+        let raw = fs::read_to_string(path).map_err(|e| CliError::io("msg", e).at(loc.clone()))?;
+        let ex = self.check_repo_guards(&mut errs).1.is_some();
+        let hint = if strip {
+            "git commit -s"
+        } else {
+            "git rebase --signoff <base>"
+        };
+        self.validate_msg(&raw, (strip, ex), hint, &loc, &mut errs);
+        Ok(errs)
+    }
+
+    fn validate_msg(
+        &self,
+        raw: &str,
+        (strip, ex): (bool, bool),
+        hint: &str,
+        loc: &str,
+        out: &mut Vec<Failure>,
+    ) {
+        let lines: Vec<&str> = raw
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .take_while(|l| !(strip && l.starts_with('#') && l.contains(">8") && l.contains("---")))
+            .filter(|l| !(strip && l.starts_with('#')) && !l.trim().is_empty())
+            .collect();
+        let Some(&subj) = lines.first() else {
+            out.push(
+                err("COMMIT_SUBJECT_INVALID", "empty message", loc)
+                    .with_next("use `type(scope): imperative summary <= 72 chars`"),
+            );
+            return;
+        };
+        let len = subj.chars().count();
+        if len > MAX_SUBJECT_CHARS {
+            let m = format!("subject {len} > {MAX_SUBJECT_CHARS}c");
+            out.push(
+                err("COMMIT_SUBJECT_INVALID", m, loc)
+                    .with_next("shorten subject to `type(scope): imperative summary <= 72 chars`"),
+            );
+        } else if !COMMIT_RE.subject.is_match(subj) {
+            out.push(
+                err("COMMIT_SUBJECT_INVALID", "not Conventional", loc)
+                    .with_next("use `type(scope): imperative summary <= 72 chars`"),
+            );
+        }
+        let (mut has_dco, mut matched_dco, mut trailers) = (false, false, BTreeSet::new());
+        let exp = self.required_dco.as_deref();
+        for &line in &lines {
+            let t = line.trim();
+            if let Some((hdr, _)) = t.split_once(':') {
+                let k = hdr.trim_end();
+                for (l, key) in &self.forbidden_trailers {
+                    if k.eq_ignore_ascii_case(key) {
+                        trailers.insert(l.as_str());
+                    }
+                }
+            }
+            let is_dco = COMMIT_RE.dco.is_match(t);
+            let ok_dco = exp.map_or(is_dco, |e| t == e);
+            (has_dco, matched_dco) = (has_dco || is_dco || ok_dco, matched_dco || ok_dco);
+            let fl = (!ok_dco && !ex, !ok_dco);
+            self.scan_content(line.as_bytes(), fl, || loc.to_string(), out);
+        }
+        for tr in trailers {
+            let m = format!("forbidden trailer `{tr}`");
+            let next = if strip {
+                format!("remove `{tr}` from the commit message and retry `git commit`")
+            } else {
+                format!("remove `{tr}` from outgoing commits with `git rebase -i <base>`")
+            };
+            out.push(err("COMMIT_FORBIDDEN_TRAILER", m, loc).with_next(next));
+        }
+        if !has_dco {
+            out.push(err("COMMIT_MISSING_DCO", "missing DCO", loc).with_next(hint));
+        } else if !matched_dco && let Some(e) = exp {
+            let next = if strip {
+                format!("sign the commit with `{e}` (check `git config user.name` / `user.email`)")
+            } else {
+                format!(
+                    "rewrite outgoing commits with `{e}` (`git rebase --signoff <base>` after checking `git config user.name` / `user.email`)"
+                )
+            };
+            out.push(err("COMMIT_DCO_MISMATCH", format!("DCO != `{e}`"), loc).with_next(next));
+        }
+    }
+
+    fn pre_commit(&self) -> Result<Vec<Failure>, CliError> {
+        let mut errs = Vec::new();
+        let (top, strict_priv, _) = self.check_repo_guards(&mut errs);
+        let diff_c = format!("diff --cached --raw -p --no-abbrev -U0 {DIFF_FLAGS}");
+        let diff = self.git(&diff_c, None)?;
+        let blobs = self.scan_diff(&diff, Some(&top), strict_priv.is_some(), &mut errs);
+        self.check_blob_sizes(&blobs, &mut errs)?;
+        Ok(errs)
+    }
+
+    fn pre_push(&self, _remote: &str, url: &str, stdin: &str) -> Result<Vec<Failure>, CliError> {
+        let mut errs = Vec::new();
+        let (_, strict_priv, broad_priv) = self.check_repo_guards(&mut errs);
+        if let Some(m) = self.protected_match(url) {
+            errs.push(
+                err("PROTECTED_PATH_FORBIDDEN", format!("url `{m}`"), url).with_next(
+                    "push to an unprotected fork remote instead (check `git remote -v`)",
+                ),
+            );
+        }
+        let parsed = parse_remote_url(url);
+        let (host, orgs, repo, local) = (parsed.0, &parsed.1, parsed.2, parsed.3);
+        let fork_hint = || {
+            if self.allowed_orgs.is_empty() {
+                "push to your fork remote instead (check `git remote -v`)".to_string()
+            } else {
+                let allowed: Vec<&str> = self.allowed_orgs.iter().map(String::as_str).collect();
+                format!(
+                    "push to an allowed fork remote ({}) instead (check `git remote -v`)",
+                    allowed.join(", ")
+                )
+            }
+        };
+        let mut blocked = false;
+        if !local {
+            for org in orgs {
+                if self.forbid_orgs.contains(&org.to_ascii_lowercase()) {
+                    blocked = true;
+                    errs.push(
+                        err("FORBIDDEN_PUSH_TARGET", format!("org `{org}`"), url)
+                            .with_next(fork_hint()),
+                    );
+                }
+            }
+        }
+        if let Some(n) = repo.filter(|n| self.readonly_repos.contains(&n.to_ascii_lowercase())) {
+            let m = format!("read-only `{n}`");
+            errs.push(
+                err("READONLY_REPO_FORBIDDEN", m, url).with_next(format!(
+                    "do not push to read-only repo `{n}`; revert changes or push to an active fork repository"
+                )),
+            );
+        }
+        let need_allow = !self.allowed_orgs.is_empty() && !blocked && !local;
+        if need_allow && !self.allowed_remote(&parsed) {
+            let h_ok = host.is_some_and(|h| self.allowed_hosts.contains(&h.to_ascii_lowercase()));
+            let (msg, next) = if !h_ok {
+                let hosts: Vec<&str> = self.allowed_hosts.iter().map(String::as_str).collect();
+                (
+                    host.map_or_else(
+                        || "invalid remote url".into(),
+                        |h| format!("host `{h}` not allowed"),
+                    ),
+                    format!(
+                        "push to an allowed host ({}) instead (check `git remote -v`)",
+                        hosts.join(", ")
+                    ),
+                )
+            } else if orgs.len() != 1 || repo.is_none() {
+                (
+                    "remote path must be <org>/<repo>".into(),
+                    format!("use a `<org>/<repo>` remote URL and {}", fork_hint()),
+                )
+            } else {
+                (
+                    format!("org `{}` not in allowed_push_orgs", orgs[0]),
+                    fork_hint(),
+                )
+            };
+            errs.push(err("FORBIDDEN_PUSH_TARGET", msg, url).with_next(next));
+        }
+        let target_priv = self.private_remote(&parsed);
+        if !broad_priv.is_empty()
+            && (broad_priv.len() != 1 || broad_priv.first() != target_priv.as_ref())
+        {
+            let want: Vec<&str> = broad_priv.iter().map(String::as_str).collect();
+            let joined = want.join(", ");
+            let m = format!("private repo `{joined}` cannot push to target");
+            let next = format!(
+                "push private repo `{joined}` only to its configured private remote (check `git remote -v`)"
+            );
+            errs.push(err("PRIVATE_REPO_PUSH_MISMATCH", m, url).with_next(next));
+        }
+        let ex = strict_priv.is_some() && strict_priv == target_priv;
+
+        let mut commits = BTreeSet::new();
+        for line in stdin.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let [lr, lo, rr, ro, ..] = f.as_slice() else {
+                continue;
+            };
+            let pm = self.protected_match(rr);
+            if let Some(m) = pm.or_else(|| self.protected_match(lr)) {
+                errs.push(
+                    err("PROTECTED_PATH_FORBIDDEN", format!("ref `{m}`"), rr)
+                        .with_next("push to an unprotected branch or tag ref instead"),
+                );
+            }
+            if is_zero_oid(lo) {
+                continue;
+            }
+            let rng = format!("rev-list {ro}..{lo}");
+            let hit = (!is_zero_oid(ro)).then(|| self.git_str(&rng, None).ok());
+            let fb = || self.git_str(&format!("rev-list {lo} --not --remotes"), None);
+            let revs = hit.flatten().map_or_else(fb, Ok)?;
+            commits.extend(revs.lines().filter(|s| !s.is_empty()).map(str::to_string));
+        }
+
+        let oids: Vec<String> = commits.into_iter().collect();
+        let log = "log --no-walk=unsorted --stdin --no-show-signature -z --format=tformat:%H%x00%B";
+        let dt = "diff-tree --stdin -r -m --first-parent --raw -p --no-abbrev --root -U0";
+        let diff_c = format!("{dt} {DIFF_FLAGS}");
+        for chunk in oids.chunks(STDIN_CHUNK_OIDS) {
+            let sin: String = chunk.iter().flat_map(|s| [s.as_str(), "\n"]).collect();
+            let raw_msgs = self.git(log, Some(sin.as_bytes()))?;
+            let mut parts = raw_msgs.split(|&b| b == 0);
+            while let (Some(sb), Some(bb)) = (parts.next(), parts.next()) {
+                let s = std::str::from_utf8(sb).unwrap_or("").trim();
+                if !s.is_empty() {
+                    let body = String::from_utf8_lossy(bb);
+                    let short = s.get(..12).unwrap_or(s);
+                    let h = "git rebase --signoff <base>";
+                    self.validate_msg(&body, (false, ex), h, short, &mut errs);
+                }
+            }
+            let diff = self.git(&diff_c, Some(sin.as_bytes()))?;
+            let blobs = self.scan_diff(&diff, None, ex, &mut errs);
+            self.check_blob_sizes(&blobs, &mut errs)?;
+        }
+        Ok(errs)
+    }
+
+    fn check_blob_sizes(&self, blobs: &Blobs, errs: &mut Vec<Failure>) -> Result<(), CliError> {
+        let cat = "cat-file --batch-check=%(objectsize) --buffer";
+        for chunk in blobs.chunks(STDIN_CHUNK_OIDS) {
+            let sin: String = chunk.iter().flat_map(|(o, _)| [o.as_str(), "\n"]).collect();
+            let out = self.git_str(cat, Some(sin.as_bytes()))?;
+            for ((_, path), line) in chunk.iter().zip(out.lines()) {
+                let s = line.trim();
+                if s.parse::<u64>().is_ok_and(|sz| sz > self.max_blob) {
+                    let m = format!("blob {s} B > {}", self.max_blob);
+                    let next = format!(
+                        "remove or shrink `{path}` to <= {} bytes (unstage with `git reset HEAD -- <file>` or rewrite outgoing history)",
+                        self.max_blob
+                    );
+                    errs.push(err("BLOB_TOO_LARGE", m, path).with_next(next));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_repo_guards(&self, errs: &mut Vec<Failure>) -> RepoCtx {
+        let rev_c = "rev-parse --show-toplevel --git-common-dir --git-dir";
+        let rev = self.git_str(rev_c, None).unwrap_or_default();
+        let mut ls = rev.lines().map(str::trim).filter(|s| !s.is_empty());
+        let top = ls.next().map_or_else(|| self.repo.clone(), PathBuf::from);
+        let mut paths = vec![self.repo.clone(), canonical_or(&top)];
+        if let Some(cd) = ls.next().map(|s| canonical_or(&self.repo.join(s))) {
+            if cd.ends_with(".git") {
+                paths.extend(cd.parent().map(Path::to_path_buf));
+            }
+            paths.push(cd);
+        }
+        let head_p = ls.next().map(|d| self.repo.join(d).join("HEAD"));
+        let head = head_p.and_then(|p| fs::read_to_string(p).ok());
+        let head_ref = head.as_deref().and_then(|s| s.trim().strip_prefix("ref:"));
+
+        let cfg_cmd = r"config --get-regexp ^remote\..*\.(url|pushurl)$";
+        let cfg = self.git_str(cfg_cmd, None).unwrap_or_default();
+        let mut remotes: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
+        for line in cfg.lines() {
+            let (k, v) = line.split_once(' ').unwrap_or((line, ""));
+            let (v, Some(rest)) = (v.trim(), k.strip_prefix("remote.")) else {
+                continue;
+            };
+            if let Some(n) = rest.strip_suffix(".url")
+                && !v.is_empty()
+            {
+                remotes.entry(n).or_default().0.push(v);
+            } else if let Some(n) = rest.strip_suffix(".pushurl") {
+                remotes.entry(n).or_default().1.push(v);
+            }
+        }
+        let has_forb = |u: &&str| {
+            let (_, os, _, l) = parse_remote_url(u);
+            !l && os
+                .iter()
+                .any(|o| self.forbid_orgs.contains(&o.to_ascii_lowercase()))
+        };
+        if !self.forbid_orgs.is_empty() {
+            for (name, (urls, push)) in &remotes {
+                if urls.iter().chain(push).any(has_forb) && push.as_slice() != ["DISABLED"] {
+                    let key = format!("remote.{name}.pushurl");
+                    let next = if push.len() > 1 {
+                        format!("git config --replace-all {key} DISABLED")
+                    } else {
+                        format!("git remote set-url --push {name} DISABLED")
+                    };
+                    let m = format!("remote `{name}` targets forbidden org (pushurl != DISABLED)");
+                    errs.push(err("FORBIDDEN_REMOTE_PUSH_ENABLED", m, &key).with_next(next));
+                }
+            }
+        }
+
+        let origins: Vec<&str> = match remotes.get("origin") {
+            Some((u, p)) => u.iter().chain(p).copied().collect(),
+            None => Vec::new(),
+        };
+        let loc = top.display().to_string();
+        let mut prot = head_ref.and_then(|h| self.protected_match(h.trim()));
+        let (mut ro, mut broad_priv) = (None::<String>, BTreeSet::new());
+        let mut mark = |n: &str| {
+            let nl = n.to_ascii_lowercase();
+            if ro.is_none() && self.readonly_repos.contains(&nl) {
+                ro = Some(n.to_string());
+            }
+            if self.private_repos.contains(&nl) {
+                broad_priv.insert(nl);
+            }
+        };
+        for u in &origins {
+            prot = prot.or_else(|| self.protected_match(u));
+            if let Some(n) = parse_remote_url(u).2 {
+                mark(n);
+            }
+        }
+        for p in &paths {
+            prot = prot.or_else(|| self.protected_match(&p.to_string_lossy()));
+            if let Some(n) = p.file_name().and_then(|f| f.to_str()) {
+                mark(n.strip_suffix(".git").unwrap_or(n));
+            }
+        }
+        if let Some(m) = prot {
+            errs.push(
+                err("PROTECTED_PATH_FORBIDDEN", format!("`{m}`"), &loc).with_next(
+                    "revert changes in this protected checkout/branch (`git checkout -- .`) and work in an active checkout instead",
+                ),
+            );
+        }
+        if let Some(n) = ro {
+            let m = format!("read-only `{n}`");
+            let next = format!(
+                "revert edits in read-only repo `{n}` (`git checkout -- .` / `git reset`) and make changes in an active repo instead"
+            );
+            errs.push(err("READONLY_REPO_FORBIDDEN", m, &loc).with_next(next));
+        }
+        let strict_priv = (!self.private_repos.is_empty() && !origins.is_empty()).then(|| {
+            let mut it = origins
+                .iter()
+                .map(|u| self.private_remote(&parse_remote_url(u)));
+            it.next()
+                .flatten()
+                .filter(|r| it.all(|m| m.as_ref() == Some(r)))
+        });
+        (top, strict_priv.flatten(), broad_priv)
+    }
+
+    fn allowed_remote(&self, (host, orgs, repo, local): &Remote<'_>) -> bool {
+        let host_ok = host.is_some_and(|h| self.allowed_hosts.contains(&h.to_ascii_lowercase()));
+        let org_ok = || {
+            let o = orgs[0].to_ascii_lowercase();
+            self.allowed_orgs.contains(&o) && !self.forbid_orgs.contains(&o)
+        };
+        !*local && host_ok && orgs.len() == 1 && repo.is_some() && org_ok()
+    }
+
+    fn private_remote(&self, r: &Remote<'_>) -> Option<String> {
+        let ok = !self.private_repos.is_empty() && self.allowed_remote(r);
+        let name = ok.then_some(r.2?)?.to_ascii_lowercase();
+        self.private_repos.contains(&name).then_some(name)
+    }
+
+    fn active_pats(
+        &self,
+        cfg_on: bool,
+        deny_on: bool,
+    ) -> impl Iterator<Item = &(String, BytesRegex)> {
+        let cs = if cfg_on { &self.cfg_forbidden[..] } else { &[] };
+        let ds = if deny_on {
+            &self.deny_forbidden[..]
+        } else {
+            &[]
+        };
+        cs.iter().chain(ds)
+    }
+
+    fn protected_match(&self, value: &str) -> Option<&str> {
+        let norm = value.replace('\\', "/").to_ascii_lowercase();
+        self.protected_paths
+            .iter()
+            .find_map(|m| norm.contains(m).then_some(m.as_str()))
+    }
+
+    fn scan_diff(&self, d: &[u8], top: Option<&Path>, ex: bool, out: &mut Vec<Failure>) -> Blobs {
+        let (mut commit, mut file, mut blobs) = (None::<&str>, Cow::Borrowed(""), Vec::new());
+        let (mut line_no, mut in_patch, mut in_hunk) = (1usize, false, false);
+        for raw in d.split(|&b| b == b'\n') {
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if let Some(oid) = parse_commit_oid(line) {
+                commit = Some(oid.get(..12).unwrap_or(oid));
+                (line_no, in_patch, in_hunk, file) = (1, false, false, Cow::Borrowed(""));
+            } else if line.starts_with(b"diff --git ") {
+                (line_no, in_patch, in_hunk, file) = (1, true, false, Cow::Borrowed(""));
+            } else if !in_patch && let Some((mode, oid, p)) = parse_raw_entry(line) {
+                let dst = String::from_utf8_lossy(p);
+                let loc = commit.map_or_else(|| dst.to_string(), |s| format!("{s}:{dst}"));
+                if let Some(m) = self.protected_match(&dst) {
+                    let next = format!(
+                        "revert or unstage protected path `{dst}` (`git reset HEAD -- \"{dst}\"` or rewrite outgoing history)"
+                    );
+                    out.push(
+                        err("PROTECTED_PATH_FORBIDDEN", format!("path `{m}`"), &loc)
+                            .with_next(next),
+                    );
+                }
+                for (pat, re) in self.active_pats(!ex, true) {
+                    if re.is_match(dst.as_bytes()) {
+                        let next = format!(
+                            "rename or remove file matching `{pat}` (or check `forbidden_patterns` in git-guard.toml)"
+                        );
+                        out.push(
+                            err("FORBIDDEN_PATTERN_LEAK", format!("file `{pat}`"), &loc)
+                                .with_next(next),
+                        );
+                    }
+                }
+                if let Some(top) = top
+                    && mode == "120000"
+                    && fs::metadata(top.join(&*dst)).is_err()
+                {
+                    let next = format!(
+                        "point symlink `{dst}` to an existing target or remove it (`git rm --cached \"{dst}\"`)"
+                    );
+                    out.push(err("DANGLING_SYMLINK", "dangling symlink", &dst).with_next(next));
+                }
+                if mode != "160000" && !is_zero_oid(oid) {
+                    blobs.push((oid.to_string(), loc));
+                }
+            } else if !in_hunk && let Some(rest) = line.strip_prefix(b"+++ ") {
+                let t = rest.strip_suffix(b"\t").unwrap_or(rest);
+                file = Cow::Borrowed("");
+                if t != b"/dev/null" {
+                    file = String::from_utf8_lossy(t.strip_prefix(b"b/").unwrap_or(t));
+                }
+            } else if let Some(start) = parse_hunk_start(line) {
+                (line_no, in_hunk) = (start, true);
+            } else if in_hunk {
+                if let Some(added) = line.strip_prefix(b"+") {
+                    let loc = || match (commit, &*file) {
+                        (Some(s), "") => format!("{s}:{line_no}"),
+                        (Some(s), f) => format!("{s}:{f}:{line_no}"),
+                        (None, "") => line_no.to_string(),
+                        (None, f) => format!("{f}:{line_no}"),
+                    };
+                    self.scan_content(added, (!ex, true), loc, out);
+                    line_no += 1;
+                } else if line.starts_with(b" ") {
+                    line_no += 1;
+                } else if !line.starts_with(b"-") && !line.starts_with(b"\\") {
+                    in_hunk = false;
+                }
+            }
+        }
+        blobs
+    }
+
+    fn scan_content(
+        &self,
+        b: &[u8],
+        (c, d): (bool, bool),
+        loc: impl Fn() -> String,
+        out: &mut Vec<Failure>,
+    ) {
+        let mut at = None;
+        let mut hit = |code: &str, m: String, next: String| {
+            out.push(err(code, m, at.get_or_insert_with(&loc)).with_next(next));
+        };
+        for (label, re) in &DIFF_RE.secrets {
+            if re.is_match(b) {
+                hit(
+                    "SECRET_LEAK",
+                    format!("{label} detected (redacted)"),
+                    "remove the secret from the diff/commit message, load it from env or secret storage, and rotate if exposed".into(),
+                );
+            }
+        }
+        if DIFF_RE.home_path.is_match(b) {
+            hit(
+                "HOME_PATH_LEAK",
+                "local home path".into(),
+                "replace hardcoded local home directory paths with relative paths or environment variables (e.g. $HOME)".into(),
+            );
+        }
+        for (pat, re) in self.active_pats(c, d) {
+            if re.is_match(b) {
+                hit(
+                    "FORBIDDEN_PATTERN_LEAK",
+                    format!("matches `{pat}`"),
+                    format!(
+                        "remove matched token `{pat}` from the diff/commit message (or check `forbidden_patterns` in git-guard.toml)"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn git(&self, args: &str, sin: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
+        let mut cmd = Command::new("git");
+        let base = "--no-optional-locks -c core.quotepath=false -c diff.mnemonicPrefix=false -c diff.noprefix=false -C";
+        cmd.args(base.split(' ')).arg(&self.repo);
+        cmd.args(args.split(' ')).env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env_remove("MIMALLOC_PURGE_DELAY");
+        let out = if let Some(data) = sin {
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
+            let mut child = cmd.spawn()?;
+            let w = child.stdin.take().expect("stdin").write_all(data);
+            if let Err(e) = w
+                && e.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(e.into());
+            }
+            child.wait_with_output()?
+        } else {
+            cmd.output()?
+        };
+        if !out.status.success() {
+            let e = String::from_utf8_lossy(&out.stderr);
+            let m = format!("git rc={}: {}", out.status.code().unwrap_or(1), e.trim());
+            return Err(CliError::config("GIT_COMMAND_FAILED", m));
+        }
+        Ok(out.stdout)
+    }
+
+    fn git_str(&self, args: &str, sin: Option<&[u8]>) -> Result<String, CliError> {
+        Ok(String::from_utf8_lossy(&self.git(args, sin)?).into_owned())
+    }
+}
+
+fn trim_opt(s: &str) -> Option<String> {
+    (!s.trim().is_empty()).then(|| s.trim().to_string())
+}
+
+fn lower_set(xs: Vec<String>) -> BTreeSet<String> {
+    let f = |s: String| trim_opt(&s).map(|t| t.to_ascii_lowercase());
+    xs.into_iter().filter_map(f).collect()
+}
+
+fn compile_patterns(raw: impl IntoIterator<Item = String>) -> Result<Patterns, CliError> {
+    let mut out = Vec::new();
+    for pat in raw.into_iter().filter_map(|s| trim_opt(&s)) {
+        let res = BytesRegexBuilder::new(&pat).unicode(false).build();
+        let re =
+            res.map_err(|e| CliError::config("INVALID_DENY_REGEX", format!("`{pat}`: {e}")))?;
+        out.push((pat, re));
+    }
+    Ok(out)
+}
+
+fn err(code: &str, msg: impl Into<String>, loc: &str) -> Failure {
+    Failure::new(code, msg).at(loc)
+}
+
+fn is_zero_oid(oid: &str) -> bool {
+    !oid.is_empty() && oid.bytes().all(|b| b == b'0')
+}
+
+fn split_byte(s: &[u8], b: u8) -> Option<(&[u8], &[u8])> {
+    let i = s.iter().position(|&x| x == b)?;
+    Some((&s[..i], &s[i + 1..]))
+}
+
+fn parse_raw_entry(line: &[u8]) -> Option<(&str, &str, &[u8])> {
+    let (meta, rest) = split_byte(line.strip_prefix(b":")?, b'\t')?;
+    let mut it = std::str::from_utf8(meta).ok()?.split_whitespace();
+    let (_, mode, _, oid, st) = (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
+    let dst = match st {
+        "D" => return None,
+        s if s.starts_with(['R', 'C']) => split_byte(rest, b'\t')?.1,
+        _ => rest,
+    };
+    Some((mode, oid, dst))
+}
+
+fn parse_commit_oid(line: &[u8]) -> Option<&str> {
+    let (oid, tail) = split_byte(line, b' ').unwrap_or((line, b""));
+    let is_hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let hex = matches!(oid.len(), 40 | 64) && oid.iter().all(is_hex);
+    let ok = hex && (tail.is_empty() || tail.starts_with(b"(from "));
+    ok.then(|| std::str::from_utf8(oid).ok())?
+}
+
+fn parse_hunk_start(line: &[u8]) -> Option<usize> {
+    let r = line.strip_prefix(b"@@ ")?;
+    let end = r.windows(3).position(|w| w == b" @@")?;
+    let after = std::str::from_utf8(&r[..end]).ok()?.split_once(" +")?.1;
+    after.split([',', ' ']).next()?.parse().ok()
+}
+
+fn parse_host(auth: &str, port: bool) -> Option<&str> {
+    let hp = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    let bad = |b: u8| b.is_ascii_whitespace() || matches!(b, b'?' | b'#');
+    let dig = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if hp.is_empty() || hp.bytes().any(bad) {
+        return None;
+    }
+    let h = if let Some(rest) = hp.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        let t_ok = tail.is_empty() || (port && tail.strip_prefix(':').is_some_and(dig));
+        (!addr.is_empty() && t_ok).then_some(&hp[..=addr.len() + 1])?
+    } else if let Some((h, p)) = hp.rsplit_once(':') {
+        (port && dig(p)).then_some(h)?
+    } else {
+        hp
+    };
+    (!h.is_empty()).then_some(h)
+}
+
+fn parse_remote_url(raw: &str) -> Remote<'_> {
+    let t = raw.trim().trim_end_matches('/');
+    let schemes = ["http", "https", "ssh", "git", "ftp", "ftps"];
+    let net = |s: &str| schemes.iter().any(|x| s.eq_ignore_ascii_case(x));
+    let scp = |h: &str, r: &str| {
+        h.len() > 1 && !h.contains(['/', '\\']) && !r.is_empty() && !r.starts_with(':')
+    };
+    let (host, path, local) = match t.split_once("://") {
+        Some((s, r)) if s.eq_ignore_ascii_case("file") => (None, r, true),
+        Some((s, r)) if net(s) => {
+            let (a, p) = r.split_once('/').unwrap_or((r, ""));
+            (parse_host(a, true), p, false)
+        }
+        Some(_) => return (None, Vec::new(), None, false),
+        None if !t.starts_with(['/', '.']) && t.contains(':') => match t.split_once(':') {
+            Some((h, r)) if scp(h, r) => (parse_host(h, false), r, false),
+            _ if t.contains("::") => return (None, Vec::new(), None, false),
+            _ => (None, t, true),
+        },
+        None => (None, t, true),
+    };
+    let mut orgs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let dirty = path.contains(['?', '#']) || orgs.iter().any(|&s| s == "." || s == "..");
+    let pop = orgs.pop().map(|s| s.strip_suffix(".git").unwrap_or(s));
+    let repo = pop.filter(|s| !s.is_empty());
+    let host = (!dirty && repo.is_some()).then_some(host).flatten();
+    (host, orgs, repo, local)
+}
+
+struct CommitMatchers {
+    subject: Regex,
+    dco: Regex,
+}
+
+static COMMIT_RE: LazyLock<CommitMatchers> = LazyLock::new(|| {
+    let s = r"^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([A-Za-z0-9._/@-]+\))?!?: [^ \t\r\n]";
+    let d =
+        r"^Signed-off-by: [^ \t\r\n<>][^\r\n<>]* <[^ \t\r\n<>@]+@[^ \t\r\n<>@]+\.[^ \t\r\n<>@]+>$";
+    let (subject, dco) = (Regex::new(s).expect("re"), Regex::new(d).expect("re"));
+    CommitMatchers { subject, dco }
+});
+
+struct DiffMatchers {
+    home_path: BytesRegex,
+    secrets: [(&'static str, BytesRegex); 6],
+}
+
+static DIFF_RE: LazyLock<DiffMatchers> = LazyLock::new(|| {
+    let b = |p| {
+        let mut r = BytesRegexBuilder::new(p);
+        r.unicode(false).build().expect("re")
+    };
+    let sk = r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b";
+    DiffMatchers {
+        home_path: b(r"(?:^|[^A-Za-z0-9_])/(?:home|Users)/[A-Za-z0-9._-]+"),
+        secrets: [
+            ("AWS key", r"\bAKIA[0-9A-Z]{16}\b"),
+            ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+            ("GitHub PAT", r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+            ("PEM key", r"-----BEGIN (?:[A-Z0-9 -]+ )?PRIVATE KEY-----"),
+            ("Slack token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+            ("sk- key", sk),
+        ]
+        .map(|(l, p)| (l, b(p))),
+    }
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_git(dir: &Path, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        for kv in [
+            "user.name=Jane Dev",
+            "user.email=jane@example.org",
+            "commit.gpgsign=false",
+        ] {
+            cmd.args(["-c", kv]);
+        }
+        cmd.arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        let out = cmd.output().expect("git");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git {args:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        test_git(dir, &["init", "-b", "main"]);
+    }
+
+    fn commit_file(repo: &Path, rel: &str, body: &str, msg: &str) -> String {
+        let full = repo.join(rel);
+        if let Some(p) = full.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(&full, body).unwrap();
+        test_git(repo, &["add", rel]);
+        test_git(repo, &["commit", "--no-verify", "-m", msg]);
+        test_git(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn load_toml(repo: &Path, cfg: &Path, body: &str) -> Guard {
+        fs::write(cfg, body).unwrap();
+        Guard::load(repo.to_path_buf(), (Some(cfg), false), None, |_| None).unwrap()
+    }
+
+    fn push(g: &Guard, r: &str, u: &str, s: &str) -> Vec<Failure> {
+        g.pre_push(r, u, s).unwrap()
+    }
+
+    fn has(errs: &[Failure], code: &str) {
+        let matched: Vec<&Failure> = errs.iter().filter(|e| e.code == code).collect();
+        assert!(!matched.is_empty(), "missing {code}: {errs:?}");
+        assert!(
+            matched
+                .iter()
+                .all(|e| e.next_cmd.as_deref().is_some_and(|n| !n.trim().is_empty())),
+            "missing next_cmd for {code}: {matched:?}"
+        );
+    }
+
+    fn lacks(errs: &[Failure], code: &str) {
+        assert!(
+            errs.iter().all(|e| e.code != code),
+            "unexpected {code}: {errs:?}"
+        );
+    }
+
+    fn assert_cfg_err(res: Result<Guard, CliError>, code: &str) {
+        let e = res.err().expect("expected config error");
+        assert_eq!((e.exit_code, e.failure.code.as_str()), (2, code));
+    }
+
+    #[test]
+    fn zero_config_oss_defaults_allow_co_authored_and_upstream_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        let up = "https://github.com/upstream-org/example-repo.git";
+        test_git(&repo, &["remote", "add", "upstream", up]);
+
+        let oss = Guard::load(repo.clone(), (None, false), None, |_| None).unwrap();
+        let msg = repo.join("COMMIT_EDITMSG");
+        let ok = "feat(core): add parser\n\nCo-Authored-By: Pair <pair@example.org>\n\
+                  Signed-off-by: José <j@example.org>\n";
+        fs::write(&msg, ok).unwrap();
+        assert!(oss.commit_msg(&msg, true).unwrap().is_empty());
+        assert!(oss.pre_commit().unwrap().is_empty());
+        assert!(push(&oss, "upstream", up, "").is_empty());
+
+        fs::write(
+            &msg,
+            "bad subject\n\nCo-Authored-By: Pair <pair@example.org>\n",
+        )
+        .unwrap();
+        let errs = oss.commit_msg(&msg, true).unwrap();
+        has(&errs, "COMMIT_SUBJECT_INVALID");
+        has(&errs, "COMMIT_MISSING_DCO");
+        lacks(&errs, "COMMIT_FORBIDDEN_TRAILER");
+        assert!(
+            errs.iter()
+                .any(|e| e.next_cmd.as_deref() == Some("git commit -s"))
+        );
+
+        let home = concat!("/ho", "me/alice/ws");
+        let aws = concat!("AKIA", "0123456789ABCDEF");
+        fs::write(
+            &msg,
+            format!("fix: leak {home} {aws}\n\nSigned-off-by: Jane Dev <jane@example.org>\n"),
+        )
+        .unwrap();
+        let leak_errs = oss.commit_msg(&msg, true).unwrap();
+        has(&leak_errs, "HOME_PATH_LEAK");
+        has(&leak_errs, "SECRET_LEAK");
+        assert_eq!(DIFF_RE.secrets.len(), 6);
+    }
+
+    #[test]
+    fn config_precedence_require_fail_closed_and_schema_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+
+        let req_new = |k: &str| (k == "UP_GIT_GUARD_REQUIRED").then(|| OsString::from("1"));
+        assert_cfg_err(
+            Guard::load(repo.clone(), (None, false), None, req_new),
+            "GUARD_CONFIG_REQUIRED",
+        );
+        let req_old = |k: &str| (k == "UP_REQUIRE_GUARD_CONFIG").then(|| OsString::from("true"));
+        assert_cfg_err(
+            Guard::load(repo.clone(), (None, false), None, req_old),
+            "GUARD_CONFIG_REQUIRED",
+        );
+        assert_cfg_err(
+            Guard::load(repo.clone(), (None, true), None, |_| None),
+            "GUARD_CONFIG_REQUIRED",
+        );
+
+        let missing = tmp.path().join("missing.toml");
+        assert_cfg_err(
+            Guard::load(repo.clone(), (Some(&missing), false), None, |_| None),
+            "GIT_GUARD_CONFIG",
+        );
+        let missing_os = missing.into_os_string();
+        let env_missing = move |k: &str| match k {
+            "UP_GIT_GUARD_REQUIRED" => Some(OsString::from("1")),
+            "UP_GIT_GUARD_CONFIG" => Some(missing_os.clone()),
+            _ => None,
+        };
+        assert_cfg_err(
+            Guard::load(repo.clone(), (None, false), None, env_missing),
+            "GUARD_CONFIG_REQUIRED",
+        );
+
+        let cli_cfg = tmp.path().join("cli.toml");
+        let env_cfg = tmp.path().join("env.toml");
+        fs::write(&cli_cfg, "allowed_push_orgs = [\"cli-org\"]\n").unwrap();
+        fs::write(&env_cfg, "allowed_push_orgs = [\"env-org\"]\n").unwrap();
+        let env_os = env_cfg.into_os_string();
+        let prec = Guard::load(repo.clone(), (Some(&cli_cfg), false), None, move |k| {
+            (k == "UP_GIT_GUARD_CONFIG").then(|| env_os.clone())
+        })
+        .unwrap();
+        assert!(push(&prec, "origin", "git@github.com:cli-org/r.git", "").is_empty());
+        has(
+            &push(&prec, "origin", "git@github.com:env-org/r.git", ""),
+            "FORBIDDEN_PUSH_TARGET",
+        );
+
+        #[cfg(unix)]
+        {
+            let xdg = tmp.path().join("xdg");
+            fs::create_dir_all(xdg.join("up")).unwrap();
+            let dst = xdg.join("up/git-guard.toml");
+            std::os::unix::fs::symlink(tmp.path().join("missing.toml"), &dst).unwrap();
+            let os = xdg.into_os_string();
+            let env = move |k: &str| (k == "XDG_CONFIG_HOME").then(|| os.clone());
+            assert_cfg_err(
+                Guard::load(repo.clone(), (None, false), None, env),
+                "GIT_GUARD_CONFIG",
+            );
+        }
+
+        let bad_cfg = tmp.path().join("bad.toml");
+        for bad in [
+            "unknown_key = true\n",
+            "expected_dco = \"Jane Dev <jane@example.org>\"\n",
+            "max_blob_bytes = 0\n",
+            "private_repos = [\"my-private-ops\"]\n",
+            "allowed_push_orgs = [\"my-fork\"]\nreadonly_repos = [\"ops\"]\nprivate_repos = [\"ops\"]\n",
+        ] {
+            fs::write(&bad_cfg, bad).unwrap();
+            assert_cfg_err(
+                Guard::load(repo.clone(), (Some(&bad_cfg), false), None, |_| None),
+                "GIT_GUARD_CONFIG",
+            );
+        }
+
+        let full = tmp.path().join("full.toml");
+        let full_body = format!(
+            "required_dco = \"Your Name <you@example.com>\"\n\
+             forbidden_trailers = [\"Co-Authored-By:\"]\n\
+             allowed_push_orgs = [\"my-fork\"]\n\
+             forbidden_push_orgs = [\"upstream-org\"]\n\
+             allowed_push_hosts = [\"github.com\"]\n\
+             readonly_repos = [\"archived-repo-a\", \"archived-repo-b\"]\n\
+             protected_paths = [\"frozen-mirror/upstream-spec\", \"sealed-tag-v1\"]\n\
+             private_repos = [\"my-private-ops\"]\n\
+             forbidden_patterns = [\"INTERNAL-ONLY-\", \"{ci}mixed-case\"]\n\
+             max_blob_bytes = 5242880\n",
+            ci = concat!("(?i", ")"),
+        );
+        let full_g = load_toml(&repo, &full, &full_body);
+        assert_eq!(full_g.max_blob, 5_242_880);
+        assert_eq!(full_g.forbidden_trailers.len(), 1);
+        assert_eq!(full_g.readonly_repos.len(), 2);
+        assert_eq!(full_g.private_repos.len(), 1);
+        assert_eq!(full_g.cfg_forbidden.len(), 2);
+
+        let env_org = |k: &str| (k == "UP_ALLOW_ORG").then(|| OsString::from("example-org"));
+        let g = Guard::load(repo, (None, false), None, env_org).unwrap();
+        has(
+            &push(&g, "origin", "git@github.com:other-org/repo.git", ""),
+            "FORBIDDEN_PUSH_TARGET",
+        );
+    }
+
+    #[test]
+    fn commit_msg_trailers_dco_scissors_and_repo_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "required_dco = \"Jane Dev <jane@example.org>\"\n\
+                    forbidden_trailers = [\"Co-Authored-By:\", \"Reviewed-By\"]\n\
+                    readonly_repos = [\"archived-example-repo\"]\n\
+                    protected_paths = [\"frozen-mirror/sealed-spec\"]\n\
+                    forbidden_patterns = [\"(?i-u)jane@example\\\\.org\", \"INTERNAL-TAG-\"]\n";
+
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        let guard = load_toml(&repo, &cfg, toml);
+        let msg = repo.join("COMMIT_EDITMSG");
+
+        let ok = "# comment\nfeat(core): mention Co-Authored-By: in subject\n\n\
+                  Signed-off-by: Jane Dev <jane@example.org>\n\
+                  # ------ >8 ------\nCo-Authored-By: Ignored <b@example.org>\nINTERNAL-TAG-1\n";
+        fs::write(&msg, ok).unwrap();
+        assert!(guard.commit_msg(&msg, true).unwrap().is_empty());
+
+        let xs = "x".repeat(70);
+        fs::write(
+            &msg,
+            format!("feat: {xs}\n\nSigned-off-by: Jane Dev <jane@example.org>\n"),
+        )
+        .unwrap();
+        has(
+            &guard.commit_msg(&msg, true).unwrap(),
+            "COMMIT_SUBJECT_INVALID",
+        );
+
+        let home = concat!("/ho", "me/alice/ws");
+        let bad = format!(
+            "fix: leak jane@example.org {home}\n\n\
+             cO-aUtHoReD-bY: Bot <b@example.org>\n\
+             Reviewed-By : Reviewer <r@example.org>\n\
+             Signed-off-by: Bob <b@example.org>\n"
+        );
+        fs::write(&msg, bad).unwrap();
+        let errs = guard.commit_msg(&msg, true).unwrap();
+        has(&errs, "COMMIT_DCO_MISMATCH");
+        has(&errs, "COMMIT_FORBIDDEN_TRAILER");
+        has(&errs, "FORBIDDEN_PATTERN_LEAK");
+        has(&errs, "HOME_PATH_LEAK");
+
+        let dco_env =
+            |k: &str| (k == "UP_DCO_SIGNER").then(|| OsString::from("Jane Dev <jane@example.org>"));
+        let g_dco = Guard::load(repo.clone(), (None, false), None, dco_env).unwrap();
+        fs::write(&msg, "feat: ok\n\nSigned-off-by: Other <o@example.org>\n").unwrap();
+        has(
+            &g_dco.commit_msg(&msg, true).unwrap(),
+            "COMMIT_DCO_MISMATCH",
+        );
+
+        let ro_repo = tmp.path().join("archived-example-repo");
+        init_repo(&ro_repo);
+        let ro_msg = ro_repo.join("COMMIT_EDITMSG");
+        fs::write(
+            &ro_msg,
+            "feat: touch\n\nSigned-off-by: Jane Dev <jane@example.org>\n",
+        )
+        .unwrap();
+        has(
+            &load_toml(&ro_repo, &cfg, toml)
+                .commit_msg(&ro_msg, true)
+                .unwrap(),
+            "READONLY_REPO_FORBIDDEN",
+        );
+
+        let prot_repo = tmp.path().join("frozen-mirror/sealed-spec");
+        init_repo(&prot_repo);
+        let prot_msg = prot_repo.join("COMMIT_EDITMSG");
+        fs::write(
+            &prot_msg,
+            "feat: touch\n\nSigned-off-by: Jane Dev <jane@example.org>\n",
+        )
+        .unwrap();
+        has(
+            &load_toml(&prot_repo, &cfg, toml)
+                .commit_msg(&prot_msg, true)
+                .unwrap(),
+            "PROTECTED_PATH_FORBIDDEN",
+        );
+    }
+
+    #[test]
+    fn commit_msg_no_strip_catches_leaks_and_trailers_after_scissors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "required_dco = \"Jane Dev <jane@example.org>\"\n\
+                    forbidden_trailers = [\"Co-Authored-By:\"]\n\
+                    forbidden_patterns = [\"INTERNAL-TAG-\"]\n";
+
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        let guard = load_toml(&repo, &cfg, toml);
+        let msg = repo.join("COMMIT_EDITMSG");
+        let aws = concat!("AKIA", "0123456789ABCDEF");
+        let body = format!(
+            "feat(core): add parser\n\n\
+             Signed-off-by: Jane Dev <jane@example.org>\n\
+             # ------------------------ >8 ------------------------\n\
+             Co-Authored-By: Hidden <bot@example.org>\n\
+             INTERNAL-TAG-42\n\
+             {aws}\n"
+        );
+        fs::write(&msg, body).unwrap();
+
+        assert!(guard.commit_msg(&msg, true).unwrap().is_empty());
+
+        let errs = guard.commit_msg(&msg, false).unwrap();
+        has(&errs, "COMMIT_FORBIDDEN_TRAILER");
+        has(&errs, "FORBIDDEN_PATTERN_LEAK");
+        has(&errs, "SECRET_LEAK");
+
+        let ctx = Ctx::new(repo.clone(), false);
+        let interactive_out = run(
+            &GitHookArgs {
+                config: Some(cfg.clone()),
+                require_config: false,
+                deny_file: None,
+                command: GitHookCommand::CommitMsg {
+                    no_strip: false,
+                    file: msg.clone(),
+                },
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(interactive_out.ok && interactive_out.exit_code == 0);
+
+        let ci_out = run(
+            &GitHookArgs {
+                config: Some(cfg),
+                require_config: false,
+                deny_file: None,
+                command: GitHookCommand::CommitMsg {
+                    no_strip: true,
+                    file: msg,
+                },
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(!ci_out.ok && ci_out.exit_code == 1);
+        has(&ci_out.errors, "COMMIT_FORBIDDEN_TRAILER");
+        has(&ci_out.errors, "FORBIDDEN_PATTERN_LEAK");
+        has(&ci_out.errors, "SECRET_LEAK");
+    }
+
+    #[test]
+    fn pre_commit_secrets_home_blob_cap_forbidden_remote_and_dangling_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "forbidden_push_orgs = [\"upstream-org\"]\n\
+                    readonly_repos = [\"archived-example-repo\"]\n\
+                    protected_paths = [\"frozen-mirror/sealed-spec\"]\n\
+                    forbidden_patterns = [\"INTERNAL-SECRET-\"]\n";
+
+        let ro = tmp.path().join("archived-example-repo");
+        init_repo(&ro);
+        has(
+            &load_toml(&ro, &cfg, toml).pre_commit().unwrap(),
+            "READONLY_REPO_FORBIDDEN",
+        );
+
+        let prot = tmp.path().join("frozen-mirror/sealed-spec");
+        init_repo(&prot);
+        has(
+            &load_toml(&prot, &cfg, toml).pre_commit().unwrap(),
+            "PROTECTED_PATH_FORBIDDEN",
+        );
+
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        let up = "https://github.com/upstream-org/example-repo.git";
+        test_git(&repo, &["remote", "add", "mirror", up]);
+        let guard = load_toml(&repo, &cfg, toml);
+        let rem_errs = guard.pre_commit().unwrap();
+        has(&rem_errs, "FORBIDDEN_REMOTE_PUSH_ENABLED");
+        assert!(
+            rem_errs
+                .iter()
+                .any(|e| e.next_cmd.as_deref() == Some("git remote set-url --push mirror DISABLED"))
+        );
+        test_git(&repo, &["config", "--add", "remote.mirror.pushurl", up]);
+        test_git(
+            &repo,
+            &["config", "--add", "remote.mirror.pushurl", "DISABLED"],
+        );
+        let multi_errs = guard.pre_commit().unwrap();
+        has(&multi_errs, "FORBIDDEN_REMOTE_PUSH_ENABLED");
+        assert!(multi_errs.iter().any(|e| {
+            e.next_cmd.as_deref() == Some("git config --replace-all remote.mirror.pushurl DISABLED")
+        }));
+        test_git(&repo, &["config", "--unset-all", "remote.mirror.pushurl"]);
+        test_git(
+            &repo,
+            &["remote", "set-url", "--push", "mirror", "DISABLED"],
+        );
+        assert!(guard.pre_commit().unwrap().is_empty());
+
+        let pem = concat!("-----BEGIN ", "RSA PRIVATE KEY-----");
+        let pat = concat!("github_pat_", "a1b2c3d4e5f6g7h8i9j0k1l2");
+        let aws = concat!("AKIA", "0123456789ABCDEF");
+        let home = concat!("/ho", "me/alice/ws");
+        let mac = concat!("/Us", "ers/bob/src");
+        let body = format!("{pem}\n{pat}\n{aws}\n{home}\n{mac}\nINTERNAL-SECRET-1\n");
+        fs::write(repo.join("leak.txt"), body).unwrap();
+        fs::write(repo.join("INTERNAL-SECRET-name.bin"), b"\x00\x01").unwrap();
+        fs::write(repo.join("big.bin"), vec![0u8; 5 * 1024 * 1024 + 1]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing-target.txt", repo.join("broken_link")).unwrap();
+        test_git(&repo, &["add", "."]);
+
+        let errs = guard.pre_commit().unwrap();
+        for c in [
+            "BLOB_TOO_LARGE",
+            "SECRET_LEAK",
+            "HOME_PATH_LEAK",
+            "FORBIDDEN_PATTERN_LEAK",
+        ] {
+            has(&errs, c);
+        }
+        assert!(
+            errs.iter()
+                .any(|e| e.location.as_deref() == Some("INTERNAL-SECRET-name.bin"))
+        );
+        #[cfg(unix)]
+        has(&errs, "DANGLING_SYMLINK");
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.message.contains(aws) || e.message.contains(pat))
+        );
+    }
+
+    #[test]
+    fn pre_push_orgs_hosts_protected_outgoing_blobs_and_merge_delta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare_dir = tmp.path().join("origin.git");
+        fs::create_dir_all(&bare_dir).unwrap();
+        test_git(&bare_dir, &["init", "--bare"]);
+        let bare = bare_dir.to_str().unwrap().to_string();
+
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        test_git(&repo, &["remote", "add", "origin", &bare]);
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "required_dco = \"Jane Dev <jane@example.org>\"\n\
+                    allowed_push_orgs = [\"example-org\"]\n\
+                    forbidden_push_orgs = [\"upstream-org\", \"blocked-vendor\"]\n\
+                    readonly_repos = [\"archived-example-repo\"]\n\
+                    protected_paths = [\"sealed-tag-v1\"]\n\
+                    forbidden_patterns = [\"(?i-u)jane@example\\\\.org\", \"PRIVATE-TOKEN-\"]\n";
+        let g = load_toml(&repo, &cfg, toml);
+
+        for ok in [
+            "git@github.com:example-org/example-repo.git",
+            "ssh://git@github.com:22/example-org/example-repo.git",
+            "https://github.com/example-org/example-repo.git",
+        ] {
+            assert!(push(&g, "origin", ok, "").is_empty(), "failed for {ok}");
+        }
+        for bad_u in [
+            "https://github.com/upstream-org/example-repo.git",
+            "git@github.com:blocked-vendor/example-repo.git",
+            "git@github.com:other-org/example-repo.git",
+            "git@evil.example:example-org/example-repo.git",
+            "https://github.com@evil.example/example-org/example-repo.git",
+            "https://github.com/example-org/sub/example-repo.git",
+            "helper::https://github.com/example-org/example-repo.git",
+            "ext::sh -c echo",
+        ] {
+            has(&push(&g, "origin", bad_u, ""), "FORBIDDEN_PUSH_TARGET");
+        }
+        has(
+            &push(
+                &g,
+                "origin",
+                "git@github.com:example-org/archived-example-repo.git",
+                "",
+            ),
+            "READONLY_REPO_FORBIDDEN",
+        );
+
+        let corp_cfg = tmp.path().join("corp.toml");
+        let corp = load_toml(
+            &repo,
+            &corp_cfg,
+            "allowed_push_orgs = [\"example-org\"]\nallowed_push_hosts = [\"git.corp.example\"]\n",
+        );
+        assert!(
+            push(
+                &corp,
+                "origin",
+                "git@git.corp.example:example-org/r.git",
+                ""
+            )
+            .is_empty()
+        );
+        has(
+            &push(&corp, "origin", "git@github.com:example-org/r.git", ""),
+            "FORBIDDEN_PUSH_TARGET",
+        );
+
+        let pem = concat!("-----BEGIN ", "RSA PRIVATE KEY-----\n");
+        let base = commit_file(&repo, "legacy.txt", pem, "legacy commit without dco");
+        test_git(&repo, &["push", "origin", "HEAD:refs/heads/main"]);
+
+        let ok_msg = "feat: clean change\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        let clean = commit_file(&repo, "clean.txt", "ok\n", ok_msg);
+        let ok_in = format!("refs/heads/main {clean} refs/heads/main {base}\n");
+        assert!(push(&g, "origin", &bare, &ok_in).is_empty());
+
+        let z = "0".repeat(40);
+        let up_in = format!("refs/heads/main {clean} refs/heads/sealed-tag-v1 {z}\n");
+        let del_in = format!("(delete) {z} refs/heads/sealed-tag-v1 {clean}\n");
+        has(
+            &push(&g, "origin", &bare, &up_in),
+            "PROTECTED_PATH_FORBIDDEN",
+        );
+        has(
+            &push(&g, "origin", &bare, &del_in),
+            "PROTECTED_PATH_FORBIDDEN",
+        );
+
+        let sk = concat!("sk-", "live-1234567890abcdef1234567890\n");
+        let bad = commit_file(&repo, "PRIVATE-TOKEN-file.txt", sk, "bad PRIVATE-TOKEN-1");
+        let bad_in = format!("refs/heads/main {bad} refs/heads/main {base}\n");
+        let errs = push(&g, "origin", &bare, &bad_in);
+        has(&errs, "COMMIT_SUBJECT_INVALID");
+        has(&errs, "SECRET_LEAK");
+        has(&errs, "FORBIDDEN_PATTERN_LEAK");
+        assert!(
+            errs.iter()
+                .any(|e| e.next_cmd.as_deref() == Some("git rebase --signoff <base>"))
+        );
+
+        test_git(&repo, &["reset", "--hard", &clean]);
+        fs::write(repo.join("huge.bin"), vec![0u8; 5 * 1024 * 1024 + 1]).unwrap();
+        test_git(&repo, &["add", "huge.bin"]);
+        test_git(&repo, &["commit", "--no-verify", "-m", ok_msg]);
+        let big_sha = test_git(&repo, &["rev-parse", "HEAD"]);
+        let big_in = format!("refs/heads/main {big_sha} refs/heads/main {base}\n");
+        has(&push(&g, "origin", &bare, &big_in), "BLOB_TOO_LARGE");
+
+        test_git(&repo, &["reset", "--hard", &clean]);
+        test_git(&repo, &["checkout", "-b", "side"]);
+        commit_file(&repo, "side.txt", "from side\n", ok_msg);
+        test_git(&repo, &["checkout", "main"]);
+        commit_file(&repo, "main.txt", "from main\n", ok_msg);
+        test_git(&repo, &["merge", "--no-commit", "--no-ff", "side"]);
+        let aws = concat!("AKIA", "0123456789ABCDEF");
+        fs::write(repo.join("clean.txt"), format!("ok\n{aws}\n")).unwrap();
+        test_git(&repo, &["add", "clean.txt"]);
+        let m_msg = "chore: merge side\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        test_git(&repo, &["commit", "--no-verify", "-m", m_msg]);
+        let m_sha = test_git(&repo, &["rev-parse", "HEAD"]);
+        let m_in = format!("refs/heads/main {m_sha} refs/heads/main {base}\n");
+        let m_errs = push(&g, "origin", &bare, &m_in);
+        has(&m_errs, "SECRET_LEAK");
+        let want = format!("{}:clean.txt:2", &m_sha[..12]);
+        assert!(
+            m_errs
+                .iter()
+                .any(|e| e.location.as_deref() == Some(want.as_str()))
+        );
+    }
+
+    #[test]
+    fn private_repos_strict_and_exemption_and_broad_or_push_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("guard.toml");
+        let deny = tmp.path().join("deny.txt");
+        fs::write(&deny, "# extra deny\nDENY-FILE-TOKEN\n").unwrap();
+        let toml = "required_dco = \"Jane Dev <jane@example.org>\"\n\
+                    forbidden_trailers = [\"Co-Authored-By:\"]\n\
+                    allowed_push_orgs = [\"example-org\"]\n\
+                    forbidden_push_orgs = [\"upstream-org\"]\n\
+                    protected_paths = [\"sealed-ref\"]\n\
+                    private_repos = [\"my-private-ops\"]\n\
+                    forbidden_patterns = [\"INTERNAL-GOV-TOKEN\"]\n\
+                    max_blob_bytes = 1024\n";
+        fs::write(&cfg, toml).unwrap();
+
+        let priv_url = "git@github.com:example-org/my-private-ops.git";
+        let ops = tmp.path().join("ops-checkout");
+        init_repo(&ops);
+        test_git(&ops, &["remote", "add", "origin", priv_url]);
+        let g = Guard::load(ops.clone(), (Some(&cfg), false), Some(&deny), |_| None).unwrap();
+
+        let msg = ops.join("COMMIT_EDITMSG");
+        fs::write(
+            &msg,
+            "docs: record INTERNAL-GOV-TOKEN\n\nSigned-off-by: Jane Dev <jane@example.org>\n",
+        )
+        .unwrap();
+        assert!(g.commit_msg(&msg, true).unwrap().is_empty());
+
+        fs::write(
+            &msg,
+            "docs: leak DENY-FILE-TOKEN\n\nCo-Authored-By: Bot <b@example.org>\n\
+             Signed-off-by: Other <o@example.org>\n",
+        )
+        .unwrap();
+        let msg_errs = g.commit_msg(&msg, true).unwrap();
+        has(&msg_errs, "FORBIDDEN_PATTERN_LEAK");
+        has(&msg_errs, "COMMIT_FORBIDDEN_TRAILER");
+        has(&msg_errs, "COMMIT_DCO_MISMATCH");
+
+        fs::write(ops.join("gov.txt"), "INTERNAL-GOV-TOKEN\n").unwrap();
+        test_git(&ops, &["add", "gov.txt"]);
+        assert!(g.pre_commit().unwrap().is_empty());
+
+        let home = concat!("/ho", "me/alice/ws");
+        let aws = concat!("AKIA", "0123456789ABCDEF");
+        fs::write(
+            ops.join("bad.txt"),
+            format!("DENY-FILE-TOKEN\n{home}\n{aws}\n"),
+        )
+        .unwrap();
+        fs::write(ops.join("over.bin"), vec![b'a'; 1025]).unwrap();
+        test_git(&ops, &["add", "bad.txt", "over.bin"]);
+        let pc_errs = g.pre_commit().unwrap();
+        has(&pc_errs, "FORBIDDEN_PATTERN_LEAK");
+        has(&pc_errs, "HOME_PATH_LEAK");
+        has(&pc_errs, "SECRET_LEAK");
+        has(&pc_errs, "BLOB_TOO_LARGE");
+        test_git(&ops, &["rm", "--cached", "-f", "bad.txt", "over.bin"]);
+        fs::remove_file(ops.join("bad.txt")).unwrap();
+        fs::remove_file(ops.join("over.bin")).unwrap();
+
+        let ok_msg = "docs: add INTERNAL-GOV-TOKEN\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        let sha = commit_file(&ops, "gov.txt", "INTERNAL-GOV-TOKEN\n", ok_msg);
+        let z = "0".repeat(40);
+        let push_in = format!("refs/heads/main {sha} refs/heads/main {z}\n");
+        assert!(push(&g, "origin", priv_url, &push_in).is_empty());
+
+        for bad_target in [
+            "git@github.com:example-org/public-repo.git",
+            "git@evil.example:example-org/my-private-ops.git",
+            "file:///tmp/my-private-ops.git",
+            "/tmp/local-backup.git",
+        ] {
+            let e = push(&g, "origin", bad_target, &push_in);
+            has(&e, "PRIVATE_REPO_PUSH_MISMATCH");
+            has(&e, "FORBIDDEN_PATTERN_LEAK");
+        }
+
+        test_git(
+            &ops,
+            &[
+                "config",
+                "--add",
+                "remote.origin.url",
+                "git@github.com:example-org/public-repo.git",
+            ],
+        );
+        fs::write(
+            &msg,
+            "docs: mixed origin INTERNAL-GOV-TOKEN\n\nSigned-off-by: Jane Dev <jane@example.org>\n",
+        )
+        .unwrap();
+        has(&g.commit_msg(&msg, true).unwrap(), "FORBIDDEN_PATTERN_LEAK");
+
+        let no_origin = tmp.path().join("my-private-ops");
+        init_repo(&no_origin);
+        let g2 = Guard::load(no_origin.clone(), (Some(&cfg), false), None, |_| None).unwrap();
+        let m2 = no_origin.join("COMMIT_EDITMSG");
+        fs::write(
+            &m2,
+            "docs: INTERNAL-GOV-TOKEN\n\nSigned-off-by: Jane Dev <jane@example.org>\n",
+        )
+        .unwrap();
+        has(&g2.commit_msg(&m2, true).unwrap(), "FORBIDDEN_PATTERN_LEAK");
+        has(
+            &push(
+                &g2,
+                "origin",
+                "git@github.com:example-org/public-repo.git",
+                "",
+            ),
+            "PRIVATE_REPO_PUSH_MISMATCH",
+        );
+        has(
+            &push(&g2, "origin", "file:///tmp/my-private-ops.git", ""),
+            "PRIVATE_REPO_PUSH_MISMATCH",
+        );
+    }
+}

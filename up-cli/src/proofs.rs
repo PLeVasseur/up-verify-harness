@@ -1,0 +1,1988 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Thin `up proofs`: soundness guards, Charon/Aeneas extraction, Lake 5.0, `up-lean-check`, Nanoda.
+#![forbid(unsafe_code)]
+
+use crate::cli::ProofsArgs;
+use crate::common::{
+    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path, exe_dir, first_line,
+    is_executable_file, os_env, prepend_path, resolve_jobs, resolve_lean_threads_with,
+    resolve_slot_cap, run_cmd_capture, warm_target_dir,
+};
+use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+use std::{env, fs, iter::once, time::Instant};
+use walkdir::WalkDir;
+
+pub const PINNED_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+const PINNED_ELAN_SUB: &str = "toolchains/leanprover--lean4---v4.36.0/bin";
+const EMBEDDED_SPEC_PIN_JSON: &str = include_str!("../../registry/SPEC_PIN.json");
+const SPDX_HEADER: &str = "-- SPDX-License-Identifier: Apache-2.0\n";
+const DROP_SYMS: [&str; 4] = ["Drop", "drop_glue", "drop_in_place", "conditional_drop"];
+pub(crate) const TIER2_HINT: &str = "${UP_HARNESS_DIR:-../up-verify-harness}/scripts/bootstrap.sh --tier 2 && ${UP_HARNESS_DIR:-../up-verify-harness}/scripts/doctor.sh --full";
+const SPEC_HINT: &str = "up proofs --spec \"${UP_SPEC_DIR:-$HOME/.local/share/up/current/spec}\"";
+const DOC_HINT: &str = "${UP_HARNESS_DIR:-../up-verify-harness}/scripts/doctor.sh --full";
+const LOCK_HINT: &str = "cargo +1.88.0 update --manifest-path safety-core/Cargo.toml (or --config 'patch.<url>.<crate>.path=...' offline)";
+pub(crate) const LEAN_ENV: [(&str, &str); 6] = [
+    ("LAKE_CACHE_DIR", ""),
+    ("LAKE_NO_CACHE", "1"),
+    ("LAKE_ARTIFACT_CACHE", "false"),
+    ("LAKE_RESTORE_ARTIFACTS", "false"),
+    ("ELAN_AUTO_INSTALL", "0"),
+    ("UV_USE_IO_URING", "0"),
+];
+pub(crate) type EnvFn<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+type FailRes = Result<Vec<Failure>, CliError>;
+type KernelOut = Result<(Vec<CheckResult>, Vec<Failure>), CliError>;
+
+/// Minimum worker stack size for `nanoda_bin` (256 MiB; covers all 19,083 spec roots).
+pub(crate) const DEFAULT_NANODA_STACK_BYTES: u64 = 268_435_456;
+
+/// Empirically verified 12 lowercase Aeneas-opened shadow names (including `div`).
+pub const AENEAS_TIER3_NAMES: [&str; 12] = [
+    "ok", "fail", "div", "cont", "done", "lift", "loop", "massert", "panic", "undef", "some",
+    "none",
+];
+
+// Regexes compiled once with unicode-perl/unicode-case disabled (zero runtime panic).
+static RE: LazyLock<(Regex, Regex, Regex, Regex, Regex)> = LazyLock::new(|| {
+    let asc = |p: &str| RegexBuilder::new(p).unicode(false).build().expect("re");
+    let u8r = |p: &str| Regex::new(p).expect("re");
+    (
+        u8r(r"(?-u:\b)cfg!(?-u:\s)*\([^)]*(?-u:\b)charon(?-u:\b)"),
+        u8r(
+            r"#!?\[(?-u:\s)*(cfg_attr|cfg)(?-u:\s)*\(([^\]]*(?-u:\b)charon(?-u:\b)[^\]]*)\)(?-u:\s)*\]",
+        ),
+        asc(r"^not\s*\(\s*charon\s*\)\s*,\s*(?:(?:derive|deny|allow|expect|warn)\s*\(|default\b)"),
+        u8r(
+            r"^impl(?:(?-u:\s)*<.*?>)?(?-u:\s)+(?:(?-u:\w)+::)*((?-u:\w)+)(?:(?-u:\s)*<.*?>)?(?-u:\s)+for(?-u:\b)",
+        ),
+        asc(r"\bBuilding[ \t]+(?:(UPProtocol)|Aeneas|Mathlib)\b"),
+    )
+});
+
+struct Plan {
+    repo: PathBuf,
+    crate_dir: PathBuf,
+    crate_name: String,
+    gen_dir: String,
+    root: String,
+    namespace: String,
+    spec_dir: Option<PathBuf>,
+    ro_pkgs: bool,
+    non_neutral: bool,
+    jobs: usize,
+    cli_jobs: Option<usize>,
+    lakefile: toml::Value,
+}
+
+struct Tools {
+    charon: PathBuf,
+    aeneas: PathBuf,
+    up_lean_check: PathBuf,
+    lake: PathBuf,
+    nanoda: Option<(PathBuf, PathBuf)>,
+    sysroot: Option<PathBuf>,
+}
+
+/// Entrypoint for `up proofs`.
+pub fn run(args: &ProofsArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
+    let started = Instant::now();
+    reject_no_nanoda_in_ci_with(args.no_nanoda, &os_env, "up proofs")?;
+    let ((mut plan, spec_ext), tools) = (build_plan(args, ctx)?, resolve_tools(args.no_nanoda)?);
+    let (proofs_dir, ws_root) = (plan.repo.join("proofs"), plan.repo.join("safety-core"));
+    check_lake_symlinks(&proofs_dir, "proofs/", "up proofs")?;
+    let (mut checks, mut errors) = (Vec::new(), Vec::new());
+
+    // 1. Preflight: toolchain pin, Cargo.lock, A03 parity, UPProtocol/ ban, cfg(charon), A02.
+    let t = Instant::now();
+    let tc = fs::read_to_string(proofs_dir.join("lean-toolchain")).unwrap_or_default();
+    if tc.trim() != PINNED_LEAN_TOOLCHAIN {
+        let m = format!(
+            "proofs/lean-toolchain={:?}, want {PINNED_LEAN_TOOLCHAIN}",
+            tc.trim()
+        );
+        errors.push(fail("LEAN_TOOLCHAIN_MISMATCH", m).with_next(format!(
+            "printf '%s\\n' '{PINNED_LEAN_TOOLCHAIN}' > proofs/lean-toolchain"
+        )));
+    }
+    if !ws_root.join("Cargo.lock").is_file() {
+        errors.push(
+            fail("CARGO_LOCK_MISSING", "missing safety-core/Cargo.lock").with_next(LOCK_HINT),
+        );
+    }
+    check_a03(
+        &ws_root,
+        &proofs_dir,
+        &plan.crate_name,
+        &plan.lakefile,
+        &mut errors,
+    );
+    check_local_upprotocol_shadow(&proofs_dir, spec_ext, &mut errors);
+    let src_dir = plan.crate_dir.join("src");
+    for e in WalkDir::new(&src_dir).into_iter().flatten() {
+        if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "rs") {
+            let rel = e
+                .path()
+                .strip_prefix(&src_dir)
+                .unwrap_or(e.path())
+                .to_string_lossy();
+            check_cfg_charon_source(&rel, &fs::read_to_string(e.path())?, &mut errors);
+        }
+    }
+    let mut spec_rev = None;
+    if spec_ext {
+        let pin = read_spec_pin(&plan.repo, &os_env)?;
+        let sd = resolve_spec_dir_with(args.spec.as_deref(), &plan.repo, Some(&pin), &os_env)
+            .ok_or_else(|| {
+                CliError::config("SPEC_DIR_MISSING", "external up-spec-lean4 store not found")
+                    .with_next(SPEC_HINT)
+            })?;
+        spec_rev = verify_spec_pin_a02(&sd, &proofs_dir, Some(&pin), &mut errors);
+        plan.spec_dir = Some(sd);
+    }
+    checks.push(stage_check("preflight", t, &errors, "ok"));
+
+    // 2. Ephemeral Lake 5.0 --packages JSON and warm/clean layout.
+    let tmp = tempfile::tempdir()?;
+    let (pkgs, ro_pkgs) = build_lake_packages_json(
+        &proofs_dir,
+        plan.spec_dir.as_deref(),
+        Some(&tools.aeneas),
+        &os_env,
+    );
+    plan.ro_pkgs = ro_pkgs;
+    let pkg_json = tmp.path().join("lake-packages.json");
+    fs::write(&pkg_json, pkgs.to_string())?;
+    let lake_dir = if args.clean {
+        tmp.path().join("proofs")
+    } else {
+        let _ = prune_orphan_lake_artifacts(&proofs_dir)?;
+        proofs_dir
+    };
+
+    // 3. Extract + Lake: serialize for --update or jobs<=1; partition budget when overlapping.
+    let t = Instant::now();
+    let (ee, le) = if args.update || plan.jobs <= 1 {
+        let ee = run_extract(&plan, &tools, tmp.path(), args, plan.jobs)?;
+        let le = (!args.update || ee.is_empty())
+            .then(|| run_lake(&plan, &tools, &lake_dir, &pkg_json, plan.jobs))
+            .transpose()?;
+        (ee, le)
+    } else {
+        let (ch_j, lk_j) = (plan.jobs / 2, plan.jobs - plan.jobs / 2);
+        let (er, lr) = std::thread::scope(|s| {
+            let eh = s.spawn(|| run_extract(&plan, &tools, tmp.path(), args, ch_j));
+            let lh = s.spawn(|| run_lake(&plan, &tools, &lake_dir, &pkg_json, lk_j));
+            (eh.join().expect("extract"), lh.join().expect("lake"))
+        });
+        (er?, Some(lr?))
+    };
+    let lake_ok = le.as_ref().is_some_and(Vec::is_empty);
+    checks.push(stage_check("extract", t, &ee, &plan.gen_dir));
+    checks.push(match &le {
+        Some(e) => stage_check("lake", t, e, &plan.root),
+        None => CheckResult::skip("lake", 0, "SKIP"),
+    });
+    errors.extend(ee.into_iter().chain(le.into_iter().flatten()));
+
+    // 4. Thin up-lean-check proofs + zero-copy leanexport | nanoda_bin.
+    if lake_ok {
+        let (kc, ke) = run_kernel(&plan, &tools, &lake_dir, &pkgs, tmp.path())?;
+        checks.extend(kc);
+        errors.extend(ke);
+    } else {
+        checks.push(CheckResult::skip("kernel", 0, "SKIP (lake failed)"));
+    }
+    let mut out = RunOutcome::from_checks("proofs", &plan.repo, checks, errors, started.elapsed())
+        .with_meta("crate", json!(plan.crate_name))
+        .with_meta("root", json!(plan.root))
+        .with_meta("clean", json!(args.clean))
+        .with_meta("nanoda", json!(!args.no_nanoda));
+    if let Some(sd) = &plan.spec_dir {
+        out = out.with_meta("spec_dir", json!(sd.to_string_lossy()));
+    }
+    if let Some(rev) = spec_rev {
+        out = out.with_meta("spec_rev", json!(rev));
+    }
+    Ok(out)
+}
+
+fn build_plan(args: &ProofsArgs, ctx: &Ctx) -> Result<(Plan, bool), CliError> {
+    let repo = ctx.canonical_repo();
+    let (ws_root, proofs_dir) = (repo.join("safety-core"), repo.join("proofs"));
+    if !proofs_dir.is_dir() {
+        return Err(CliError::config(
+            "PROOFS_DIR_MISSING",
+            format!("missing proofs/ under `{}`", repo.display()),
+        )
+        .with_next("up -C \"<repo>\" proofs"));
+    }
+    let cfg: toml::Value =
+        toml::from_str(&fs::read_to_string(proofs_dir.join("proofs.toml")).unwrap_or_default())
+            .map_err(|e| CliError::config("PROOFS_TOML", e.to_string()).with_next("up proofs"))?;
+    let ps = |k: &str| cfg.get(k).and_then(toml::Value::as_str).map(str::to_string);
+    let lk: toml::Value =
+        toml::from_str(&fs::read_to_string(proofs_dir.join("lakefile.toml")).unwrap_or_default())
+            .unwrap_or(toml::Value::Boolean(false));
+    let spec_ext = args.spec.is_some()
+        || lk
+            .get("require")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|r| {
+                r.get("name")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|n| n.trim_matches(['«', '»']) == "up-spec-lean4")
+            });
+    let mut found: Vec<(PathBuf, String)> = fs::read_dir(ws_root.join("crates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let v: toml::Value =
+                toml::from_str(&fs::read_to_string(e.path().join("Cargo.toml")).ok()?).ok()?;
+            Some((
+                e.path(),
+                v.get("package")?.get("name")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    let names: Vec<_> = found.iter().map(|(_, n)| n.clone()).collect();
+    let norm = |s: &str| s.replace('_', "-");
+    let want = args.crate_name.clone().or_else(|| ps("crate_name"));
+    let hit = match want.as_deref() {
+        Some(r) => found.into_iter().find(|(_, n)| norm(n) == norm(r)),
+        None if found.len() == 1 => found.into_iter().next(),
+        None => None,
+    };
+    let (crate_dir, crate_name) = hit.ok_or_else(|| {
+        let ex = names.first().map_or("<crate>", String::as_str);
+        let m = if names.is_empty() {
+            "no crates under safety-core/crates/".into()
+        } else {
+            format!("select safety crate (found: {})", names.join(", "))
+        };
+        CliError::config("CRATE_NOT_FOUND", m).with_next(format!("up proofs --crate-name {ex}"))
+    })?;
+    let camel: String = crate_name
+        .split(['-', '_'])
+        .filter_map(|s| {
+            let mut cs = s.chars();
+            cs.next()
+                .map(|c| once(c.to_ascii_uppercase()).chain(cs).collect::<String>())
+        })
+        .collect();
+    let mut gen_dir = args.gen_dir.clone().or_else(|| ps("gen_dir"));
+    if gen_dir.is_none() && !proofs_dir.join(&camel).is_dir() {
+        let mut ds: Vec<_> = fs::read_dir(&proofs_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().join("Funs.lean").is_file())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        gen_dir = (ds.len() == 1).then(|| ds.remove(0));
+    }
+    let gen_dir = gen_dir.unwrap_or(camel);
+    let funs = fs::read_to_string(proofs_dir.join(&gen_dir).join("Funs.lean")).unwrap_or_default();
+    let ns = ps("namespace").or_else(|| {
+        funs.lines()
+            .find_map(|l| l.trim().strip_prefix("namespace "))?
+            .split_whitespace()
+            .next()
+            .map(str::to_string)
+    });
+    let def_tgt = lk
+        .get("defaultTargets")
+        .and_then(|a| a.as_array()?.first()?.as_str());
+    let root = args
+        .root
+        .clone()
+        .or_else(|| ps("root"))
+        .or_else(|| def_tgt.map(str::to_string));
+    let plan = Plan {
+        root: root.unwrap_or_else(|| format!("{gen_dir}AllProofs")),
+        namespace: ns.unwrap_or_else(|| gen_dir.clone()),
+        spec_dir: None,
+        ro_pkgs: false,
+        jobs: resolve_jobs(args.jobs).max(1),
+        cli_jobs: args.jobs,
+        non_neutral: cfg
+            .get("non_neutral")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(crate_name.contains("wire")),
+        repo,
+        crate_dir,
+        crate_name,
+        gen_dir,
+        lakefile: lk,
+    };
+    Ok((plan, spec_ext))
+}
+
+pub(crate) fn resolve_pinned_lake_and_sysroot() -> Result<(PathBuf, Option<PathBuf>), CliError> {
+    let exe = exe_dir();
+    let lake = resolve_tool_with("lake", true, &os_env, exe.as_deref())
+        .ok_or_else(|| CliError::missing_tool("lake", TIER2_HINT))?;
+    let lean = resolve_tool_with("lean", true, &os_env, exe.as_deref());
+    let sysroot = env_path(&os_env, "LEAN_SYSROOT")
+        .filter(|p| p.join("lib/lean").is_dir())
+        .or_else(|| {
+            lean.as_deref()
+                .into_iter()
+                .chain(once(lake.as_path()))
+                .find_map(|b| {
+                    let r = canonical_or(b).parent()?.parent()?.to_path_buf();
+                    r.join("lib/lean/Init.olean").is_file().then_some(r)
+                })
+        });
+    Ok((lake, sysroot))
+}
+
+fn resolve_tools(no_nanoda: bool) -> Result<Tools, CliError> {
+    let exe = exe_dir();
+    let req = |n, lean| {
+        resolve_tool_with(n, lean, &os_env, exe.as_deref())
+            .ok_or_else(|| CliError::missing_tool(n, TIER2_HINT))
+    };
+    let (lake, sysroot) = resolve_pinned_lake_and_sysroot()?;
+    let _ = req("lean", true)?;
+    let nanoda = if no_nanoda {
+        None
+    } else {
+        Some((req("leanexport", true)?, req("nanoda_bin", true)?))
+    };
+    Ok(Tools {
+        charon: req("charon", false)?,
+        aeneas: req("aeneas", false)?,
+        up_lean_check: req("up-lean-check", false)?,
+        lake,
+        nanoda,
+        sysroot,
+    })
+}
+
+fn resolve_tool_with(bin: &str, lean: bool, env: EnvFn<'_>, exe: Option<&Path>) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    let elan =
+        env_path(env, "ELAN_HOME").or_else(|| env_path(env, "HOME").map(|h| h.join(".elan")));
+    if lean {
+        dirs.extend(elan.as_ref().map(|e| e.join(PINNED_ELAN_SUB)));
+    }
+    if let Some(ud) = xdg_up(env, "XDG_DATA_HOME", ".local/share") {
+        dirs.extend([ud.join("toolchains/up/bin"), ud.join("bin")]);
+        if lean {
+            dirs.push(ud.join("toolchains/nanoda"));
+        } else {
+            dirs.extend([
+                ud.join("toolchains/aeneas"),
+                ud.join("toolchains/up-lean-check"),
+            ]);
+        }
+    }
+    dirs.extend(exe.map(Path::to_path_buf));
+    dirs.extend(
+        env_path(env, "XDG_BIN_HOME")
+            .or_else(|| env_path(env, "HOME").map(|h| h.join(".local/bin"))),
+    );
+    let shim = elan.as_ref().map(|e| e.join("bin"));
+    for d in env("PATH").iter().flat_map(env::split_paths) {
+        let s = d.to_string_lossy();
+        let bad_tc = s.contains("leanprover--lean4---") && !s.contains("v4.36.0");
+        let is_shim = d.ends_with(".elan/bin") || shim.as_deref() == Some(d.as_path());
+        if !(lean && (is_shim || bad_tc)) {
+            dirs.push(d);
+        }
+    }
+    dirs.into_iter()
+        .map(|d| d.join(bin))
+        .find(|p| is_executable_file(p))
+}
+
+fn spec_pin_err(label: &str, msg: String, next: &str) -> CliError {
+    CliError::config("A02_SPEC_PIN_INVALID", msg)
+        .at(label)
+        .with_next(next)
+}
+
+fn parse_spec_pin_json(raw: &str, label: &str, next: &str) -> Result<String, CliError> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| {
+        spec_pin_err(
+            label,
+            format!("failed to parse spec pin `{label}`: {e}"),
+            next,
+        )
+    })?;
+    v["commit"]
+        .as_str()
+        .or_else(|| v["spec_pin"]["commit"].as_str())
+        .map(str::trim)
+        .filter(|c| is_hex_rev(c))
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| {
+            spec_pin_err(
+                label,
+                format!("spec pin `{label}` missing valid hex `commit`"),
+                next,
+            )
+        })
+}
+
+fn load_spec_pin_file(path: &Path, next: &str) -> Result<String, CliError> {
+    let label = path.display().to_string();
+    let raw = fs::read_to_string(path).map_err(|e| {
+        spec_pin_err(
+            &label,
+            format!("failed to read spec pin `{label}`: {e}"),
+            next,
+        )
+    })?;
+    parse_spec_pin_json(&raw, &label, next)
+}
+
+fn read_spec_pin(repo: &Path, env: EnvFn<'_>) -> Result<String, CliError> {
+    if let Some(explicit) = env_path(env, "UP_SPEC_PIN") {
+        return load_spec_pin_file(&explicit, "env -u UP_SPEC_PIN up proofs");
+    }
+    let mut candidates = vec![repo.join("proofs/SPEC_PIN.json")];
+    if let Some(xdg) = xdg_up(env, "XDG_DATA_HOME", ".local/share") {
+        candidates.push(xdg.join("registry/SPEC_PIN.json"));
+    }
+    if let Some(parent) = repo.parent() {
+        candidates.push(parent.join("up-verify-harness/registry/SPEC_PIN.json"));
+    }
+    for path in candidates {
+        if fs::symlink_metadata(&path).is_ok() {
+            return load_spec_pin_file(&path, SPEC_HINT);
+        }
+    }
+    parse_spec_pin_json(
+        EMBEDDED_SPEC_PIN_JSON,
+        "<embedded registry/SPEC_PIN.json>",
+        SPEC_HINT,
+    )
+}
+
+fn resolve_spec_dir_with(
+    explicit: Option<&Path>,
+    repo: &Path,
+    pin: Option<&str>,
+    env: EnvFn<'_>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_dir() {
+            return Some(canonical_or(p));
+        }
+        let r = repo.join(p);
+        return (p.is_relative() && r.is_dir()).then(|| canonical_or(&r));
+    }
+    if let Some(p) = env_path(env, "UP_SPEC_DIR") {
+        return p.is_dir().then(|| canonical_or(&p));
+    }
+    let (xd, xc) = (
+        xdg_up(env, "XDG_DATA_HOME", ".local/share"),
+        xdg_up(env, "XDG_CACHE_HOME", ".cache"),
+    );
+    let mut cs = Vec::new();
+    if let Some(s12) = pin.filter(|c| is_hex_rev(c)).map(|c| &c[..12]) {
+        let nm = format!("spec-{s12}");
+        cs.extend(xd.as_ref().map(|d| d.join(&nm)));
+        cs.extend(xc.as_ref().map(|d| d.join(&nm)));
+    }
+    cs.extend(xd.map(|d| d.join("current/spec")));
+    cs.extend(repo.parent().map(|p| p.join("up-spec-lean4")));
+    cs.into_iter()
+        .find(|p| p.is_dir())
+        .map(|p| canonical_or(&p))
+}
+
+fn build_lake_packages_json(
+    d: &Path,
+    s: Option<&Path>,
+    a: Option<&Path>,
+    e: EnvFn<'_>,
+) -> (Value, bool) {
+    let (mut pkgs, mut seen) = (Vec::new(), HashSet::new());
+    let mut add = |raw: &str, dir: &Path, inh: bool| -> bool {
+        let k = raw.trim_matches(['«', '»']);
+        if !dir.is_dir() || !seen.insert(k.to_string()) {
+            return false;
+        }
+        let c = canonical_or(dir);
+        let name = if k.contains('-') {
+            format!("«{k}»")
+        } else {
+            k.into()
+        };
+        let cfg = if c.join("lakefile.toml").is_file() {
+            "lakefile.toml"
+        } else {
+            "lakefile.lean"
+        };
+        pkgs.push(json!({"type":"path","name":name,"scope":"","inherited":inh,
+            "configFile":cfg,"manifestFile":"lake-manifest.json","dir":c.to_string_lossy(),"copy":false}));
+        true
+    };
+    if let Some(sp) = s {
+        add("up-spec-lean4", sp, false);
+    }
+    let (du, cu) = (
+        xdg_up(e, "XDG_DATA_HOME", ".local/share"),
+        xdg_up(e, "XDG_CACHE_HOME", ".cache"),
+    );
+    let mut ro = false;
+    if let Some(ad) = env_path(e, "UP_AENEAS_LEAN_DIR") {
+        ro |= add("aeneas", &ad, false);
+    }
+    if let Some(u) = &du {
+        ro |= add("aeneas", &u.join("toolchains/aeneas/backends/lean"), false);
+        ro |= add("aeneas", &u.join("lean-packages-v4.36.0/aeneas"), false);
+    }
+    if let Some(b) = a.map(canonical_or) {
+        for anc in b.ancestors().skip(1).take(3) {
+            add("aeneas", &anc.join("backends/lean"), false);
+        }
+    }
+    let roots = [
+        (env_path(e, "UP_LAKE_PACKAGES_DIR"), true),
+        (du.map(|u| u.join("lean-packages-v4.36.0")), true),
+        (cu.map(|u| u.join("lean-packages-v4.36.0")), true),
+        (Some(d.join(".lake/packages")), false),
+    ];
+    for (root, is_ro) in roots {
+        let Some(r) = root else { continue };
+        let mut ents: Vec<_> = fs::read_dir(&r)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|ent| {
+                let n = ent.file_name().into_string().ok()?;
+                (!n.starts_with('.')).then(|| (n, ent.path()))
+            })
+            .collect();
+        ents.sort_by(|x, y| x.0.cmp(&y.0));
+        for (n, p) in ents {
+            ro |= add(&n, &p, n != "aeneas") && is_ro;
+        }
+    }
+    (json!({ "schemaVersion": "1.3.0", "packages": pkgs }), ro)
+}
+
+// CI, Symlink, A02, A03, and Soundness Guards.
+pub(crate) fn reject_no_nanoda_in_ci_with(
+    no_nanoda: bool,
+    env: EnvFn<'_>,
+    next: &str,
+) -> Result<(), CliError> {
+    let on = |k: &str| {
+        env(k)?
+            .into_string()
+            .ok()
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    };
+    if no_nanoda && (on("CI") == Some(true) || on("GITHUB_ACTIONS") == Some(true)) {
+        return Err(CliError::config(
+            "NANODA_REQUIRED_IN_CI",
+            "`--no-nanoda` is forbidden when CI or GITHUB_ACTIONS is enabled",
+        )
+        .with_next(next));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_lake_symlinks(dir: &Path, prefix: &str, retry: &str) -> Result<(), CliError> {
+    for rel in [".lake", ".lake/packages"] {
+        if fs::symlink_metadata(dir.join(rel)).is_ok_and(|m| m.file_type().is_symlink()) {
+            let next = if prefix.is_empty() && rel == ".lake/packages" {
+                "unlink .lake/packages && cp -a \"${UP_LAKE_PACKAGES_DIR:-$HOME/.local/share/up/lean-packages-v4.36.0}\" .lake/packages".to_string()
+            } else {
+                format!("unlink {prefix}{rel} && {retry}")
+            };
+            return Err(CliError::config(
+                "LAKE_SYMLINK_FORBIDDEN",
+                format!("`{prefix}{rel}` must not be a symlink"),
+            )
+            .with_next(next));
+        }
+    }
+    Ok(())
+}
+
+fn verify_spec_pin_a02(
+    spec_dir: &Path,
+    proofs_dir: &Path,
+    pin: Option<&str>,
+    errors: &mut Vec<Failure>,
+) -> Option<String> {
+    let actual = if spec_dir.join(".git").exists() {
+        let mut c = Command::new("git");
+        c.args(["--no-optional-locks", "-C"])
+            .arg(spec_dir)
+            .args(["rev-parse", "HEAD"])
+            .env("GIT_TERMINAL_PROMPT", "0");
+        run_cmd_capture(&mut c)
+            .ok()
+            .filter(|o| o.success() && is_hex_rev(o.stdout.trim()))
+            .map(|o| o.stdout.trim().to_ascii_lowercase())
+    } else {
+        load_spec_pin_file(&spec_dir.join("SPEC_PIN.json"), SPEC_HINT)
+            .ok()
+            .or_else(|| load_spec_pin_file(&spec_dir.join("SPEC_SEAL.json"), SPEC_HINT).ok())
+            .or_else(|| {
+                [canonical_or(spec_dir), spec_dir.to_path_buf()]
+                    .into_iter()
+                    .find_map(|p| {
+                        let r = p.file_name()?.to_str()?.strip_prefix("spec-")?;
+                        is_hex_rev(r).then(|| r.to_ascii_lowercase())
+                    })
+            })
+    };
+    let Some(pin) = pin.map(str::trim).filter(|p| is_hex_rev(p)) else {
+        errors.push(
+            fail(
+                "A02_SPEC_PIN_MISSING",
+                "missing or invalid A02 spec pin commit (refusing to skip A02 check)",
+            )
+            .with_next(SPEC_HINT),
+        );
+        return actual;
+    };
+    let pin_lc = pin.to_ascii_lowercase();
+    let eq = |a: &str, b: &str| {
+        a.len() >= 12 && b.len() >= 12 && (a == b || a.starts_with(b) || b.starts_with(a))
+    };
+    if !actual.as_deref().is_some_and(|a| eq(a, &pin_lc)) {
+        errors.push(
+            fail(
+                "A02_SPEC_PIN_MISMATCH",
+                format!(
+                    "spec `{}` != pin `{pin_lc}`",
+                    actual.as_deref().unwrap_or("unknown")
+                ),
+            )
+            .with_next(SPEC_HINT),
+        );
+    }
+    if let Ok(raw) = fs::read_to_string(proofs_dir.join("lake-manifest.json"))
+        && let Ok(lm) = serde_json::from_str::<Value>(&raw)
+    {
+        for pkg in arr(&lm["packages"]) {
+            let n = pkg["name"].as_str().unwrap_or("").trim_matches(['«', '»']);
+            if n == "up-spec-lean4"
+                && let Some(r) = pkg["rev"].as_str().map(str::trim).filter(|r| is_hex_rev(r))
+                && !eq(&r.to_ascii_lowercase(), &pin_lc)
+            {
+                errors.push(
+                    fail(
+                        "A02_SPEC_PIN_MISMATCH",
+                        format!("lake-manifest up-spec-lean4 rev `{r}` != pin `{pin_lc}`"),
+                    )
+                    .with_next(SPEC_HINT),
+                );
+            }
+        }
+    }
+    actual
+}
+
+fn check_a03(ws: &Path, proofs: &Path, krate: &str, lk: &toml::Value, errors: &mut Vec<Failure>) {
+    let norm = |s: &str| {
+        s.trim_matches(['«', '»'])
+            .replace('_', "-")
+            .to_ascii_lowercase()
+    };
+    let (cn, lname) = (norm(krate), lk.get("name").and_then(toml::Value::as_str));
+    if let Some(raw) = lname {
+        let ln = norm(raw);
+        if ln != cn && !ln.starts_with(&format!("{cn}-")) {
+            errors.push(fail(
+                "A03_CARGO_LAKE_PARITY",
+                format!("lakefile `{raw}` != Cargo crate `{krate}`"),
+            ));
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(ws.join("Cargo.lock"))
+        && let Ok(lock) = toml::from_str::<toml::Value>(&raw)
+        && let Some(pkgs) = lock.get("package").and_then(toml::Value::as_array)
+        && !pkgs.iter().any(|p| {
+            p.get("name")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|n| norm(n) == cn)
+        })
+    {
+        errors.push(
+            fail(
+                "A03_CARGO_LAKE_PARITY",
+                format!("Cargo.lock missing `{krate}`"),
+            )
+            .with_next(LOCK_HINT),
+        );
+    }
+    if let Ok(raw) = fs::read_to_string(proofs.join("lake-manifest.json"))
+        && let Ok(lm) = serde_json::from_str::<Value>(&raw)
+        && let (Some(mn), Some(ln)) = (lm["name"].as_str(), lname)
+        && norm(mn) != norm(ln)
+    {
+        errors.push(fail(
+            "A03_CARGO_LAKE_PARITY",
+            format!("lake-manifest `{mn}` != `{ln}`"),
+        ));
+    }
+}
+
+fn check_local_upprotocol_shadow(proofs_dir: &Path, spec_ext: bool, errors: &mut Vec<Failure>) {
+    for rel in ["UPProtocol", "UPProtocol.lean"] {
+        if spec_ext && proofs_dir.join(rel).exists() {
+            let m = format!("local proofs/{rel} shadows external up-spec-lean4");
+            errors.push(
+                fail("FORBIDDEN_LOCAL_UPPROTOCOL", m).with_next(format!("git rm -r proofs/{rel}")),
+            );
+        }
+    }
+}
+
+fn strip_block_comments(src: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(src.len()), src);
+    while let Some(s) = rest.find("/*") {
+        out.push_str(&rest[..s]);
+        let after = &rest[s + 2..];
+        let end = after.find("*/");
+        out.extend(
+            end.map_or(after, |e| &after[..e])
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .map(|_| '\n'),
+        );
+        let Some(e) = end else { return out };
+        rest = &after[e + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn check_cfg_charon_source(rel: &str, src: &str, errors: &mut Vec<Failure>) {
+    const COLD: &str =
+        " Display Debug Error Hash PartialOrd Ord Default Write LowerHex UpperHex PartialEq Eq ";
+    let clean = strip_block_comments(src);
+    let lines: Vec<&str> = clean
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect();
+    for (i, line) in lines.iter().enumerate() {
+        let loc = format!("{rel}:{}", i + 1);
+        if RE.0.is_match(line) {
+            errors.push(fail("CHARON_CFG_MACRO_FORBIDDEN", "cfg!(charon)").at(&loc));
+        }
+        for c in RE.1.captures_iter(line) {
+            if &c[1] == "cfg_attr" {
+                if !RE.2.is_match(c[2].trim()) {
+                    errors.push(fail("CHARON_CFG_FORBIDDEN", c[2].trim()).at(&loc));
+                }
+                continue;
+            }
+            let norm: String = c[2].split_whitespace().collect();
+            if norm != "not(charon)" {
+                errors.push(fail("CHARON_CFG_FORBIDDEN", &norm).at(&loc));
+                continue;
+            }
+            let tail = &line[c.get(0).map_or(line.len(), |m| m.end())..];
+            let raw: Vec<_> = once(tail)
+                .chain(lines[i + 1..].iter().copied())
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.starts_with("#["))
+                .take(4)
+                .collect();
+            let h = raw.join(" ");
+            let h = h.split(['{', ';']).next().unwrap_or("").trim();
+            let is_mod = h == "mod cold" || h.starts_with("mod cold ");
+            let is_fmt =
+                h.starts_with("fn ") && (h.contains("Formatter") || h.contains("fmt::Result"));
+            let is_cold = is_mod
+                || is_fmt
+                || RE
+                    .3
+                    .captures(h)
+                    .is_some_and(|m| COLD.contains(&format!(" {} ", &m[1])));
+            if h.starts_with("pub ") || h.starts_with("pub(") || !is_cold {
+                let msg = format!(
+                    "`#[cfg(not(charon))]` is not allowed on `{h}` (only private `mod cold`, `fmt` helpers, or cold trait impls)"
+                );
+                let hint = "keep logic visible to Charon, or move private non-extracted helpers into `#[cfg(not(charon))] mod cold` (direct allowlist: private `mod cold`, `fmt` helpers, and Display/Debug/Error/Hash/PartialOrd/Ord/Default/Write/LowerHex/UpperHex/PartialEq/Eq impls)";
+                errors.push(fail("CHARON_SCOPE_ESCAPE", msg).at(&loc).with_next(hint));
+            }
+        }
+    }
+}
+
+fn audit_llbc(bytes: &[u8]) -> FailRes {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    de.disable_recursion_limit();
+    let val = Value::deserialize(&mut de).map_err(|e| {
+        CliError::config("LLBC_PARSE", e.to_string()).with_next("up proofs --clean")
+    })?;
+    let mut errors = Vec::new();
+    if let Some(he) = val.get("has_errors")
+        && he.as_bool() != Some(false)
+    {
+        errors.push(
+            fail("LLBC_HAS_ERRORS", format!("LLBC has_errors={he}")).with_next("up proofs --clean"),
+        );
+    }
+    let tr = val.get("translated").ok_or_else(|| {
+        CliError::config("LLBC_SCHEMA", "missing `translated`").with_next("up proofs --clean")
+    })?;
+    let (mut dedup, mut stk) = (HashMap::new(), vec![tr]);
+    while let Some(v) = stk.pop() {
+        if let Value::Object(m) = v {
+            if let [k, inn] = arr(&v["Value"]) {
+                dedup.extend(k.as_u64().map(|id| (id, inn)));
+            }
+            stk.extend(m.values());
+        } else {
+            stk.extend(arr(v));
+        }
+    }
+    fn ok(e: &Value) -> Option<&Value> {
+        (!e.is_null() && e.get("Err").is_none()).then(|| e.get("Ok").unwrap_or(e))
+    }
+    fn loc(e: &Value) -> Option<&Value> {
+        ok(e).filter(|o| o["item_meta"]["is_local"] == true)
+    }
+    let tid = |v: &Value| v["id"].as_u64().or_else(|| v["trait_id"].as_u64());
+    let mut drops = HashSet::new();
+    for (i, e) in arr(&tr["trait_decls"]).iter().enumerate() {
+        if let Some(o) = ok(e)
+            && llbc_name(&o["item_meta"]["name"], &dedup).1
+        {
+            drops.insert(o["def_id"].as_u64().unwrap_or(i as u64));
+        }
+    }
+    let mut lfuns = HashMap::new();
+    for (i, e) in arr(&tr["fun_decls"]).iter().enumerate() {
+        let Some(o) = loc(e) else { continue };
+        let (leaf, has_drop) = llbc_name(&o["item_meta"]["name"], &dedup);
+        let name = leaf.unwrap_or("fun");
+        lfuns.insert(o["def_id"].as_u64().unwrap_or(i as u64), name);
+        if o["signature"]["is_unsafe"] == true {
+            errors.push(fail("LLBC_LOCAL_UNSAFE_FUN", format!("unsafe `{name}`")));
+        }
+        let ti = &o["src"]["TraitImpl"];
+        let tr_id = tid(&ti["trait_ref"]).or_else(|| tid(ti));
+        let dg = has_drop || o["src"] == "DropGlue" || !o["src"]["DropGlue"].is_null();
+        if dg || body_has_drop(&o["body"]) || tr_id.is_some_and(|t| drops.contains(&t)) {
+            errors.push(fail("LLBC_LOCAL_DROP_FORBIDDEN", format!("Drop `{name}`")));
+        }
+        if ti.is_null() {
+            check_tier3_name(leaf.unwrap_or(""), &mut errors);
+        }
+    }
+    for o in arr(&tr["trait_impls"]).iter().filter_map(loc) {
+        let (leaf, has_drop) = llbc_name(&o["item_meta"]["name"], &dedup);
+        if has_drop || tid(&o["impl_trait"]).is_some_and(|t| drops.contains(&t)) {
+            errors.push(fail("LLBC_LOCAL_DROP_FORBIDDEN", leaf.unwrap_or("Drop")));
+        }
+    }
+    for k in ["type_decls", "global_decls"] {
+        for o in arr(&tr[k]).iter().filter_map(loc) {
+            check_tier3_name(
+                llbc_name(&o["item_meta"]["name"], &dedup).0.unwrap_or(""),
+                &mut errors,
+            );
+        }
+    }
+    for item in arr(&tr["ordered_decls"]) {
+        for id in arr(&item["Fun"]["Rec"]) {
+            if let Some(n) = id.as_u64().and_then(|k| lfuns.get(&k)) {
+                errors.push(fail("LLBC_LOCAL_RECURSIVE_FUN", format!("Fun.Rec `{n}`")));
+            }
+        }
+    }
+    Ok(errors)
+}
+
+fn check_tier3_name(leaf: &str, errors: &mut Vec<Failure>) {
+    if AENEAS_TIER3_NAMES.contains(&leaf) {
+        let m = format!("identifier `{leaf}` shadows Aeneas Tier-3 Lean name");
+        errors.push(fail("AENEAS_TIER3_SHADOW", m).with_next("up proofs --update"));
+    }
+}
+
+fn body_has_drop(body: &Value) -> bool {
+    let mut stk = vec![body];
+    while let Some(v) = stk.pop() {
+        if v.as_str().is_some_and(|s| DROP_SYMS[1..].contains(&s)) {
+            return true;
+        }
+        if let Value::Object(m) = v {
+            if m.contains_key("Drop")
+                || matches!(
+                    v["TraitMethod"]["name"].as_str(),
+                    Some("drop" | "drop_glue")
+                )
+            {
+                return true;
+            }
+            stk.extend(m.values());
+        } else {
+            stk.extend(arr(v));
+        }
+    }
+    false
+}
+
+fn llbc_name<'a>(mut n: &'a Value, dedup: &HashMap<u64, &'a Value>) -> (Option<&'a str>, bool) {
+    if let Some(s) = n.as_str() {
+        return (
+            s.rsplit("::").next(),
+            s.split("::").any(|p| DROP_SYMS.contains(&p)),
+        );
+    }
+    let (mut leaf, mut drop, mut steps) = (None, false, 0);
+    while !n.is_null() && steps < 64 {
+        steps += 1;
+        if let [_, inn] = arr(&n["Value"]) {
+            n = inn;
+        } else if let Some(id) = n["Deduplicated"].as_u64() {
+            let Some(&next) = dedup.get(&id) else { break };
+            n = next;
+        } else {
+            if let Some(id) = n["elem"]["Ident"][0].as_str() {
+                leaf = leaf.or(Some(id));
+                drop |= DROP_SYMS.contains(&id);
+            }
+            n = &n["parent"];
+        }
+    }
+    (leaf, drop)
+}
+
+fn normalize_aeneas_sources(src: &str, chome: Option<&Path>, ws: &Path, repo: &Path) -> String {
+    let mut pairs: Vec<_> = [(chome, "/cargo/"), (Some(ws), ""), (Some(repo), "")]
+        .into_iter()
+        .filter_map(|(opt, r)| {
+            opt.map(|p| (format!("{}/", p.to_string_lossy().trim_end_matches('/')), r))
+        })
+        .collect();
+    pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    let mut out = String::with_capacity(src.len());
+    for l in src.split_inclusive('\n') {
+        if let Some(i) = l.find("Source: '")
+            && let Some(e) = l[i + 9..].find('\'')
+            && let Some((k, r)) = pairs
+                .iter()
+                .find(|(k, _)| l[i + 9..i + 9 + e].starts_with(k.as_str()))
+        {
+            out.push_str(&format!(
+                "{}{r}{}{}",
+                &l[..i + 9],
+                &l[i + 9 + k.len()..i + 9 + e],
+                &l[i + 9 + e..]
+            ));
+            continue;
+        }
+        out.push_str(l);
+    }
+    out
+}
+
+fn prune_orphan_lake_artifacts(proofs_dir: &Path) -> Result<usize, CliError> {
+    const EXTS: &str =
+        " olean ilean olean.hash ilean.hash trace c c.hash ir ir.sig setup.json ir.setup.json ";
+    let mut n = 0;
+    for sub in [".lake/build/lib/lean", ".lake/build/ir"] {
+        let root = proofs_dir.join(sub);
+        for e in WalkDir::new(&root).into_iter().flatten() {
+            let p = e.path();
+            if e.file_type().is_file()
+                && let Ok(rel) = p.strip_prefix(&root)
+                && let Some((s, x)) = rel
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .and_then(|f| f.split_once('.'))
+                && EXTS.contains(&format!(" {x} "))
+                && !proofs_dir
+                    .join(rel.with_file_name(format!("{s}.lean")))
+                    .is_file()
+            {
+                fs::remove_file(p)?;
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn detect_ro_store_rebuild(out: &str, err: &str, spec_ro: bool, pkgs_ro: bool) -> Option<String> {
+    if !spec_ro && !pkgs_ro {
+        return None;
+    }
+    out.lines()
+        .chain(err.lines())
+        .map(str::trim)
+        .find(|l| {
+            RE.4.captures(l)
+                .is_some_and(|c| spec_ro || c.get(1).is_none())
+        })
+        .map(str::to_string)
+}
+
+// Charon/Aeneas extraction, Lake build & kernel/nanoda zero-copy pipe.
+fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> FailRes {
+    let (ws, proofs) = (p.repo.join("safety-core"), p.repo.join("proofs"));
+    let llbc = tmp.join(format!("{}.llbc", p.crate_name.replace('-', "_")));
+    let ch_tgt = if a.clean {
+        let d = tmp.join("charon-target");
+        fs::create_dir_all(&d)?;
+        d
+    } else {
+        warm_target_dir(&p.repo, "safety-core", "charon")?
+    };
+    let mut ch = Command::new(&t.charon);
+    ch.current_dir(&p.crate_dir)
+        .args(["cargo", "--preset=aeneas", "--dest-file"])
+        .arg(&llbc)
+        .args(["--", "--locked", "--offline"])
+        .env("CARGO_TARGET_DIR", &ch_tgt)
+        .env("CARGO_BUILD_JOBS", jobs.max(1).to_string())
+        .env("CARGO_NET_OFFLINE", "true");
+    prepend_path(&mut ch, t.charon.parent());
+    let ch_out = run_cmd_capture(&mut ch)?;
+    if !ch_out.success() {
+        return Ok(vec![
+            fail(
+                "CHARON_FAILED",
+                first_line(&ch_out.stderr, &ch_out.stdout, "command failed"),
+            )
+            .with_next(retry_cmd(p, false)),
+        ]);
+    }
+    let mut errors = audit_llbc(&fs::read(&llbc)?)?;
+    let ae_dir = tmp.join("aeneas");
+    fs::create_dir_all(&ae_dir)?;
+    let mut ae = Command::new(&t.aeneas);
+    ae.args([
+        "-backend",
+        "lean",
+        "-impl-namespace",
+        "-split-files",
+        "-no-progress-bar",
+        "-namespace",
+        &p.namespace,
+    ])
+    .arg("-dest")
+    .arg(&ae_dir)
+    .arg(&llbc)
+    .env("OCAMLRUNPARAM", "s=512k,o=200");
+    let ae_out = run_cmd_capture(&mut ae)?;
+    let warn = ae_out
+        .stdout
+        .lines()
+        .chain(ae_out.stderr.lines())
+        .find(|l| {
+            ["[Warn]", "[Error]", "Warning:", "Error:"]
+                .iter()
+                .any(|b| l.trim().starts_with(b))
+        });
+    if !ae_out.success() || warn.is_some() {
+        let fb = first_line(&ae_out.stderr, &ae_out.stdout, "command failed");
+        errors.push(
+            fail("AENEAS_FAILED", warn.map_or(fb.as_str(), str::trim))
+                .with_next(retry_cmd(p, false)),
+        );
+        return Ok(errors);
+    }
+    let chome = env_path(&os_env, "CARGO_HOME")
+        .or_else(|| env_path(&os_env, "HOME").map(|h| h.join(".cargo")))
+        .map(|d| canonical_or(&d));
+    let committed = proofs.join(&p.gen_dir);
+    if a.update && errors.is_empty() {
+        fs::create_dir_all(&committed)?;
+    }
+    let mut n = 0usize;
+    for entry in fs::read_dir(&ae_dir)?.flatten() {
+        let f = entry.file_name().to_string_lossy().into_owned();
+        if !f.ends_with(".lean") || f.ends_with("External_Template.lean") {
+            continue;
+        }
+        n += 1;
+        let norm = normalize_aeneas_sources(
+            &fs::read_to_string(entry.path())?,
+            chome.as_deref(),
+            &ws,
+            &p.repo,
+        );
+        let dst = committed.join(&f);
+        let cur = fs::read_to_string(&dst).ok();
+        let want = format!("{SPDX_HEADER}{norm}");
+        let cur_body = cur
+            .as_deref()
+            .map(|s| s.strip_prefix(SPDX_HEADER).unwrap_or(s));
+        if a.update && errors.is_empty() && cur.as_deref() != Some(want.as_str()) {
+            fs::write(&dst, want)?;
+        } else if !a.update && cur_body != Some(norm.as_str()) {
+            errors.push(
+                fail(
+                    "AENEAS_GENERATED_DRIFT",
+                    format!("proofs/{}/{f} drifted", p.gen_dir),
+                )
+                .with_next(retry_cmd(p, true)),
+            );
+        }
+    }
+    if n == 0 {
+        errors.push(fail("AENEAS_EMPTY_OUTPUT", "zero .lean files").with_next(retry_cmd(p, false)));
+    }
+    Ok(errors)
+}
+
+fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize) -> FailRes {
+    let src = p.repo.join("proofs");
+    if dir != src {
+        let ok = |e: &walkdir::DirEntry| !matches!(e.file_name().to_str(), Some(".lake" | ".git"));
+        for e in WalkDir::new(&src).into_iter().filter_entry(ok).flatten() {
+            let tgt = dir.join(e.path().strip_prefix(&src).unwrap_or(e.path()));
+            if e.file_type().is_dir() {
+                fs::create_dir_all(&tgt)?;
+            } else if e.file_type().is_file() {
+                fs::copy(e.path(), &tgt)?;
+            }
+        }
+    }
+    let mut cmd = lean_cmd(&t.lake, t, lean_threads(p.cli_jobs, jobs));
+    cmd.current_dir(dir)
+        .args(["--no-cache", "--wfail"])
+        .arg("--packages")
+        .arg(pkg)
+        .args(["build", &p.root]);
+    let out = run_cmd_capture(&mut cmd)?;
+    let mut errs = Vec::new();
+    if let Some(h) =
+        detect_ro_store_rebuild(&out.stdout, &out.stderr, p.spec_dir.is_some(), p.ro_pkgs)
+    {
+        errs.push(
+            fail(
+                "RO_STORE_REBUILD_DETECTED",
+                format!("Lake rebuilt read-only store target: {h}"),
+            )
+            .with_next(DOC_HINT),
+        );
+    }
+    if !out.success() {
+        errs.push(
+            fail(
+                "LAKE_BUILD_FAILED",
+                format_lake_build_failure(&out.stderr, &out.stdout),
+            )
+            .with_next(retry_cmd(p, false)),
+        );
+    }
+    Ok(errs)
+}
+
+fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> KernelOut {
+    let (t0, no_nan) = (Instant::now(), t.nanoda.is_none());
+    let overlap = !no_nan && p.jobs >= 2;
+    let (ulc_j, nan_j) = if overlap {
+        (p.jobs / 2, p.jobs - p.jobs / 2)
+    } else {
+        (p.jobs, p.jobs)
+    };
+    let ulc_thr = lean_threads(p.cli_jobs, ulc_j);
+    let mut cmd = lean_cmd(&t.up_lean_check, t, ulc_thr);
+    cmd.args(["proofs", &p.root, "--json", "--project"])
+        .arg(dir)
+        .args(["--gen-prefix", &p.gen_dir, "--jobs", &ulc_thr.to_string()])
+        .arg("--packages")
+        .arg(tmp.join("lake-packages.json"));
+    if let Some(s) = &p.spec_dir {
+        cmd.arg("--spec").arg(s);
+    }
+    cmd.args(
+        [
+            p.non_neutral.then_some("--non-neutral"),
+            (!no_nan).then_some("--emit-nanoda-roots"),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    let lib = ".lake/build/lib/lean";
+    let mut lp = vec![dir.join(lib)];
+    lp.extend(
+        arr(&pkgs["packages"])
+            .iter()
+            .filter_map(|x| x["dir"].as_str().map(|d| Path::new(d).join(lib))),
+    );
+    lp.extend(t.sysroot.iter().map(|sr| sr.join("lib/lean")));
+    let lean_path = env::join_paths(lp).unwrap_or_default();
+    let lp_ref = lean_path.as_os_str();
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut ulc = cmd.spawn()?;
+    let (ulc_out, ulc_err) = (ulc.stdout.take().unwrap(), ulc.stderr.take().unwrap());
+    let (err_s, lines, mut nan_res, ready) = std::thread::scope(|s| {
+        let eh = s.spawn(move || io::read_to_string(ulc_err).unwrap_or_default());
+        let (mut nh, mut lines, mut ready) = (None, Vec::new(), None);
+        for line in BufReader::new(ulc_out).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("ROOTS_READY") {
+                if !no_nan && nh.is_none() && ready.is_none() {
+                    let rs: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                    if overlap {
+                        nh = Some(s.spawn(move || run_nanoda_plan(p, t, lp_ref, tmp, &rs, nan_j)));
+                    } else {
+                        ready = Some(rs);
+                    }
+                }
+            } else if !line.trim().is_empty() {
+                lines.push(line);
+            }
+        }
+        let nr = nh.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err(fail("NANODA_PANIC", "panicked").with_next(DOC_HINT)))
+        });
+        (eh.join().unwrap_or_default(), lines, nr, ready)
+    });
+    let st = ulc.wait()?;
+    let mut ke = Vec::new();
+    let parsed = lines
+        .iter()
+        .rev()
+        .find_map(|l| serde_json::from_str::<Value>(l).ok());
+    if !st.success() || parsed.as_ref().is_some_and(|v| v["ok"] == false) {
+        let retry = retry_cmd(p, false);
+        for e in parsed.as_ref().map(|v| arr(&v["errors"])).unwrap_or(&[]) {
+            ke.extend(
+                e.as_str()
+                    .map(|s| fail("UP_LEAN_CHECK_FAILED", s).with_next(&retry)),
+            );
+        }
+        if ke.is_empty() {
+            ke.push(
+                fail(
+                    "UP_LEAN_CHECK_FAILED",
+                    first_line(&err_s, &lines.join("\n"), "command failed"),
+                )
+                .with_next(retry),
+            );
+        }
+    }
+    let mut checks = vec![stage_check("up-lean-check", t0, &ke, "ok")];
+    if no_nan {
+        checks.push(CheckResult::skip("nanoda", 0, "SKIP (--no-nanoda)"));
+    } else if nan_res.is_none() && st.success() {
+        nan_res = Some(match ready {
+            Some(r) => run_nanoda_plan(p, t, lp_ref, tmp, &r, p.jobs),
+            None => Err(fail("NANODA_NO_ROOTS", "zero nanoda roots").with_next(DOC_HINT)),
+        });
+    }
+    match nan_res {
+        Some(Ok(c)) => checks.push(c),
+        Some(Err(f)) => {
+            checks.push(CheckResult::fail("nanoda", 0, &f.message));
+            ke.push(f);
+        }
+        None => {}
+    }
+    Ok((checks, ke))
+}
+
+fn run_nanoda_plan(
+    p: &Plan,
+    t: &Tools,
+    lean_path: &OsStr,
+    tmp: &Path,
+    rs: &[String],
+    jobs: usize,
+) -> Result<CheckResult, Failure> {
+    match &t.nanoda {
+        Some((eb, nb)) => run_nanoda_pipe(
+            std::slice::from_ref(&p.root),
+            rs,
+            lean_path,
+            eb,
+            nb,
+            t.sysroot.as_deref(),
+            lean_threads(p.cli_jobs, jobs),
+            tmp,
+        ),
+        None => Err(fail("MISSING_TOOL", "leanexport/nanoda_bin").with_next(TIER2_HINT)),
+    }
+}
+
+pub(crate) fn resolve_nanoda_stack_bytes_with<F: Fn(&str) -> Option<String>>(lookup: F) -> u64 {
+    lookup("RUST_MIN_STACK")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .max(DEFAULT_NANODA_STACK_BYTES)
+}
+
+pub(crate) fn build_nanoda_command_with<F: Fn(&str) -> Option<String>>(
+    nanoda_bin: &Path,
+    cfg_path: &Path,
+    lookup: F,
+) -> Command {
+    let mut nc = Command::new(nanoda_bin);
+    nc.arg(cfg_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env(
+            "RUST_MIN_STACK",
+            resolve_nanoda_stack_bytes_with(lookup).to_string(),
+        )
+        .env_remove("MIMALLOC_PURGE_DELAY");
+    nc
+}
+
+/// Zero-copy `leanexport | nanoda_bin` kernel replay shared with `up verify --stage lean`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_nanoda_pipe(
+    mods: &[String],
+    roots: &[String],
+    lean_path: &OsStr,
+    leanexport: &Path,
+    nanoda_bin: &Path,
+    sysroot: Option<&Path>,
+    jobs: usize,
+    tmp_dir: &Path,
+) -> Result<CheckResult, Failure> {
+    let t0 = Instant::now();
+    let iof = |e: io::Error| fail("NANODA_IO", e.to_string()).with_next(DOC_HINT);
+    if mods.is_empty() || roots.is_empty() {
+        return Err(fail("NANODA_NO_ROOTS", "zero nanoda roots").with_next(DOC_HINT));
+    }
+    let cfg_path = tmp_dir.join("nanoda.json");
+    let cfg = json!({"use_stdin":true,"permitted_axioms":["propext","Classical.choice","Quot.sound"],
+        "unpermitted_axiom_hard_error":true,"nat_extension":true,"string_extension":true,
+        "num_threads":jobs.clamp(1,4),"print_success_message":false});
+    fs::write(&cfg_path, cfg.to_string()).map_err(iof)?;
+    let threads = jobs.max(1).to_string();
+    let mod_bytes: usize = mods.iter().map(|m| m.len() + 1).sum();
+    let max_bytes = 1_048_576usize.saturating_sub(mod_bytes).max(65_536);
+    for batch in pack_argv_batches(roots, 4096, max_bytes) {
+        let mut ec = Command::new(leanexport);
+        ec.env_remove("MIMALLOC_PURGE_DELAY")
+            .envs(LEAN_ENV.iter().copied())
+            .env("LEAN_NUM_THREADS", &threads)
+            .env("LEAN_PATH", lean_path);
+        if let Some(sr) = sysroot {
+            ec.env("LEAN_SYSROOT", sr);
+        }
+        prepend_path(&mut ec, leanexport.parent());
+        ec.args(mods)
+            .arg("--")
+            .args(batch)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut exp = ec.spawn().map_err(iof)?;
+        let (exp_out, exp_err) = (exp.stdout.take().unwrap(), exp.stderr.take().unwrap());
+        let mut nc = build_nanoda_command_with(nanoda_bin, &cfg_path, |k| env::var(k).ok());
+        nc.stdin(Stdio::from(exp_out));
+        let nan = match nc.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = (exp.kill(), exp.wait());
+                return Err(iof(e));
+            }
+        };
+        let (n_res, e_err) = std::thread::scope(|s| {
+            let h = s.spawn(move || io::read_to_string(exp_err).unwrap_or_default());
+            (nan.wait_with_output(), h.join().unwrap_or_default())
+        });
+        if !exp.wait().map_err(iof)?.success() {
+            return Err(fail(
+                "LEANEXPORT_FAILED",
+                first_line(&e_err, "", "leanexport failed"),
+            )
+            .with_next(DOC_HINT));
+        }
+        let n_out = n_res.map_err(iof)?;
+        if !n_out.status.success() {
+            let (e, o) = (
+                String::from_utf8_lossy(&n_out.stderr),
+                String::from_utf8_lossy(&n_out.stdout),
+            );
+            return Err(
+                fail("NANODA_FAILED", first_line(&e, &o, "nanoda failed")).with_next(DOC_HINT)
+            );
+        }
+    }
+    let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(CheckResult::pass(
+        "nanoda",
+        ms,
+        format!("{} roots", roots.len()),
+    ))
+}
+
+fn pack_argv_batches(roots: &[String], max_items: usize, max_bytes: usize) -> Vec<&[String]> {
+    let (mut out, mut start, mut bytes) = (Vec::new(), 0usize, 0usize);
+    for (i, r) in roots.iter().enumerate() {
+        let len = r.len() + 1;
+        if i > start && (i - start >= max_items || bytes + len > max_bytes) {
+            out.push(&roots[start..i]);
+            (start, bytes) = (i, 0);
+        }
+        bytes += len;
+    }
+    if start < roots.len() {
+        out.push(&roots[start..]);
+    }
+    out
+}
+
+fn fail(code: &str, msg: impl Into<String>) -> Failure {
+    Failure::new(code, msg).with_next("up proofs")
+}
+fn arr(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+fn is_hex_rev(s: &str) -> bool {
+    s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn xdg_up(env: EnvFn<'_>, k: &str, sub: &str) -> Option<PathBuf> {
+    Some(
+        env_path(env, k)
+            .or_else(|| Some(env_path(env, "HOME")?.join(sub)))?
+            .join("up"),
+    )
+}
+
+fn lean_threads_with<F: Fn(&str) -> Option<String>>(
+    cli_jobs: Option<usize>,
+    budget: usize,
+    env_lookup: F,
+    slot_cap: usize,
+) -> usize {
+    let b = budget.max(1);
+    resolve_lean_threads_with(
+        cli_jobs.filter(|&n| n > 0).map(|_| b),
+        env_lookup,
+        b.min(slot_cap),
+    )
+}
+
+fn lean_threads(cli_jobs: Option<usize>, budget: usize) -> usize {
+    lean_threads_with(cli_jobs, budget, |k| env::var(k).ok(), resolve_slot_cap())
+}
+
+fn stage_check(id: &str, t: Instant, errs: &[Failure], ok: &str) -> CheckResult {
+    let ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if errs.is_empty() {
+        CheckResult::pass(id, ms, ok)
+    } else {
+        CheckResult::fail(id, ms, format!("{} err(s)", errs.len()))
+    }
+}
+
+fn lean_cmd(bin: &Path, tools: &Tools, threads: usize) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_remove("MIMALLOC_PURGE_DELAY")
+        .envs(LEAN_ENV.iter().copied())
+        .env("LEAN_NUM_THREADS", threads.max(1).to_string());
+    if let Some(sr) = &tools.sysroot {
+        cmd.env("LEAN_SYSROOT", sr);
+    }
+    prepend_path(&mut cmd, tools.lake.parent());
+    cmd
+}
+
+/// Keep up to 40 lines / 4,000 UTF-8 chars of Lake diagnostics (`error:`, `⊢`, file:line context).
+pub(crate) fn format_lake_build_failure(stderr: &str, stdout: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('✔'))
+        .collect();
+    if lines.is_empty() {
+        return "lake build failed".into();
+    }
+    let start = lines
+        .iter()
+        .position(|l| l.contains("error:") && l.trim() != "error: build failed")
+        .or_else(|| lines.iter().position(|l| l.contains("error:")))
+        .unwrap_or(0);
+    let end = (start + 40).min(lines.len());
+    let joined = lines[start..end].join("\n");
+    if joined.chars().count() <= 4_000 {
+        joined
+    } else {
+        format!("{}...", joined.chars().take(3_997).collect::<String>())
+    }
+}
+
+fn retry_cmd(p: &Plan, update: bool) -> String {
+    let mut cmd = format!(
+        "up -C \"{}\" proofs --crate-name {}",
+        p.repo.display(),
+        p.crate_name
+    );
+    if let Some(sp) = &p.spec_dir {
+        cmd.push_str(&format!(" --spec \"{}\"", sp.display()));
+    }
+    if update {
+        cmd.push_str(" --update");
+    }
+    cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wr(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn cfg_charon_allows_cold_and_rejects_escapes() {
+        let _ = &*RE;
+        let ok_src = "/* multi-line UTF-8 — #[cfg(charon)] */\n\
+            #![cfg_attr(not(charon), deny(missing_debug_implementations))]\n\
+            #[cfg_attr(not(charon), derive(Debug, Default))]\n\
+            pub enum Foo { #[cfg_attr(not(charon), default)] A }\n\
+            #[cfg(not(charon))] mod cold;\n#[cfg(not(charon))] mod cold { pub fn h() {} }\n\
+            #[cfg(not(charon))] fn fmt_raw(r: i32, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { let _ = (r, f); Ok(()) }\n\
+            #[cfg(not(charon))] impl<const N: usize> core::fmt::Debug for Foo { fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { Ok(()) } }\n\
+            #[cfg(not(charon))] impl core::error::Error for Foo {}\n// #[cfg(charon)]\n";
+        let mut errs = Vec::new();
+        check_cfg_charon_source("lib.rs", ok_src, &mut errs);
+        assert!(errs.is_empty(), "unexpected: {errs:?}");
+
+        let bad_src = "#[cfg(charon)] fn a() {}\nfn b() -> bool { cfg!(charon) }\n\
+            #[cfg(not(charon))] pub fn c() -> u32 { 1 }\n#[cfg(not(charon))] impl From<u8> for Foo { fn from(_: u8) -> Self { Foo::A } }\n";
+        let mut bad = Vec::new();
+        check_cfg_charon_source("bad.rs", bad_src, &mut bad);
+        let codes: Vec<&str> = bad.iter().map(|e| e.code.as_str()).collect();
+        assert!(
+            codes.contains(&"CHARON_CFG_FORBIDDEN")
+                && codes.contains(&"CHARON_CFG_MACRO_FORBIDDEN")
+        );
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|&&c| c == "CHARON_SCOPE_ESCAPE")
+                .count(),
+            2
+        );
+        assert!(
+            bad.iter()
+                .filter(|e| e.code == "CHARON_SCOPE_ESCAPE")
+                .all(|e| e
+                    .next_cmd
+                    .as_deref()
+                    .is_some_and(|n| n.contains("mod cold")))
+        );
+    }
+
+    #[test]
+    fn tier3_and_llbc_local_filtering_guards() {
+        assert_eq!(AENEAS_TIER3_NAMES.len(), 12);
+        assert!(AENEAS_TIER3_NAMES.contains(&"div"));
+        for name in AENEAS_TIER3_NAMES {
+            let mut errs = Vec::new();
+            check_tier3_name(name, &mut errs);
+            assert_eq!(
+                (errs.len(), errs[0].code.as_str()),
+                (1, "AENEAS_TIER3_SHADOW")
+            );
+        }
+        let mut ok = Vec::new();
+        for n in ["from", "matches", "open", "mk", "success"] {
+            check_tier3_name(n, &mut ok);
+        }
+        assert!(ok.is_empty());
+
+        let llbc = json!({"has_errors": false, "translated": {
+            "trait_decls": [{"Ok": {"def_id": 4, "item_meta": {"is_local": false, "name": "core::ops::drop::drop_glue"}}}],
+            "fun_decls": [
+                {"Ok": {"def_id": 0, "item_meta": {"is_local": false, "name": "core::hint::unreachable_unchecked"}, "signature": {"is_unsafe": true}, "src": "DropGlue"}},
+                {"Ok": {"def_id": 1, "item_meta": {"is_local": true, "name": {"Value": [10, {"parent": null, "elem": {"Ident": ["rec_fn", 0]}}]}}, "signature": {"is_unsafe": false}, "src": "Normal"}},
+                {"Ok": {"def_id": 2, "item_meta": {"is_local": true, "name": {"Deduplicated": 10}}, "signature": {"is_unsafe": true}, "src": "Normal"}},
+                {"Ok": {"def_id": 3, "item_meta": {"is_local": true, "name": "up_core::div"}, "signature": {"is_unsafe": false}, "src": "InherentImpl", "body": {"Drop": 0}}}
+            ],
+            "trait_impls": [
+                {"Ok": {"item_meta": {"is_local": false, "name": "core::ops::Drop"}, "impl_trait": {"id": 4}}},
+                {"Ok": {"item_meta": {"is_local": true, "name": "up_core::Impl"}, "impl_trait": {"id": 4}}}
+            ],
+            "ordered_decls": [{"TraitImpl": {"Rec": [0, 1, 2]}}, {"Fun": {"Rec": [0, 1]}}]
+        }});
+        let errs = audit_llbc(&serde_json::to_vec(&llbc).unwrap()).unwrap();
+        let codes: Vec<&str> = errs.iter().map(|e| e.code.as_str()).collect();
+        for want in [
+            "LLBC_LOCAL_RECURSIVE_FUN",
+            "LLBC_LOCAL_UNSAFE_FUN",
+            "LLBC_LOCAL_DROP_FORBIDDEN",
+            "AENEAS_TIER3_SHADOW",
+        ] {
+            assert!(codes.contains(&want), "missing {want} in {codes:?}");
+        }
+        assert_eq!(errs.len(), 5, "got {errs:?}");
+        let he = audit_llbc(
+            &serde_json::to_vec(&json!({"has_errors": true, "translated": {}})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((he.len(), he[0].code.as_str()), (1, "LLBC_HAS_ERRORS"));
+    }
+
+    #[test]
+    fn shadow_ban_source_normalizer_and_orphan_pruner() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("UPProtocol")).unwrap();
+        wr(&tmp.path().join("UPProtocol.lean"), "-- vendored\n");
+        let mut errs = Vec::new();
+        check_local_upprotocol_shadow(tmp.path(), false, &mut errs);
+        assert!(errs.is_empty());
+        check_local_upprotocol_shadow(tmp.path(), true, &mut errs);
+        assert!(errs.len() == 2 && errs.iter().all(|e| e.code == "FORBIDDEN_LOCAL_UPPROTOCOL"));
+
+        let raw = "    Source: '/opt/cargo/git/checkouts/up-rust-abc/03f07bf/safety-core/crates/up-core/src/status.rs', lines 1:0-2:1\n\
+                   Source: '/work/repo/safety-core/crates/up-core/src/hex.rs', lines 3:0-4:1 -/\ndef keep := '/opt/cargo/literal'\n";
+        let got = normalize_aeneas_sources(
+            raw,
+            Some(Path::new("/opt/cargo")),
+            Path::new("/work/repo/safety-core"),
+            Path::new("/work/repo"),
+        );
+        assert!(got.contains("Source: '/cargo/git/checkouts/up-rust-abc/03f07bf/safety-core/crates/up-core/src/status.rs'"));
+        assert!(
+            got.contains("Source: 'crates/up-core/src/hex.rs'")
+                && got.contains("def keep := '/opt/cargo/literal'")
+        );
+
+        wr(&tmp.path().join("UpCore/Live.lean"), "-- live\n");
+        let lib = tmp.path().join(".lake/build/lib/lean/UpCore");
+        for f in [
+            "Live.olean",
+            "Stale.olean",
+            "Stale.ilean",
+            "Stale.olean.hash",
+        ] {
+            wr(&lib.join(f), "x");
+        }
+        assert_eq!(prune_orphan_lake_artifacts(tmp.path()).unwrap(), 3);
+        assert!(lib.join("Live.olean").is_file() && !lib.join("Stale.olean").exists());
+    }
+
+    #[test]
+    fn lake_packages_tool_resolver_and_spec_dir_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (proofs, spec, xdg) = (
+            tmp.path().join("proofs"),
+            tmp.path().join("up-spec-lean4"),
+            tmp.path().join("xdg-data"),
+        );
+        let mathlib = xdg.join("up/lean-packages-v4.36.0/mathlib");
+        fs::create_dir_all(&proofs).unwrap();
+        wr(&spec.join("lakefile.toml"), "name = \"up-spec-lean4\"\n");
+        wr(&mathlib.join("lakefile.lean"), "import Lake\n");
+        let xdg_lk = |k: &str| (k == "XDG_DATA_HOME").then(|| xdg.as_os_str().to_os_string());
+        let (val, ro_pkgs) = build_lake_packages_json(&proofs, Some(&spec), None, &xdg_lk);
+        assert!(
+            ro_pkgs
+                && val["schemaVersion"] == "1.3.0"
+                && val["packages"][0]["name"] == "«up-spec-lean4»"
+                && val["packages"][0]["copy"] == false
+        );
+        assert!(
+            arr(&val["packages"])
+                .iter()
+                .any(|p| p["name"] == "mathlib" && p["copy"] == false)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let elan = tmp.path().join("custom-elan");
+            let (v4360, shim) = (elan.join(PINNED_ELAN_SUB), elan.join("bin"));
+            let (tc_bin, legacy_bin) = (xdg.join("up/toolchains/up/bin"), xdg.join("up/bin"));
+            for p in [
+                v4360.join("lake"),
+                shim.join("lake"),
+                tc_bin.join("charon"),
+                legacy_bin.join("aeneas"),
+            ] {
+                wr(&p, "#!/bin/sh\n");
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let lk = |k: &str| match k {
+                "ELAN_HOME" => Some(elan.as_os_str().to_os_string()),
+                "XDG_DATA_HOME" => Some(xdg.as_os_str().to_os_string()),
+                "PATH" => Some(shim.as_os_str().to_os_string()),
+                _ => None,
+            };
+            assert_eq!(
+                resolve_tool_with("lake", true, &lk, None),
+                Some(v4360.join("lake"))
+            );
+            assert_eq!(
+                resolve_tool_with("charon", false, &lk, None),
+                Some(tc_bin.join("charon"))
+            );
+            assert_eq!(
+                resolve_tool_with("aeneas", false, &lk, None),
+                Some(legacy_bin.join("aeneas"))
+            );
+        }
+
+        let (repo, pinned, decoy, current, env_spec, cli_spec) = (
+            tmp.path().join("iso/repo"),
+            xdg.join("up/spec-48d926dffa35"),
+            xdg.join("up/spec-ffffffffffff"),
+            xdg.join("up/current/spec"),
+            tmp.path().join("env-spec"),
+            tmp.path().join("cli-spec"),
+        );
+        for d in [&repo, &pinned, &decoy, &env_spec, &cli_spec] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let pin = Some("48d926dffa352b774c95b6035fc1cbd4b9ff7722");
+        assert_eq!(resolve_spec_dir_with(None, &repo, None, &xdg_lk), None);
+        assert_eq!(
+            resolve_spec_dir_with(None, &repo, pin, &xdg_lk),
+            Some(canonical_or(&pinned))
+        );
+        fs::create_dir_all(&current).unwrap();
+        assert_eq!(
+            resolve_spec_dir_with(None, &repo, None, &xdg_lk),
+            Some(canonical_or(&current))
+        );
+        let env_lk = |k: &str| (k == "UP_SPEC_DIR").then(|| env_spec.as_os_str().to_os_string());
+        assert_eq!(
+            resolve_spec_dir_with(None, &repo, pin, &env_lk),
+            Some(canonical_or(&env_spec))
+        );
+        assert_eq!(
+            resolve_spec_dir_with(Some(&cli_spec), &repo, pin, &env_lk),
+            Some(canonical_or(&cli_spec))
+        );
+    }
+
+    #[test]
+    fn ci_guard_symlinks_ro_rebuild_a02_and_a03() {
+        let ci = |k: &str| (k == "CI").then(|| OsString::from("true"));
+        let gha = |k: &str| (k == "GITHUB_ACTIONS").then(|| OsString::from("true"));
+        let none = |_: &str| None;
+        assert_eq!(
+            reject_no_nanoda_in_ci_with(true, &ci, "up proofs")
+                .unwrap_err()
+                .failure
+                .code,
+            "NANODA_REQUIRED_IN_CI"
+        );
+        assert_eq!(
+            reject_no_nanoda_in_ci_with(true, &gha, "up proofs")
+                .unwrap_err()
+                .failure
+                .code,
+            "NANODA_REQUIRED_IN_CI"
+        );
+        assert!(
+            reject_no_nanoda_in_ci_with(false, &ci, "up proofs").is_ok()
+                && reject_no_nanoda_in_ci_with(true, &none, "up proofs").is_ok()
+        );
+
+        let user_t = |k: &str| (k == "LEAN_NUM_THREADS").then(|| "6".to_string());
+        assert_eq!(
+            (
+                lean_threads_with(Some(2), 2, user_t, 8),
+                lean_threads_with(Some(4), 2, user_t, 8),
+                lean_threads_with(None, 2, user_t, 8),
+                lean_threads_with(None, 2, |_| None, 8)
+            ),
+            (2, 2, 6, 2)
+        );
+        assert!(
+            detect_ro_store_rebuild("[1/4] Building UPProtocol.Spec", "", true, false).is_some()
+        );
+        assert!(
+            detect_ro_store_rebuild("[1/4] Building UPProtocol.Spec", "", false, true).is_none()
+        );
+        assert!(detect_ro_store_rebuild("[1/4] Building Mathlib.Init", "", false, true).is_some());
+        assert!(detect_ro_store_rebuild("[1/4] Building UpCore.Funs", "", true, true).is_none());
+        let roots: Vec<String> = (0..5).map(|i| format!("Mod.sym_{i}")).collect();
+        assert_eq!(
+            (
+                pack_argv_batches(&roots, 2, 1024).len(),
+                pack_argv_batches(&roots, 100, 20).len()
+            ),
+            (3, 3)
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(tmp.path().join("ext")).unwrap();
+            fs::create_dir_all(tmp.path().join("sym/.lake")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("ext"),
+                tmp.path().join("sym/.lake/packages"),
+            )
+            .unwrap();
+            assert_eq!(
+                check_lake_symlinks(&tmp.path().join("sym"), "proofs/", "up proofs")
+                    .unwrap_err()
+                    .failure
+                    .code,
+                "LAKE_SYMLINK_FORBIDDEN"
+            );
+        }
+
+        let (spec, ws, proofs) = (
+            tmp.path().join("spec-48d926dffa35"),
+            tmp.path().join("safety-core"),
+            tmp.path().join("proofs"),
+        );
+        let pin = "48d926dffa352b774c95b6035fc1cbd4b9ff7722";
+        wr(
+            &spec.join("SPEC_PIN.json"),
+            &json!({"commit": pin}).to_string(),
+        );
+        fs::create_dir_all(&proofs).unwrap();
+        let mut errs = Vec::new();
+        assert_eq!(
+            verify_spec_pin_a02(&spec, &proofs, Some(pin), &mut errs).as_deref(),
+            Some(pin)
+        );
+        assert!(errs.is_empty());
+        verify_spec_pin_a02(
+            &spec,
+            &proofs,
+            Some("0000000000000000000000000000000000000000"),
+            &mut errs,
+        );
+        assert_eq!(errs[0].code, "A02_SPEC_PIN_MISMATCH");
+        let mut miss = Vec::new();
+        verify_spec_pin_a02(&spec, &proofs, None, &mut miss);
+        assert_eq!(
+            (miss.len(), miss[0].code.as_str()),
+            (1, "A02_SPEC_PIN_MISSING")
+        );
+
+        wr(
+            &ws.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"up-core\"\nversion = \"0.1.0\"\n",
+        );
+        let (mut ok_a03, mut bad_a03) = (Vec::new(), Vec::new());
+        check_a03(
+            &ws,
+            &proofs,
+            "up-core",
+            &toml::from_str("name = \"up-core-status-hex-proofs\"\n").unwrap(),
+            &mut ok_a03,
+        );
+        check_a03(
+            &ws,
+            &proofs,
+            "up-core",
+            &toml::from_str("name = \"other-crate-proofs\"\n").unwrap(),
+            &mut bad_a03,
+        );
+        assert!(ok_a03.is_empty() && bad_a03[0].code == "A03_CARGO_LAKE_PARITY");
+
+        let (repo, home, xdg) = (
+            tmp.path().join("up-rust"),
+            tmp.path().join("home"),
+            tmp.path().join("xdg"),
+        );
+        fs::create_dir_all(repo.join("proofs")).unwrap();
+        assert_eq!(read_spec_pin(&repo, &none).unwrap(), pin);
+        for (sha, path, var) in [
+            (
+                "1111111111111111111111111111111111111111",
+                tmp.path().join("up-verify-harness/registry/SPEC_PIN.json"),
+                "",
+            ),
+            (
+                "2020202020202020202020202020202020202020",
+                home.join(".local/share/up/registry/SPEC_PIN.json"),
+                "HOME",
+            ),
+            (
+                "2222222222222222222222222222222222222222",
+                xdg.join("up/registry/SPEC_PIN.json"),
+                "XDG_DATA_HOME",
+            ),
+            (
+                "3333333333333333333333333333333333333333",
+                repo.join("proofs/SPEC_PIN.json"),
+                "XDG_DATA_HOME",
+            ),
+        ] {
+            wr(&path, &json!({"commit": sha}).to_string());
+            let val = if var == "HOME" {
+                home.as_os_str()
+            } else {
+                xdg.as_os_str()
+            };
+            let lk = |k: &str| (!var.is_empty() && k == var).then(|| val.to_os_string());
+            assert_eq!(read_spec_pin(&repo, &lk).unwrap(), sha);
+        }
+        wr(&repo.join("proofs/SPEC_PIN.json"), "{not-json");
+        let err = read_spec_pin(&repo, &none).unwrap_err();
+        assert_eq!(
+            (err.exit_code, err.failure.code.as_str()),
+            (2, "A02_SPEC_PIN_INVALID")
+        );
+    }
+
+    #[test]
+    fn nanoda_stack_bytes_defaults_to_256_mib_and_respects_larger_overrides() {
+        assert_eq!(
+            resolve_nanoda_stack_bytes_with(|_| None),
+            DEFAULT_NANODA_STACK_BYTES
+        );
+        assert_eq!(
+            resolve_nanoda_stack_bytes_with(|k| (k == "RUST_MIN_STACK").then(|| "536870912".into())),
+            536_870_912
+        );
+        for raw in ["", "0", "67108864", "-1", "bad"] {
+            assert_eq!(
+                resolve_nanoda_stack_bytes_with(|k| (k == "RUST_MIN_STACK").then(|| raw.into())),
+                DEFAULT_NANODA_STACK_BYTES
+            );
+        }
+        fn get_stack(cmd: &Command) -> Option<&OsStr> {
+            cmd.get_envs()
+                .find(|(k, _)| *k == OsStr::new("RUST_MIN_STACK"))
+                .and_then(|(_, v)| v)
+        }
+        let def =
+            build_nanoda_command_with(Path::new("nanoda_bin"), Path::new("nanoda.json"), |_| None);
+        let big =
+            build_nanoda_command_with(Path::new("nanoda_bin"), Path::new("nanoda.json"), |k| {
+                (k == "RUST_MIN_STACK").then(|| "536870912".into())
+            });
+        assert_eq!(
+            (get_stack(&def), get_stack(&big)),
+            (Some(OsStr::new("268435456")), Some(OsStr::new("536870912")))
+        );
+    }
+
+    #[test]
+    fn lake_build_failure_preserves_multiline_error_location_and_goal_context() {
+        let stdout = "✔ [1/20] Built UPProtocol.Spec\n✖ [3/20] Building UpCore.Proofs\n\
+            file.lean:42:4: error: tactic 'simp' failed\nunsolved goals\nx : Nat\n⊢ x + 0 = x\n✔ [4/20] Built Aux\n";
+        let diag = format_lake_build_failure("error: build failed\n", stdout);
+        assert!(diag.contains("file.lean:42:4: error:") && diag.contains("⊢ x + 0 = x"));
+        assert!(!diag.contains("✔ [1/20] Built"));
+        assert!(diag.lines().count() <= 40 && diag.chars().count() <= 4_000);
+
+        let mut huge = String::from("file.lean:42:4: error: unsolved goals\n");
+        for i in 0..60 {
+            huge.push_str(&format!("h_{i} : {}\n", "a".repeat(120)));
+        }
+        let bounded = format_lake_build_failure(&huge, "");
+        assert!(bounded.lines().count() <= 40 && bounded.chars().count() <= 4_000);
+        assert!(bounded.contains("file.lean:42:4: error:"));
+    }
+}

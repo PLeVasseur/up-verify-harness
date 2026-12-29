@@ -1,19 +1,14 @@
 {
-  "schema": "up-verify-harness-spec-pin-v1",
-  "repository": "up-spec-lean4",
-  "authoritative": {
-    "commit": "695061f85c74c347e10ea158906f6d5efc818c8a",
-    "checkout": "up-spec-lean4-work-v1",
-    "lake_manifest_packages": [],
-    "scope": "check-proofs (A02) and check-oracle (spec.pinned_origin) share one verifier: the read-only up-spec-lean4 checkout must be clean at this commit and every staged UPProtocol.lean / UPProtocol/**.lean must carry this commit's Git blob id; verify_slice.sh binds both receipts to it."
-  },
-  "frozen_baseline_legacy": {
-    "commit": "7dc6a17dc39aadb85cccba660d90d0b6353d560f",
-    "scope": "Historical Bootstrap R3 template-smoke baseline ONLY. Never accepted by check-proofs or check-oracle; recorded so archived R3 evidence remains interpretable."
-  },
-  "next_pin": {
-    "tag": "v0.7.0",
-    "status": "PENDING_GATE_2_SEAL",
-    "rule": "Replace authoritative.commit in a reviewed harness commit once Gate 2 seals; never run two authoritative pins side by side."
-  }
+  "schema": "up-verify-harness-spec-pin-v2",
+  "repo": "https://github.com/eclipse-uprotocol/up-spec-lean4",
+  "tag": "v0.11.2",
+  "tag_object": "ac1ea4dd59f33baad5f7202b8183c7cd5f8da535",
+  "commit": "48d926dffa352b774c95b6035fc1cbd4b9ff7722",
+  "tree": "ac61aa99efd8a7a72385fcca95feb01bef28a23c",
+  "inventory_sha256": "04ecf98767502c7f6cb9525e144362e9cf594d36320fc90833736b9055bf31b8",
+  "lake_manifest_sha256": "a013d806a44705c4570ddc935e1454debbf0a009471c8ee9230b39ff943004a2",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "lean_toolchain_sha256": "582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a",
+  "bridge_blob": "244bad9c10e91b6be32ea855aa92f775c79b2feb",
+  "spec_sources_sha256": "388b00b394832f89b90cd13bc562bd1af70e8d9f2eb240c2c6f01c394b2327d7"
 }
