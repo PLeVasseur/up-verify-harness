@@ -1187,6 +1187,21 @@ mutual
         exprEqvNoMData (whnfHead pEnv genFunSet args[1]!) (whnfHead pEnv genFunSet args[2]!)
       else if fn.isConstOf `HEq && args.size == 4 then
         exprEqvNoMData (whnfHead pEnv genFunSet args[1]!) (whnfHead pEnv genFunSet args[3]!)
+      else if fn.isConstOf `Nat.le && args.size == 2 then
+        let a := whnfHead pEnv genFunSet args[0]!
+        let b := whnfHead pEnv genFunSet args[1]!
+        exprEqvNoMData a b ||
+        match natLitVal? pEnv genFunSet a, natLitVal? pEnv genFunSet b with
+        | some x, some y => x <= y
+        | _, _ => false
+      else if (fn.isConstOf `LE.le || fn.isConstOf `GE.ge) && args.size == 4 &&
+          args[0]!.consumeMData.isConstOf `Nat then
+        let a := whnfHead pEnv genFunSet args[2]!
+        let b := whnfHead pEnv genFunSet args[3]!
+        exprEqvNoMData a b ||
+        match natLitVal? pEnv genFunSet a, natLitVal? pEnv genFunSet b with
+        | some x, some y => if fn.isConstOf `LE.le then x <= y else x >= y
+        | _, _ => false
       else if fn.isConstOf `Iff && args.size == 2 then
         let a := whnfHead pEnv genFunSet args[0]!
         let b := whnfHead pEnv genFunSet args[1]!

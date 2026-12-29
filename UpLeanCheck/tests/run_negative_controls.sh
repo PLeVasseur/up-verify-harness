@@ -40,7 +40,7 @@ CASES=(
   Clean Sorry Axiom Native CharLit Vacuous Wire NoBridge
   SetOptStr AttrCsimp WireE2E WireNeutral
   CircHyp CircSymm CircAnd CircForall GenuineEq
-  CircTrueImp CircImp CircImpSameConcl CircForallImp StrongIndOk
+  CircTrueImp CircImp CircImpSameConcl CircForallImp CircLeInd StrongIndOk
   ExistsLegit ExistsVacEta WpFakePost WpConstTrue WpRealPost
   RawQuote InterpQuote RawInterpClean EvalBang
 )
@@ -90,6 +90,7 @@ defaultTargets = [
   "CaseCircImp",
   "CaseCircImpSameConcl",
   "CaseCircForallImp",
+  "CaseCircLeInd",
   "CaseStrongIndOk",
   "CaseExistsLegit",
   "CaseExistsVacEta",
@@ -485,6 +486,13 @@ theorem bridge_forall_imp (n : Nat) (hn : n > 0)
     (h : ∀ m, m > 0 → ModC.actual m = UPProtocol.Spec.Core.specDouble m) :
     ModC.actual n = UPProtocol.Spec.Core.specDouble n := h n hn
 EOF
+cat <<'EOF' >"$WORK/CaseCircLeInd/Proof.lean"
+import ModC.Funs
+import UPProtocol.Spec.Core
+theorem bridge_le_ind (n : Nat)
+    (ih : ∀ m, m ≤ n → ModC.actual m = UPProtocol.Spec.Core.specDouble m) :
+    ModC.actual n = UPProtocol.Spec.Core.specDouble n := ih n (Nat.le_refl n)
+EOF
 cat <<'EOF' >"$WORK/CaseStrongIndOk/Proof.lean"
 import ModA.Funs
 import ModC.Funs
@@ -713,6 +721,8 @@ check_fail "v2:circ_imp" CaseCircImp.Proof "$WORK/CaseCircImp" \
 check_fail "v3:circ_imp_same_concl" CaseCircImpSameConcl.Proof "$WORK/CaseCircImpSameConcl" \
   "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
 check_fail "v4:circ_forall_imp" CaseCircForallImp.Proof "$WORK/CaseCircForallImp" \
+  "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
+check_fail "v6:circ_le_ind" CaseCircLeInd.Proof "$WORK/CaseCircLeInd" \
   "VACUOUS_TRIVIAL_THEOREM" "UNREFERENCED_GEN_DEF" "NO_JOINT_BRIDGE_THEOREM"
 check_pass "v5:strong_ind_ok" CaseStrongIndOk.Proof "$WORK/CaseStrongIndOk"
 ULC_MODE=spec-audit check_fail \
