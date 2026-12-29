@@ -876,6 +876,23 @@ pub fn analyze_stack_from_disasm(
         }
     }
     let text_secs = parse_text_disasm(disasm, isa);
+    let total_insns: usize = text_secs.iter().map(|(_, _, insns)| insns.len()).sum();
+    let expect_disasm = !audit.functions.is_empty()
+        || !audit.stack_sizes.is_empty()
+        || audit.rom_bytes > 0
+        || audit
+            .map_syms
+            .keys()
+            .any(|s| s == ".text" || s.starts_with(".text."));
+    if expect_disasm && (text_secs.is_empty() || total_insns == 0) {
+        let m = format!(
+            "{} llvm-objdump yielded {} `.text` section(s) and {} instruction(s)",
+            tgt.triple,
+            text_secs.len(),
+            total_insns
+        );
+        g.err("OBJDUMP_EMPTY_DISASM", m);
+    }
     for (_, labels, insns) in &text_secs {
         let sec_end = insns.last().map(|x| x.addr.saturating_add(4));
         for (i, (addr, name)) in labels.iter().enumerate() {
@@ -1712,5 +1729,40 @@ mod tests {
             "unexpected errors: {:?}",
             rep_a64_def.errors
         );
+    }
+
+    #[test]
+    fn fails_closed_on_empty_or_unrecognized_objdump_disasm() {
+        let tgt = find_target("aarch64-unknown-none-softfloat").unwrap();
+        let audit = make_audit(
+            tgt,
+            0x4000_0100,
+            &[
+                ("_start", 0x4000_0100, 0x10, Some(16)),
+                ("heavy", 0x4000_0110, 0x10, Some(4048)),
+            ],
+        );
+
+        let bad_inputs = [
+            "",
+            "Disassembly of section .rodata:\n40000200:\t.word 0xdeadbeef\n",
+            "Disassembly of section .text:\n0000000040000100 <_start>:\n",
+            "unrecognized objdump output\n_start -> ret\n",
+        ];
+        for disasm in bad_inputs {
+            let rep = analyze_stack_from_disasm(&audit, disasm, tgt, 4096, "audit.elf");
+            assert!(!rep.ok);
+            assert!(
+                rep.errors.iter().any(|e| e.code == "OBJDUMP_EMPTY_DISASM"),
+                "missing OBJDUMP_EMPTY_DISASM for {disasm:?}: {:?}",
+                rep.errors
+            );
+        }
+
+        let valid = "Disassembly of section .text:\n\
+            0000000040000100 <_start>:\n\
+            40000100:\tret\n";
+        let ok_rep = analyze_stack_from_disasm(&audit, valid, tgt, 4096, "audit.elf");
+        assert!(ok_rep.ok, "unexpected errors: {:?}", ok_rep.errors);
     }
 }

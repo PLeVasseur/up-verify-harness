@@ -18,7 +18,8 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
-use std::{env, fs, iter::once, time::Instant};
+use std::time::{Duration, Instant};
+use std::{env, fs, iter::once};
 use walkdir::WalkDir;
 
 pub const PINNED_LEAN_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
@@ -171,13 +172,13 @@ fn run_with_tools(
         spec_rev = verify_spec_pin_a02(&sd, &proofs_dir, Some(&pin), &mut errors);
         plan.spec_dir = Some(sd);
     }
-    checks.push(stage_check("preflight", t, &errors, "ok"));
+    checks.push(stage_check("preflight", t.elapsed(), &errors, "ok"));
 
     let tmp = tempfile::tempdir()?;
     if args.extract_only {
         let t = Instant::now();
         let ee = run_extract(&plan, tools, tmp.path(), args, plan.jobs)?;
-        checks.push(stage_check("extract", t, &ee, &plan.gen_dir));
+        checks.push(stage_check("extract", t.elapsed(), &ee, &plan.gen_dir));
         checks.push(CheckResult::skip("lake", 0, "SKIP (--extract-only)"));
         checks.push(CheckResult::skip("kernel", 0, "SKIP (--extract-only)"));
         errors.extend(ee);
@@ -202,29 +203,40 @@ fn run_with_tools(
         };
 
         // 3. Extract + Lake: serialize for --update or jobs<=1; partition budget when overlapping.
-        let t = Instant::now();
-        let (ee, le) = if args.update || plan.jobs <= 1 {
+        let ((ee, extract_dur), (le, lake_dur)) = if args.update || plan.jobs <= 1 {
+            let te = Instant::now();
             let ee = run_extract(&plan, tools, tmp.path(), args, plan.jobs)?;
+            let extract_dur = te.elapsed();
             if !args.clean && args.update {
                 let _ = prune_orphan_lake_artifacts(&proofs_dir)?;
             }
+            let tl = Instant::now();
             let le = (!args.update || ee.is_empty())
                 .then(|| run_lake(&plan, tools, &lake_dir, &pkg_json, plan.jobs))
                 .transpose()?;
-            (ee, le)
+            let lake_dur = tl.elapsed();
+            ((ee, extract_dur), (le, lake_dur))
         } else {
             let (ch_j, lk_j) = (plan.jobs / 2, plan.jobs - plan.jobs / 2);
-            let (er, lr) = std::thread::scope(|s| {
-                let eh = s.spawn(|| run_extract(&plan, tools, tmp.path(), args, ch_j));
-                let lh = s.spawn(|| run_lake(&plan, tools, &lake_dir, &pkg_json, lk_j));
+            let ((er, extract_dur), (lr, lake_dur)) = std::thread::scope(|s| {
+                let eh = s.spawn(|| {
+                    let te = Instant::now();
+                    let res = run_extract(&plan, tools, tmp.path(), args, ch_j);
+                    (res, te.elapsed())
+                });
+                let lh = s.spawn(|| {
+                    let tl = Instant::now();
+                    let res = run_lake(&plan, tools, &lake_dir, &pkg_json, lk_j);
+                    (res, tl.elapsed())
+                });
                 (eh.join().expect("extract"), lh.join().expect("lake"))
             });
-            (er?, Some(lr?))
+            ((er?, extract_dur), (Some(lr?), lake_dur))
         };
         let lake_ok = le.as_ref().is_some_and(Vec::is_empty);
-        checks.push(stage_check("extract", t, &ee, &plan.gen_dir));
+        checks.push(stage_check("extract", extract_dur, &ee, &plan.gen_dir));
         checks.push(match &le {
-            Some(e) => stage_check("lake", t, e, &plan.root),
+            Some(e) => stage_check("lake", lake_dur, e, &plan.root),
             None => CheckResult::skip("lake", 0, "SKIP"),
         });
         errors.extend(ee.into_iter().chain(le.into_iter().flatten()));
@@ -1389,28 +1401,14 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
         (eh.join().unwrap_or_default(), lines, nr, ready)
     });
     let st = ulc.wait()?;
-    let mut ke = Vec::new();
-    let parsed = lines
-        .iter()
-        .rev()
-        .find_map(|l| serde_json::from_str::<Value>(l).ok());
-    if !st.success() || parsed.as_ref().is_some_and(|v| v["ok"] == false) {
-        let retry = retry_cmd(p, false);
-        for e in parsed.as_ref().map(|v| arr(&v["errors"])).unwrap_or(&[]) {
-            ke.extend(
-                e.as_str()
-                    .map(|s| fail("UP_LEAN_CHECK_FAILED", s).with_next(&retry)),
-            );
-        }
-        if ke.is_empty() {
-            let (_, diag) = format_cmd_failure(&err_s, &lines.join("\n"), "command failed");
-            ke.push(fail("UP_LEAN_CHECK_FAILED", diag).with_next(retry));
-        }
-    }
-    let mut checks = vec![stage_check("up-lean-check", t0, &ke, "ok")];
+    let retry = retry_cmd(p, false);
+    let stdout_joined = lines.join("\n");
+    let mut ke = eval_proofs_lean_check(st.success(), &stdout_joined, &err_s, &retry);
+    let ulc_ok = ke.is_empty();
+    let mut checks = vec![stage_check("up-lean-check", t0.elapsed(), &ke, "ok")];
     if no_nan {
         checks.push(CheckResult::skip("nanoda", 0, "SKIP (--no-nanoda)"));
-    } else if nan_res.is_none() && st.success() {
+    } else if nan_res.is_none() && ulc_ok {
         nan_res = Some(match ready {
             Some(r) => run_nanoda_plan(p, t, lp_ref, tmp, &r, p.jobs),
             None => Err(fail("NANODA_NO_ROOTS", "zero nanoda roots").with_next(DOC_HINT)),
@@ -1682,8 +1680,123 @@ fn lean_threads(cli_jobs: Option<usize>, budget: usize) -> usize {
     lean_threads_with(cli_jobs, budget, |k| env::var(k).ok(), resolve_slot_cap())
 }
 
-fn stage_check(id: &str, t: Instant, errs: &[Failure], ok: &str) -> CheckResult {
-    let ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
+#[derive(Debug)]
+pub(crate) enum LeanCheckJson {
+    Ok(Value),
+    Invalid {
+        parsed: Option<Value>,
+        reason: String,
+    },
+}
+
+pub(crate) fn parse_lean_check_json(stdout: &str) -> Option<Value> {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("ROOTS_READY"))
+        .collect();
+    let last = *lines.last()?;
+    serde_json::from_str::<Value>(last).ok().or_else(|| {
+        (lines.len() > 1)
+            .then(|| serde_json::from_str::<Value>(&lines.join("\n")).ok())
+            .flatten()
+    })
+}
+
+pub(crate) fn validate_lean_check_ok_json(stdout: &str) -> LeanCheckJson {
+    let Some(val) = parse_lean_check_json(stdout) else {
+        return LeanCheckJson::Invalid {
+            parsed: None,
+            reason: "up-lean-check --json exited 0 without valid JSON output".to_string(),
+        };
+    };
+    let Some(obj) = val.as_object() else {
+        return LeanCheckJson::Invalid {
+            parsed: Some(val),
+            reason: "up-lean-check --json output is not a JSON object".to_string(),
+        };
+    };
+    if obj.get("ok").and_then(Value::as_bool) != Some(true) {
+        let ok_val = obj
+            .get("ok")
+            .map_or_else(|| "missing".to_string(), ToString::to_string);
+        return LeanCheckJson::Invalid {
+            parsed: Some(val),
+            reason: format!("up-lean-check --json exited 0 with ok={ok_val} (expected true)"),
+        };
+    }
+    match obj.get("errors").and_then(Value::as_array) {
+        Some(errs) if errs.is_empty() => LeanCheckJson::Ok(val),
+        Some(errs) => {
+            let reason = format!(
+                "up-lean-check --json exited 0 with ok=true but {} error(s)",
+                errs.len()
+            );
+            LeanCheckJson::Invalid {
+                parsed: Some(val),
+                reason,
+            }
+        }
+        None => LeanCheckJson::Invalid {
+            parsed: Some(val),
+            reason: "up-lean-check --json output missing `errors` array".to_string(),
+        },
+    }
+}
+
+pub(crate) fn format_invalid_lean_check_msg(
+    parsed: Option<&Value>,
+    mut msg: String,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    if let Some(first_err) = parsed
+        .and_then(|v| v.get("errors")?.as_array()?.first()?.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        msg.push_str(&format!("; first error: {first_err}"));
+    } else {
+        let clean: String = stdout
+            .lines()
+            .filter(|l| !l.trim().starts_with("ROOTS_READY"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !stderr.trim().is_empty() || !clean.trim().is_empty() {
+            let (_, diag) = format_cmd_failure(stderr, &clean, "invalid JSON");
+            msg.push_str(&format!(": {diag}"));
+        }
+    }
+    msg
+}
+
+fn eval_proofs_lean_check(success: bool, stdout: &str, stderr: &str, retry: &str) -> Vec<Failure> {
+    if success {
+        return match validate_lean_check_ok_json(stdout) {
+            LeanCheckJson::Ok(_) => Vec::new(),
+            LeanCheckJson::Invalid { parsed, reason } => {
+                let msg = format_invalid_lean_check_msg(parsed.as_ref(), reason, stdout, stderr);
+                vec![fail("LEAN_CHECK_INVALID_JSON", msg).with_next(retry)]
+            }
+        };
+    }
+    let parsed = parse_lean_check_json(stdout);
+    let mut ke = Vec::new();
+    for e in parsed.as_ref().map(|v| arr(&v["errors"])).unwrap_or(&[]) {
+        ke.extend(
+            e.as_str()
+                .map(|s| fail("UP_LEAN_CHECK_FAILED", s).with_next(retry)),
+        );
+    }
+    if ke.is_empty() {
+        let (_, diag) = format_cmd_failure(stderr, stdout, "command failed");
+        ke.push(fail("UP_LEAN_CHECK_FAILED", diag).with_next(retry));
+    }
+    ke
+}
+
+fn stage_check(id: &str, elapsed: Duration, errs: &[Failure], ok: &str) -> CheckResult {
+    let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     if errs.is_empty() {
         CheckResult::pass(id, ms, ok)
     } else {
@@ -2561,5 +2674,152 @@ mod tests {
         assert_eq!(spawn_err.code, "NANODA_IO");
         assert_eq!(spawn_err.exit_code, Some(2));
         assert!(spawn_err.message.contains("up-nonexistent-leanexport-bin"));
+    }
+
+    #[test]
+    fn lean_check_json_fails_closed_on_missing_malformed_or_non_ok() {
+        let valid = "ROOTS_READY UpDemo.ok\n{\"ok\":true,\"errors\":[]}\n";
+        assert!(eval_proofs_lean_check(true, valid, "", "up proofs").is_empty());
+
+        let invalid_cases = [
+            "",
+            "ROOTS_READY UpDemo.ok\n",
+            "not json at all\n",
+            "{\"ok\":true,\"errors\":[]\n",
+            "{\"ok\":true,\"errors\":[]}\ntrailing garbage\n",
+            "[]\n",
+            "{\"errors\":[]}\n",
+            "{\"ok\":null,\"errors\":[]}\n",
+            "{\"ok\":true}\n",
+            "{\"ok\":true,\"errors\":\"none\"}\n",
+        ];
+        for raw in invalid_cases {
+            let errs = eval_proofs_lean_check(true, raw, "", "up proofs");
+            assert_eq!(errs.len(), 1, "expected 1 error for {raw:?}");
+            assert_eq!(errs[0].code, "LEAN_CHECK_INVALID_JSON");
+        }
+
+        let false_ok = eval_proofs_lean_check(
+            true,
+            "{\"ok\":false,\"errors\":[\"SORRY_FORBIDDEN(UpDemo.foo)\"]}\n",
+            "",
+            "up proofs",
+        );
+        assert_eq!(false_ok.len(), 1);
+        assert_eq!(false_ok[0].code, "LEAN_CHECK_INVALID_JSON");
+        assert!(false_ok[0].message.contains("SORRY_FORBIDDEN(UpDemo.foo)"));
+
+        let contradictory = eval_proofs_lean_check(
+            true,
+            "{\"ok\":true,\"errors\":[\"AXIOM_FORBIDDEN(UpDemo.bar)\"]}\n",
+            "",
+            "up proofs",
+        );
+        assert_eq!(contradictory.len(), 1);
+        assert_eq!(contradictory[0].code, "LEAN_CHECK_INVALID_JSON");
+        assert!(
+            contradictory[0]
+                .message
+                .contains("AXIOM_FORBIDDEN(UpDemo.bar)")
+        );
+
+        let nonzero_json = eval_proofs_lean_check(
+            false,
+            "{\"ok\":false,\"errors\":[\"SORRY_FORBIDDEN(UpDemo.baz)\"]}\n",
+            "",
+            "up proofs",
+        );
+        assert_eq!(nonzero_json.len(), 1);
+        assert_eq!(nonzero_json[0].code, "UP_LEAN_CHECK_FAILED");
+        assert_eq!(nonzero_json[0].message, "SORRY_FORBIDDEN(UpDemo.baz)");
+
+        let nonzero_raw = eval_proofs_lean_check(false, "", "panic: bad olean\n", "up proofs");
+        assert_eq!(nonzero_raw.len(), 1);
+        assert_eq!(nonzero_raw[0].code, "UP_LEAN_CHECK_FAILED");
+        assert!(nonzero_raw[0].message.contains("panic: bad olean"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_with_tools_records_separate_extract_timer_and_fails_on_bad_ulc_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("demo");
+        wr(
+            &repo.join("safety-core/crates/up-demo/Cargo.toml"),
+            "[package]\nname = \"up-demo\"\nversion = \"0.1.0\"\n",
+        );
+        wr(
+            &repo.join("safety-core/crates/up-demo/src/lib.rs"),
+            "pub fn ok() {}\n",
+        );
+        wr(
+            &repo.join("safety-core/Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"up-demo\"\nversion = \"0.1.0\"\n",
+        );
+        wr(
+            &repo.join("proofs/lean-toolchain"),
+            &format!("{PINNED_LEAN_TOOLCHAIN}\n"),
+        );
+        wr(&repo.join("proofs/lakefile.toml"), "name = \"up-demo\"\n");
+        wr(
+            &repo.join("proofs/UpDemo/Funs.lean"),
+            &format!("{SPDX_HEADER}namespace UpDemo\nend UpDemo\n"),
+        );
+
+        let make_exec = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            wr(&p, body);
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let mock_charon = make_exec(
+            "mock-charon",
+            "#!/bin/sh\ndest=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--dest-file\" ]; then\n    dest=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf '%s' '{\"has_errors\":false,\"translated\":{}}' > \"$dest\"\n",
+        );
+        let mock_aeneas = make_exec(
+            "mock-aeneas",
+            "#!/bin/sh\ndest=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-dest\" ]; then\n    dest=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf '%s\\n' 'namespace UpDemo' 'end UpDemo' > \"$dest/Funs.lean\"\n",
+        );
+        let mock_lake = make_exec("mock-lake", "#!/bin/sh\nsleep 0.2\nexit 0\n");
+        let mock_ulc = make_exec("mock-ulc", "#!/bin/sh\nprintf 'not-json\\n'\nexit 0\n");
+
+        let args = ProofsArgs {
+            crate_name: None,
+            gen_dir: None,
+            root: None,
+            spec: None,
+            update: false,
+            extract_only: false,
+            clean: true,
+            no_nanoda: true,
+            jobs: Some(1),
+        };
+        let ctx = Ctx::new(repo, false);
+        let (plan, spec_ext) = build_plan(&args, &ctx).unwrap();
+        let tools = Tools {
+            charon: mock_charon,
+            aeneas: mock_aeneas,
+            up_lean_check: mock_ulc,
+            lake: mock_lake,
+            nanoda: None,
+            sysroot: None,
+        };
+        let out = run_with_tools(&args, plan, spec_ext, &tools, Instant::now()).unwrap();
+        assert!(!out.ok);
+        let extract_chk = out.checks.iter().find(|c| c.id == "extract").unwrap();
+        let lake_chk = out.checks.iter().find(|c| c.id == "lake").unwrap();
+        let ulc_chk = out.checks.iter().find(|c| c.id == "up-lean-check").unwrap();
+        assert_eq!(extract_chk.status, "PASS");
+        assert_eq!(lake_chk.status, "PASS");
+        assert_eq!(ulc_chk.status, "FAIL");
+        assert!(lake_chk.duration_ms >= 150);
+        assert!(extract_chk.duration_ms < lake_chk.duration_ms);
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.code == "LEAN_CHECK_INVALID_JSON")
+        );
     }
 }

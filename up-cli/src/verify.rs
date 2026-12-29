@@ -32,9 +32,10 @@ use crate::common::{
     write_file_atomic_if_missing,
 };
 use crate::proofs::{
-    EnvFn, LEAN_ENV, LEAN_ENV_SCRUB, TIER2_HINT, check_lake_symlinks,
-    reject_extract_only_in_ci_with, reject_no_nanoda_in_ci_with, resolve_pinned_lake_and_sysroot,
-    resolve_tool_with, run_nanoda_pipe,
+    EnvFn, LEAN_ENV, LEAN_ENV_SCRUB, LeanCheckJson, TIER2_HINT, check_lake_symlinks,
+    format_invalid_lean_check_msg, parse_lean_check_json, reject_extract_only_in_ci_with,
+    reject_no_nanoda_in_ci_with, resolve_pinned_lake_and_sysroot, resolve_tool_with,
+    run_nanoda_pipe, validate_lean_check_ok_json,
 };
 use crate::registry::{Registry, WorkspaceProfile};
 
@@ -284,6 +285,28 @@ fn extract_spec_audit_failures(
         detail,
         vec![Failure::new("SPEC_AUDIT_FAILED", msg).with_next("up verify --stage lean")],
     )
+}
+
+fn eval_spec_audit_output(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Value, (Option<Value>, String, Vec<Failure>)> {
+    if success {
+        return match validate_lean_check_ok_json(stdout) {
+            LeanCheckJson::Ok(v) => Ok(v),
+            LeanCheckJson::Invalid { parsed, reason } => {
+                let msg = format_invalid_lean_check_msg(parsed.as_ref(), reason, stdout, stderr);
+                let detail = format!("lean.spec-audit: {}", msg.lines().next().unwrap_or(&msg));
+                let failure = Failure::new("LEAN_CHECK_INVALID_JSON", msg)
+                    .with_next("up verify --stage lean");
+                Err((parsed, detail, vec![failure]))
+            }
+        };
+    }
+    let parsed = parse_lean_check_json(stdout);
+    let (detail, failures) = extract_spec_audit_failures(parsed.as_ref(), stderr, stdout);
+    Err((parsed, detail, failures))
 }
 
 // --- Entrypoint, Planning & Scoped Bounded Parallel Runner ---
@@ -824,6 +847,17 @@ impl Runner<'_> {
                     };
                     if ready {
                         items.push(Job::InProc(s));
+                    } else if s == "proofs" && self.explicit {
+                        let msg = format!(
+                            "missing proofs/lakefile.toml or proofs/lakefile.lean under `{}`",
+                            self.repo.display()
+                        );
+                        out.checks.push(CheckResult::fail(s, 0, &msg));
+                        out.failures.push(
+                            Failure::new("PROOFS_MISSING_LAKEFILE", msg)
+                                .at(self.repo.join("proofs").display().to_string())
+                                .with_next("up -C \"<repo>\" verify --stage proofs"),
+                        );
                     } else {
                         out.checks.push(CheckResult::skip(s, 0, "n/a"));
                     }
@@ -1639,11 +1673,22 @@ impl Runner<'_> {
             .split_whitespace()
             .map(String::from)
             .collect();
-        let parsed = cap
-            .stdout
-            .lines()
-            .rev()
-            .find_map(|l| serde_json::from_str::<Value>(l).ok());
+        let (ok, parsed) = match eval_spec_audit_output(cap.success(), &cap.stdout, &cap.stderr) {
+            Ok(v) => {
+                out.checks
+                    .push(CheckResult::pass("lean.spec-audit", cap.duration_ms, "ok"));
+                (true, Some(v))
+            }
+            Err((parsed, detail, failures)) => {
+                out.checks.push(CheckResult::fail(
+                    "lean.spec-audit",
+                    cap.duration_ms,
+                    detail,
+                ));
+                out.failures.extend(failures);
+                (false, parsed)
+            }
+        };
         let mut mods: Vec<String> = parsed
             .as_ref()
             .and_then(|v| v.get("roots")?.as_array())
@@ -1656,23 +1701,6 @@ impl Runner<'_> {
             && let Some(r) = &root
         {
             mods.push(r.clone());
-        }
-        let ok = cap.success()
-            && parsed
-                .as_ref()
-                .is_none_or(|v| v["ok"].as_bool() != Some(false));
-        if ok {
-            out.checks
-                .push(CheckResult::pass("lean.spec-audit", cap.duration_ms, "ok"));
-        } else {
-            let (detail, failures) =
-                extract_spec_audit_failures(parsed.as_ref(), &cap.stderr, &cap.stdout);
-            out.checks.push(CheckResult::fail(
-                "lean.spec-audit",
-                cap.duration_ms,
-                detail,
-            ));
-            out.failures.extend(failures);
         }
         if let Some(v) = parsed {
             meta.insert("spec_audit".into(), v);
@@ -3527,5 +3555,153 @@ mod tests {
             "#[cfg(kani)]\n#[kani::proof]\nfn real_harness() {}\n",
         );
         assert!(workspace_has_kani(kani_dir.path()));
+    }
+
+    #[test]
+    fn explicit_stage_proofs_fails_closed_without_lakefile_while_implicit_skips() {
+        let no_proofs = tempfile::tempdir().unwrap();
+        let mut explicit_args = empty_args();
+        explicit_args.stage = vec!["proofs".into()];
+        let out = run(
+            &explicit_args,
+            &Ctx::new(no_proofs.path().to_path_buf(), false),
+        )
+        .unwrap();
+        assert!(!out.ok);
+        assert_ne!(out.exit_code, 0);
+        assert_eq!(out.checks.len(), 1);
+        assert_eq!(out.checks[0].id, "proofs");
+        assert_eq!(out.checks[0].status, "FAIL");
+        assert_eq!(out.errors.len(), 1);
+        assert_eq!(out.errors[0].code, "PROOFS_MISSING_LAKEFILE");
+
+        let empty_proofs_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(empty_proofs_dir.path().join("proofs")).unwrap();
+        let out_empty = run(
+            &explicit_args,
+            &Ctx::new(empty_proofs_dir.path().to_path_buf(), false),
+        )
+        .unwrap();
+        assert!(!out_empty.ok);
+        assert_eq!(out_empty.errors[0].code, "PROOFS_MISSING_LAKEFILE");
+
+        let planned = plan_stages(&empty_args(), no_proofs.path(), &[]).unwrap();
+        assert!(!planned.contains(&"proofs"));
+
+        let ctx = Ctx::new(no_proofs.path().to_path_buf(), false);
+        let implicit_runner = Runner {
+            repo: no_proofs.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: false,
+            multi_ws: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &[],
+            single: false,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let mut implicit_out = StageOut::default();
+        let implicit_jobs = implicit_runner
+            .expand_jobs(&[], &[], &["proofs"], 1, &mut implicit_out)
+            .unwrap();
+        assert!(implicit_jobs.is_empty());
+        assert!(implicit_out.failures.is_empty());
+        assert_eq!(implicit_out.checks.len(), 1);
+        assert_eq!(implicit_out.checks[0].id, "proofs");
+        assert_eq!(implicit_out.checks[0].status, "SKIP");
+
+        for lakefile in ["proofs/lakefile.toml", "proofs/lakefile.lean"] {
+            let with_lake = tempfile::tempdir().unwrap();
+            wr(with_lake.path(), lakefile, "name = \"demo\"\n");
+            let lctx = Ctx::new(with_lake.path().to_path_buf(), false);
+            let runner = Runner {
+                repo: with_lake.path(),
+                ctx: &lctx,
+                fast: false,
+                explicit: true,
+                multi_ws: false,
+                elf_targets: None,
+                elf_targets_from_cli: false,
+                extra: &[],
+                single: true,
+                cli_jobs: Some(1),
+                nightly_vv: OnceLock::new(),
+                miri_sysroot: OnceLock::new(),
+            };
+            let mut stage_out = StageOut::default();
+            let jobs = runner
+                .expand_jobs(&[], &[], &["proofs"], 1, &mut stage_out)
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert!(stage_out.failures.is_empty());
+        }
+    }
+
+    #[test]
+    fn spec_audit_output_fails_closed_on_missing_or_malformed_json() {
+        let valid = "ROOTS_READY UPProtocol.Spec.ok\n\
+            {\"ok\":true,\"roots\":[\"UPProtocol\"],\"errors\":[]}\n";
+        let ok_val = eval_spec_audit_output(true, valid, "").unwrap();
+        assert_eq!(ok_val["ok"], json!(true));
+
+        for raw in [
+            "",
+            "ROOTS_READY UPProtocol.Spec.ok\n",
+            "not json\n",
+            "{\"ok\":true,\"errors\":[]\n",
+            "{\"ok\":true,\"errors\":[]}\ntrailing\n",
+            "{}\n",
+            "{\"ok\":true}\n",
+            "{\"ok\":\"true\",\"errors\":[]}\n",
+            "{\"ok\":true,\"errors\":\"none\"}\n",
+        ] {
+            let (_, detail, failures) = eval_spec_audit_output(true, raw, "").unwrap_err();
+            assert!(!detail.contains('\n'));
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].code, "LEAN_CHECK_INVALID_JSON");
+        }
+
+        let (parsed_false, detail_false, fail_false) = eval_spec_audit_output(
+            true,
+            "{\"ok\":false,\"roots\":[\"UPProtocol\"],\"errors\":[\"SORRY_FORBIDDEN(UPProtocol.A)\"]}\n",
+            "",
+        )
+        .unwrap_err();
+        assert!(parsed_false.is_some());
+        assert!(!detail_false.contains('\n'));
+        assert_eq!(fail_false.len(), 1);
+        assert_eq!(fail_false[0].code, "LEAN_CHECK_INVALID_JSON");
+        assert!(
+            fail_false[0]
+                .message
+                .contains("SORRY_FORBIDDEN(UPProtocol.A)")
+        );
+
+        let (_, _, fail_contradict) = eval_spec_audit_output(
+            true,
+            "{\"ok\":true,\"errors\":[\"AXIOM_FORBIDDEN(UPProtocol.B)\"]}\n",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(fail_contradict.len(), 1);
+        assert_eq!(fail_contradict[0].code, "LEAN_CHECK_INVALID_JSON");
+        assert!(
+            fail_contradict[0]
+                .message
+                .contains("AXIOM_FORBIDDEN(UPProtocol.B)")
+        );
+
+        let (_, _, fail_nonzero) = eval_spec_audit_output(
+            false,
+            "{\"ok\":false,\"errors\":[\"SORRY_FORBIDDEN(UPProtocol.C)\"]}\n",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(fail_nonzero.len(), 1);
+        assert_eq!(fail_nonzero[0].code, "SPEC_AUDIT_FAILED");
+        assert_eq!(fail_nonzero[0].message, "SORRY_FORBIDDEN(UPProtocol.C)");
     }
 }
