@@ -6,18 +6,34 @@ set -eu
 SCRIPT_PATH="$(readlink -f -- "$0")"
 HARNESS_DIR="${SCRIPT_PATH%/*/*}"
 DEFAULT_UPSTREAM="https://github.com/eclipse-uprotocol"
-DEST=.; CLI_DEST=0; FORK_BASE="${FORK_BASE:-}"; CLI_FORK_BASE=0
-DEFAULT_BRANCH=""; CLI_BRANCH=0; MANIFEST_FILE="${UP_REPOS_MANIFEST:-}"
-EXPLICIT_MANIFEST=0; [ -z "${MANIFEST_FILE}" ] || EXPLICIT_MANIFEST=1
-INSTALL_HOOKS=1; DRY_RUN=0; BEST_EFFORT=0; ONLY_CSV=""; JOBS=4; TMP_DIR=""
+DEST=.
+CLI_DEST=0
+FORK_BASE="${FORK_BASE:-}"
+CLI_FORK_BASE=0
+DEFAULT_BRANCH=""
+CLI_BRANCH=0
+MANIFEST_FILE="${UP_REPOS_MANIFEST:-}"
+EXPLICIT_MANIFEST=0
+if [ -n "${MANIFEST_FILE}" ]; then
+  EXPLICIT_MANIFEST=1
+fi
+INSTALL_HOOKS=1
+DRY_RUN=0
+BEST_EFFORT=0
+ONLY_CSV=""
+JOBS=4
+TMP_DIR=""
 REGISTRY_FILE="${HARNESS_DIR}/registry/repo-profiles.json"
 SPEC_PIN_FILE="${HARNESS_DIR}/registry/SPEC_PIN.json"
 HOOKS_DIR="${HARNESS_DIR}/git-hooks"
 
-die() { printf 'clone-all.sh: ERROR: %s\n' "$1" >&2; exit "${2:-1}"; }
+die() {
+  printf 'clone-all.sh: ERROR: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
 
 usage() {
-  cat << 'EOF'
+  cat <<'EOF'
 Usage: clone-all.sh [--dir|--dest DIR] [--org ORG | --fork-base URL] [--branch NAME]
                     [--only CSV] [--best-effort] [--hooks|--no-hooks] [--dry-run]
                     [--jobs N] [--manifest FILE] [--registry FILE] [-h|--help]
@@ -26,31 +42,93 @@ Supports --only <csv>, --best-effort (skip 404s with summary), and --manifest (J
 EOF
 }
 
-cleanup() { if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then rm -rf -- "${TMP_DIR}"; fi; }
+cleanup() {
+  if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then
+    rm -rf -- "${TMP_DIR}"
+  fi
+}
+
 trap cleanup EXIT INT TERM
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --dir | --dest) [ "$#" -ge 2 ] || die "$1 requires dir" 2; DEST="$2"; CLI_DEST=1; shift ;;
-    --manifest) [ "$#" -ge 2 ] || die "--manifest requires file" 2; MANIFEST_FILE="$2"; EXPLICIT_MANIFEST=1; shift ;;
-    --fork-base | --url-base) [ "$#" -ge 2 ] || die "$1 requires URL" 2; FORK_BASE="$2"; CLI_FORK_BASE=1; shift ;;
-    --org) [ "$#" -ge 2 ] || die "--org requires org" 2; FORK_BASE="https://github.com/$2"; CLI_FORK_BASE=1; shift ;;
-    --branch) [ "$#" -ge 2 ] || die "--branch requires name" 2; DEFAULT_BRANCH="$2"; CLI_BRANCH=1; shift ;;
-    --only) [ "$#" -ge 2 ] || die "--only requires csv" 2; ONLY_CSV="${ONLY_CSV:+${ONLY_CSV},}$2"; shift ;;
-    --best-effort) BEST_EFFORT=1 ;;
-    --hooks) INSTALL_HOOKS=1 ;;
-    --no-hooks) INSTALL_HOOKS=0 ;;
-    --dry-run) DRY_RUN=1 ;;
-    --jobs) [ "$#" -ge 2 ] || die "--jobs requires N" 2; JOBS="$2"; shift ;;
-    --registry) [ "$#" -ge 2 ] || die "--registry requires file" 2; REGISTRY_FILE="$2"; shift ;;
-    -h | --help) usage; exit 0 ;;
-    *) die "unknown option: $1" 2 ;;
+    --dir | --dest)
+      [ "$#" -ge 2 ] || die "$1 requires dir" 2
+      DEST="$2"
+      CLI_DEST=1
+      shift
+      ;;
+    --manifest)
+      [ "$#" -ge 2 ] || die "--manifest requires file" 2
+      MANIFEST_FILE="$2"
+      EXPLICIT_MANIFEST=1
+      shift
+      ;;
+    --fork-base | --url-base)
+      [ "$#" -ge 2 ] || die "$1 requires URL" 2
+      FORK_BASE="$2"
+      CLI_FORK_BASE=1
+      shift
+      ;;
+    --org)
+      [ "$#" -ge 2 ] || die "--org requires org" 2
+      FORK_BASE="https://github.com/$2"
+      CLI_FORK_BASE=1
+      shift
+      ;;
+    --branch)
+      [ "$#" -ge 2 ] || die "--branch requires name" 2
+      DEFAULT_BRANCH="$2"
+      CLI_BRANCH=1
+      shift
+      ;;
+    --only)
+      [ "$#" -ge 2 ] || die "--only requires csv" 2
+      ONLY_CSV="${ONLY_CSV:+${ONLY_CSV},}$2"
+      shift
+      ;;
+    --best-effort)
+      BEST_EFFORT=1
+      ;;
+    --hooks)
+      INSTALL_HOOKS=1
+      ;;
+    --no-hooks)
+      INSTALL_HOOKS=0
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    --jobs)
+      [ "$#" -ge 2 ] || die "--jobs requires N" 2
+      JOBS="$2"
+      shift
+      ;;
+    --registry)
+      [ "$#" -ge 2 ] || die "--registry requires file" 2
+      REGISTRY_FILE="$2"
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option: $1" 2
+      ;;
   esac
   shift
 done
 
-case "${JOBS}" in '' | *[!0-9]* | 0) die "--jobs must be a positive integer: ${JOBS}" 2 ;; esac
-for req in git jq xargs tr; do command -v "${req}" > /dev/null 2>&1 || die "missing prereq: ${req}" 1; done
+case "${JOBS}" in
+  '' | *[!0-9]* | 0)
+    die "--jobs must be a positive integer: ${JOBS}" 2
+    ;;
+esac
+
+for req in git jq xargs tr; do
+  command -v "${req}" >/dev/null 2>&1 || die "missing prereq: ${req}" 1
+done
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/up-clone-all.XXXXXXXX")"
 if [ "${EXPLICIT_MANIFEST}" -eq 1 ]; then
@@ -58,45 +136,72 @@ if [ "${EXPLICIT_MANIFEST}" -eq 1 ]; then
 elif [ -z "${MANIFEST_FILE}" ]; then
   cfg_dir="${XDG_CONFIG_HOME:-${HOME:+${HOME}/.config}}"
   cand="${UP_REPOS_CONFIG:-${cfg_dir:+${cfg_dir}/up/repos.toml}}"
-  [ -n "${cand}" ] && [ -f "${cand}" ] && MANIFEST_FILE="${cand}"
+  if [ -n "${cand}" ] && [ -f "${cand}" ]; then
+    MANIFEST_FILE="${cand}"
+  fi
 fi
 
 SOURCE_JSON="${REGISTRY_FILE}"
 if [ -n "${MANIFEST_FILE}" ]; then
   case "${MANIFEST_FILE}" in
-    *.json) SOURCE_JSON="${MANIFEST_FILE}" ;;
+    *.json)
+      SOURCE_JSON="${MANIFEST_FILE}"
+      ;;
     *)
-      command -v taplo > /dev/null 2>&1 || die "taplo required for TOML manifest: ${MANIFEST_FILE}" 1
-      taplo get -f "${MANIFEST_FILE}" -o json > "${TMP_DIR}/manifest.json" || die "invalid TOML manifest: ${MANIFEST_FILE}" 2
-      SOURCE_JSON="${TMP_DIR}/manifest.json" ;;
+      command -v taplo >/dev/null 2>&1 ||
+        die "taplo required for TOML manifest: ${MANIFEST_FILE}" 1
+      taplo get -f "${MANIFEST_FILE}" -o json >"${TMP_DIR}/manifest.json" ||
+        die "invalid TOML manifest: ${MANIFEST_FILE}" 2
+      SOURCE_JSON="${TMP_DIR}/manifest.json"
+      ;;
   esac
   if [ "${CLI_DEST}" -eq 0 ]; then
     mf_root="$(jq -r '.workspace_root // empty' "${SOURCE_JSON}")"
-    [ -z "${mf_root}" ] || DEST="${mf_root}"
+    if [ -n "${mf_root}" ]; then
+      DEST="${mf_root}"
+    fi
   fi
 else
   [ -f "${REGISTRY_FILE}" ] || die "registry not found: ${REGISTRY_FILE}" 2
 fi
 
-if [ "${DRY_RUN}" -eq 0 ]; then mkdir -p -- "${DEST}"; DEST="$(readlink -f -- "${DEST}")"
-elif [ -d "${DEST}" ]; then DEST="$(readlink -f -- "${DEST}")"
-else case "${DEST}" in /*) ;; *) DEST="${PWD}/${DEST}" ;; esac; fi
+if [ "${DRY_RUN}" -eq 0 ]; then
+  mkdir -p -- "${DEST}"
+  DEST="$(readlink -f -- "${DEST}")"
+elif [ -d "${DEST}" ]; then
+  DEST="$(readlink -f -- "${DEST}")"
+else
+  case "${DEST}" in
+    /*)
+      ;;
+    *)
+      DEST="${PWD}/${DEST}"
+      ;;
+  esac
+fi
 
 case "${DEST}/" in
-  "${HARNESS_DIR}/"*) die "refusing to clone inside harness directory (${HARNESS_DIR}); pass --dir .." 2 ;;
+  "${HARNESS_DIR}/"*)
+    die "refusing to clone inside harness directory (${HARNESS_DIR}); pass --dir .." 2
+    ;;
 esac
-[ ! -e "${DEST}/.git" ] || die "refusing to nest clones inside git repository (${DEST}); pass --dir <parent>" 2
+if [ -e "${DEST}/.git" ]; then
+  die "refusing to nest clones inside git repository (${DEST}); pass --dir <parent>" 2
+fi
 
 if [ "${INSTALL_HOOKS}" -eq 1 ]; then
-  for hk in pre-commit commit-msg pre-push; do
-    [ -x "${HOOKS_DIR}/${hk}" ] || die "missing executable hook ${HOOKS_DIR}/${hk} (pass --no-hooks to skip)" 1
+  for hook in pre-commit commit-msg pre-push; do
+    if [ ! -x "${HOOKS_DIR}/${hook}" ]; then
+      die "missing executable hook ${HOOKS_DIR}/${hook} (pass --no-hooks to skip)" 1
+    fi
   done
 fi
 
 SPEC_COMMIT=""
 if [ -f "${SPEC_PIN_FILE}" ]; then
-  SPEC_COMMIT="$(jq -er '.commit | select(type == "string" and length > 0)' "${SPEC_PIN_FILE}")" ||
-    die "invalid SPEC_PIN.json: ${SPEC_PIN_FILE}" 1
+  SPEC_COMMIT="$(
+    jq -er '.commit | select(type == "string" and length > 0)' "${SPEC_PIN_FILE}"
+  )" || die "invalid SPEC_PIN.json: ${SPEC_PIN_FILE}" 1
 fi
 
 TASKS_NUL="${TMP_DIR}/tasks.nul"
@@ -122,8 +227,16 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
    end)
   | map(.v as $v | ($v.local_path // "") as $lp | {
       name, kind,
-      dir: (if $lp == "" then ($dest + "/" + .name) elif ($lp | startswith("/")) then $lp else ($dest + "/" + $lp) end),
-      url: (if $cli_fork == 1 or (($v.origin_url // "") == "") then ($fb + "/" + .name + ".git") else $v.origin_url end),
+      dir: (
+        if $lp == "" then ($dest + "/" + .name)
+        elif ($lp | startswith("/")) then $lp
+        else ($dest + "/" + $lp) end
+      ),
+      url: (
+        if $cli_fork == 1 or (($v.origin_url // "") == "") then
+          ($fb + "/" + .name + ".git")
+        else $v.origin_url end
+      ),
       branch: (if $cli_branch == 1 then $br0 else ($v.active_branch // $br0) end),
       up: ($v.upstream // ""),
       up_push: (if ($v.upstream // "") == "" then "" else ($v.upstream_pushurl // $top_push) end),
@@ -134,85 +247,160 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
     if any($want[]; . == "") then error("empty repository name in --only") else . end |
     ([$rows[].name]) as $avail |
     ($want | map(select(. as $w | ($avail | index($w)) | not))) as $missing |
-    if ($missing | length) > 0 then error("--only repository not found in active roster: " + $missing[0]) else . end |
+    if ($missing | length) > 0 then
+      error("--only repository not found in active roster: " + $missing[0])
+    else . end |
     $rows | map(select(.name as $n | ($want | index($n)) != null))
   else $rows end |
   .[] | [.name, .kind, .dir, .url, .branch, .up, .up_push, .pin] | join("\u001f")
-' "${SOURCE_JSON}" > "${TMP_DIR}/tasks.txt" || die "failed to resolve repository roster" 2
-tr '\n' '\0' < "${TMP_DIR}/tasks.txt" > "${TASKS_NUL}"
+' "${SOURCE_JSON}" >"${TMP_DIR}/tasks.txt" || die "failed to resolve repository roster" 2
+tr '\n' '\0' <"${TMP_DIR}/tasks.txt" >"${TASKS_NUL}"
 
 [ -s "${TASKS_NUL}" ] || die "no active repositories to process" 1
-STATUS_DIR="${TMP_DIR}/status"; mkdir -p -- "${STATUS_DIR}"
-export CLONE_INSTALL_HOOKS="${INSTALL_HOOKS}" CLONE_HOOKS_DIR="${HOOKS_DIR}" CLONE_HARNESS_DIR="${HARNESS_DIR}"
-export CLONE_DRY_RUN="${DRY_RUN}" CLONE_BEST_EFFORT="${BEST_EFFORT}" CLONE_STATUS_DIR="${STATUS_DIR}" GIT_TERMINAL_PROMPT=0
+STATUS_DIR="${TMP_DIR}/status"
+mkdir -p -- "${STATUS_DIR}"
+export CLONE_INSTALL_HOOKS="${INSTALL_HOOKS}"
+export CLONE_HOOKS_DIR="${HOOKS_DIR}"
+export CLONE_HARNESS_DIR="${HARNESS_DIR}"
+export CLONE_DRY_RUN="${DRY_RUN}"
+export CLONE_BEST_EFFORT="${BEST_EFFORT}"
+export CLONE_STATUS_DIR="${STATUS_DIR}"
+export GIT_TERMINAL_PROMPT=0
 
 xargs -0 -P "${JOBS}" -n 1 sh -eu -c '
-  us="$(printf "\037")"; rec="$1"
-  name="${rec%%"${us}"*}"; rec="${rec#*"${us}"}"
-  kind="${rec%%"${us}"*}"; rec="${rec#*"${us}"}"
-  dir="${rec%%"${us}"*}"; rec="${rec#*"${us}"}"
-  url="${rec%%"${us}"*}"; rec="${rec#*"${us}"}"
-  branch="${rec%%"${us}"*}"; rec="${rec#*"${us}"}"
-  up_url="${rec%%"${us}"*}"; rec="${rec#*"${us}"}"
-  up_push="${rec%%"${us}"*}"; pin="${rec#*"${us}"}"
-  if [ "${dir}" = "${CLONE_HARNESS_DIR}" ]; then hooks_val="git-hooks"
-  elif [ "${dir%/*}" = "${CLONE_HARNESS_DIR%/*}" ]; then hooks_val="../${CLONE_HARNESS_DIR##*/}/git-hooks"
-  else hooks_val="${CLONE_HOOKS_DIR}"; fi
-  safe="$(printf "%s" "${name}" | tr "/" "_")"; cloned=0
+  sep="$(printf "\037")"
+  rec="$1"
+  name="${rec%%"${sep}"*}"
+  rec="${rec#*"${sep}"}"
+  kind="${rec%%"${sep}"*}"
+  rec="${rec#*"${sep}"}"
+  dir="${rec%%"${sep}"*}"
+  rec="${rec#*"${sep}"}"
+  url="${rec%%"${sep}"*}"
+  rec="${rec#*"${sep}"}"
+  branch="${rec%%"${sep}"*}"
+  rec="${rec#*"${sep}"}"
+  up_url="${rec%%"${sep}"*}"
+  rec="${rec#*"${sep}"}"
+  up_push="${rec%%"${sep}"*}"
+  pin="${rec#*"${sep}"}"
+
+  if [ "${dir}" = "${CLONE_HARNESS_DIR}" ]; then
+    hooks_val="git-hooks"
+  elif [ "${dir%/*}" = "${CLONE_HARNESS_DIR%/*}" ]; then
+    hooks_val="../${CLONE_HARNESS_DIR##*/}/git-hooks"
+  else
+    hooks_val="${CLONE_HOOKS_DIR}"
+  fi
+
+  safe="$(printf "%s" "${name}" | tr "/" "_")"
+  cloned=0
   if [ ! -e "${dir}/.git" ]; then
     if [ "${CLONE_DRY_RUN}" -eq 1 ]; then
-      printf "[DRY-RUN] clone %s -> %s (branch=%s)\n" "${url}" "${dir}" "${branch:-default}"; exit 0
+      printf "[DRY-RUN] clone %s -> %s (branch=%s)\n" "${url}" "${dir}" "${branch:-default}"
+      exit 0
     fi
-    mkdir -p -- "${dir%/*}"; rc=0; err_f="${CLONE_STATUS_DIR}/${safe}.err"
+    mkdir -p -- "${dir%/*}"
+    clone_rc=0
+    err_f="${CLONE_STATUS_DIR}/${safe}.err"
     if [ "${CLONE_BEST_EFFORT}" -eq 1 ]; then
-      git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${dir}" 2> "${err_f}" || rc=$?
-      if [ "${rc}" -ne 0 ]; then
+      git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${dir}" 2>"${err_f}" ||
+        clone_rc=$?
+      if [ "${clone_rc}" -ne 0 ]; then
         rm -rf -- "${dir}"
-        if grep -Eqi "(not found|could not read Username|404|does not appear to be a git repository)" "${err_f}"; then
+        not_found_pat="(not found|could not read Username|404|does not appear to be a git repository)"
+        if grep -Eqi "${not_found_pat}" "${err_f}"; then
           printf "[SKIP] %s (unavailable/404: %s)\n" "${name}" "${url}" >&2
-          printf "missing\n" > "${CLONE_STATUS_DIR}/${safe}.status"; exit 0
+          printf "missing\n" >"${CLONE_STATUS_DIR}/${safe}.status"
+          exit 0
         fi
-        cat -- "${err_f}" >&2; printf "clone-all.sh: ERROR: clone failed for %s (%s)\n" "${name}" "${url}" >&2; exit "${rc}"
+        cat -- "${err_f}" >&2
+        printf "clone-all.sh: ERROR: clone failed for %s (%s)\n" "${name}" "${url}" >&2
+        exit "${clone_rc}"
       fi
     else
       git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${dir}"
     fi
-    cloned=1; printf "cloned\n" > "${CLONE_STATUS_DIR}/${safe}.status"; printf "[CLONE] %s\n" "${name}"
+    cloned=1
+    printf "cloned\n" >"${CLONE_STATUS_DIR}/${safe}.status"
+    printf "[CLONE] %s\n" "${name}"
   else
-    git -C "${dir}" rev-parse --git-dir > /dev/null 2>&1 || { printf "clone-all.sh: ERROR: invalid git repo: %s\n" "${dir}" >&2; exit 1; }
-    printf "existing\n" > "${CLONE_STATUS_DIR}/${safe}.status"
-    [ "${CLONE_DRY_RUN}" -eq 1 ] && { printf "[SKIP] %s (already cloned)\n" "${name}"; exit 0; }
-    [ "${kind}" = "lean" ] || printf "[SKIP] %s (already cloned)\n" "${name}"
+    if ! git -C "${dir}" rev-parse --git-dir >/dev/null 2>&1; then
+      printf "clone-all.sh: ERROR: invalid git repo: %s\n" "${dir}" >&2
+      exit 1
+    fi
+    printf "existing\n" >"${CLONE_STATUS_DIR}/${safe}.status"
+    if [ "${CLONE_DRY_RUN}" -eq 1 ]; then
+      printf "[SKIP] %s (already cloned)\n" "${name}"
+      exit 0
+    fi
+    if [ "${kind}" != "lean" ]; then
+      printf "[SKIP] %s (already cloned)\n" "${name}"
+    fi
   fi
+
   if [ -n "${up_url}" ]; then
-    git -C "${dir}" remote get-url upstream > /dev/null 2>&1 || git -C "${dir}" remote add upstream -- "${up_url}"
-    [ -z "${up_push}" ] || git -C "${dir}" remote set-url --push upstream "${up_push}"
+    if ! git -C "${dir}" remote get-url upstream >/dev/null 2>&1; then
+      git -C "${dir}" remote add upstream -- "${up_url}"
+    fi
+    if [ -n "${up_push}" ]; then
+      git -C "${dir}" remote set-url --push upstream "${up_push}"
+    fi
   fi
+
   if [ "${kind}" = "lean" ] && [ -n "${pin}" ]; then
     want="$(git -C "${dir}" rev-parse --verify --quiet "${pin}^{commit}")" || want=""
     if [ "${cloned}" -eq 1 ]; then
-      [ -n "${want}" ] || { rm -rf -- "${dir}"; printf "clone-all.sh: ERROR: %s failed pin %s\n" "${name}" "${pin}" >&2; exit 1; }
+      if [ -z "${want}" ]; then
+        rm -rf -- "${dir}"
+        printf "clone-all.sh: ERROR: %s failed pin %s\n" "${name}" "${pin}" >&2
+        exit 1
+      fi
       git -C "${dir}" checkout --quiet --detach "${want}"
     else
       cur="$(git -C "${dir}" rev-parse HEAD)"
-      if [ "${cur}" = "${want}" ]; then printf "[SKIP] %s (at pin)\n" "${name}"
-      else printf "[WARN] %s HEAD=%s != pin %s\n" "${name}" "${cur}" "${pin}" >&2; fi
+      if [ "${cur}" = "${want}" ]; then
+        printf "[SKIP] %s (at pin)\n" "${name}"
+      else
+        printf "[WARN] %s HEAD=%s != pin %s\n" "${name}" "${cur}" "${pin}" >&2
+      fi
     fi
   fi
+
   if [ "${CLONE_INSTALL_HOOKS}" -ne 0 ]; then
     if [ -f "${dir}/.git" ]; then
-      wt="$(git -C "${dir}" config --bool --get extensions.worktreeConfig 2> /dev/null)" || wt=""
-      if [ "${wt}" = "true" ]; then git -C "${dir}" config --worktree core.hooksPath "${hooks_val}"
-      else printf "[WARN] %s: linked worktree without extensions.worktreeConfig=true; skipping hooksPath\n" "${name}" >&2; fi
-    else git -C "${dir}" config --local core.hooksPath "${hooks_val}"; fi
+      wt_cfg="$(git -C "${dir}" config --bool --get extensions.worktreeConfig 2>/dev/null)" ||
+        wt_cfg=""
+      if [ "${wt_cfg}" = "true" ]; then
+        git -C "${dir}" config --worktree core.hooksPath "${hooks_val}"
+      else
+        printf "[WARN] %s: linked worktree without extensions.worktreeConfig=true; skipping hooksPath\n" \
+          "${name}" >&2
+      fi
+    else
+      git -C "${dir}" config --local core.hooksPath "${hooks_val}"
+    fi
   fi
-' _ < "${TASKS_NUL}"
+' _ <"${TASKS_NUL}"
 
 if [ "${BEST_EFFORT}" -eq 1 ] && [ "${DRY_RUN}" -eq 0 ]; then
-  be_c=0; be_e=0; be_m=0
-  for sf in "${STATUS_DIR}"/*.status; do
-    [ -f "${sf}" ] || continue
-    case "$(cat -- "${sf}")" in cloned) be_c=$((be_c + 1)) ;; existing) be_e=$((be_e + 1)) ;; missing) be_m=$((be_m + 1)) ;; esac
+  be_c=0
+  be_e=0
+  be_m=0
+  for status_file in "${STATUS_DIR}"/*.status; do
+    [ -f "${status_file}" ] || continue
+    case "$(cat -- "${status_file}")" in
+      cloned)
+        be_c=$((be_c + 1))
+        ;;
+      existing)
+        be_e=$((be_e + 1))
+        ;;
+      missing)
+        be_m=$((be_m + 1))
+        ;;
+    esac
   done
-  printf 'clone-all.sh: summary: cloned=%d existing=%d skipped_unavailable=%d\n' "${be_c}" "${be_e}" "${be_m}"
+  printf 'clone-all.sh: summary: cloned=%d existing=%d skipped_unavailable=%d\n' \
+    "${be_c}" "${be_e}" "${be_m}"
 fi

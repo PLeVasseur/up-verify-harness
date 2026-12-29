@@ -22,7 +22,12 @@ fast repo="." *args:
 [doc("Full verification via up verify (prefix with UP_WRAP if set).")]
 [no-cd]
 verify repo="." *args:
-    w=(); IFS=' ' read -ra w <<< "${UP_WRAP}"; "${w[@]+"${w[@]}"}" "{{ UP }}" --repo "$1" verify "${@:2}"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset MIMALLOC_PURGE_DELAY
+    wrap=()
+    IFS=' ' read -ra wrap <<< "${UP_WRAP}"
+    exec "${wrap[@]+"${wrap[@]}"}" "{{ UP }}" --repo "$1" verify "${@:2}"
 
 [doc("Workspace layout, profile, and dependency boundary audit.")]
 [no-cd]
@@ -32,17 +37,32 @@ boundary repo="." *args:
 [doc("Formal extraction, Lean 4, and nanoda proof verification.")]
 [no-cd]
 proofs repo="." *args:
-    w=(); IFS=' ' read -ra w <<< "${UP_WRAP}"; "${w[@]+"${w[@]}"}" "{{ UP }}" --repo "$1" proofs "${@:2}"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset MIMALLOC_PURGE_DELAY
+    wrap=()
+    IFS=' ' read -ra wrap <<< "${UP_WRAP}"
+    exec "${wrap[@]+"${wrap[@]}"}" "{{ UP }}" --repo "$1" proofs "${@:2}"
 
 [doc("Bare-metal 5-ISA ELF, stack-budget, and optional QEMU audit.")]
 [no-cd]
 elf repo="." *args:
-    w=(); IFS=' ' read -ra w <<< "${UP_WRAP}"; "${w[@]+"${w[@]}"}" "{{ UP }}" --repo "$1" elf audit "${@:2}"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset MIMALLOC_PURGE_DELAY
+    wrap=()
+    IFS=' ' read -ra wrap <<< "${UP_WRAP}"
+    exec "${wrap[@]+"${wrap[@]}"}" "{{ UP }}" --repo "$1" elf audit "${@:2}"
 
 [doc("Sanitizer verification via up verify (default: asan).")]
 [no-cd]
 sanitize repo="." stage="asan" *args:
-    w=(); IFS=' ' read -ra w <<< "${UP_WRAP}"; "${w[@]+"${w[@]}"}" "{{ UP }}" --repo "$1" verify --stage "$2" "${@:3}"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset MIMALLOC_PURGE_DELAY
+    wrap=()
+    IFS=' ' read -ra wrap <<< "${UP_WRAP}"
+    exec "${wrap[@]+"${wrap[@]}"}" "{{ UP }}" --repo "$1" verify --stage "$2" "${@:3}"
 
 [doc("Fast read-only status summary across sibling repositories.")]
 [no-cd]
@@ -58,24 +78,43 @@ status root=workspace_root:
       printf 'no git repositories found under %s\n' "$1"
       exit 0
     fi
-    for g in "${dirs[@]}"; do
-      d="${g%/.git}"
-      name="${d##*/}"
-      if [[ "$d" == "." ]]; then name="${PWD##*/}"; fi
-      oid="none" br="detached" ab="+0/-0" dirty=0
+    for git_dir in "${dirs[@]}"; do
+      repo_dir="${git_dir%/.git}"
+      name="${repo_dir##*/}"
+      if [[ "$repo_dir" == "." ]]; then
+        name="${PWD##*/}"
+      fi
+      oid="none"
+      branch="detached"
+      ahead_behind="+0/-0"
+      dirty=0
       while IFS= read -r line; do
         case "$line" in
-          "# branch.oid "*) oid="${line#\# branch.oid }"; oid="${oid:0:12}" ;;
-          "# branch.head "*) br="${line#\# branch.head }" ;;
-          "# branch.ab "*) ab="${line#\# branch.ab }"; ab="${ab/ //}" ;;
-          "#"*) ;;
-          *) dirty=$((dirty + 1)) ;;
+          "# branch.oid "*)
+            oid="${line#\# branch.oid }"
+            oid="${oid:0:12}"
+            ;;
+          "# branch.head "*)
+            branch="${line#\# branch.head }"
+            ;;
+          "# branch.ab "*)
+            ahead_behind="${line#\# branch.ab }"
+            ahead_behind="${ahead_behind/ //}"
+            ;;
+          "#"*)
+            ;;
+          *)
+            dirty=$((dirty + 1))
+            ;;
         esac
-      done < <(git --no-optional-locks -C "$d" status --porcelain=v2 --branch \
+      done < <(git --no-optional-locks -C "$repo_dir" status --porcelain=v2 --branch \
         --ignore-submodules=none)
       state="CLEAN"
-      if (( dirty > 0 )); then state="DIRTY(${dirty})"; fi
-      printf '%-28s %-10s %-12s %-20s %s\n' "$name" "$state" "$oid" "$br" "$ab"
+      if (( dirty > 0 )); then
+        state="DIRTY(${dirty})"
+      fi
+      printf '%-28s %-10s %-12s %-20s %s\n' \
+        "$name" "$state" "$oid" "$branch" "$ahead_behind"
     done
 
 [doc("Read-only workstation readiness check.")]

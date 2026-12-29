@@ -12,8 +12,8 @@ cargo.binstall_native = false
 
 [env]
 _.path = [
-  "{{env.XDG_BIN_HOME | default(value=env.HOME ~ '/.local/bin')}}",
   "{{env.XDG_DATA_HOME | default(value=env.HOME ~ '/.local/share')}}/up/bin",
+  "{{env.XDG_BIN_HOME | default(value=env.HOME ~ '/.local/bin')}}",
   "{{env.XDG_DATA_HOME | default(value=env.HOME ~ '/.local/share')}}/up/toolchains/up/bin",
   "{{env.CARGO_HOME | default(value=env.HOME ~ '/.cargo')}}/bin",
   "{{env.ELAN_HOME | default(value=env.HOME ~ '/.elan')}}/bin",

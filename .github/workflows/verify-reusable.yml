@@ -6,18 +6,49 @@ name: Verify Reusable
 on:
   workflow_call:
     inputs:
-      harness-ref: { type: string, required: true }
-      harness-repo: { type: string, required: false, default: "eclipse-uprotocol/up-verify-harness" }
-      release-tag: { type: string, required: false, default: "v2.0.0" }
-      fork-git-org: { type: string, required: false, default: "" }
-      repo-role: { type: string, required: false, default: "" }
-      run-elf: { type: boolean, required: false, default: true }
-      elf-targets: { type: string, required: false, default: "all" }
-      run-miri-kani: { type: boolean, required: false, default: true }
-      run-proofs: { type: boolean, required: false, default: false }
-      run-diagnostics: { type: boolean, required: false, default: true }
+      harness-ref:
+        type: string
+        required: true
+      harness-repo:
+        type: string
+        required: false
+        default: "eclipse-uprotocol/up-verify-harness"
+      release-tag:
+        type: string
+        required: false
+        default: "v2.0.0"
+      fork-git-org:
+        type: string
+        required: false
+        default: ""
+      repo-role:
+        type: string
+        required: false
+        default: ""
+      run-elf:
+        type: boolean
+        required: false
+        default: true
+      elf-targets:
+        type: string
+        required: false
+        default: "all"
+      run-miri-kani:
+        type: boolean
+        required: false
+        default: true
+      run-proofs:
+        type: boolean
+        required: false
+        default: false
+      run-diagnostics:
+        type: boolean
+        required: false
+        default: true
 
-permissions: { contents: read }
+permissions:
+  contents: read
+
 concurrency:
   group: "verify-${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -27,7 +58,9 @@ env:
   UP_HARNESS_REPO: "${{ inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}"
   UP_RELEASE_TAG: "${{ inputs.release-tag }}"
   UP_REPO_ROLE: "${{ inputs.repo-role }}"
-  UP_DISCLOSURES: "PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO · QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false"
+  UP_DISCLOSURES: >-
+    PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
+    QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
 
 jobs:
   verify-fast:
@@ -36,16 +69,21 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: repo, fetch-depth: "${{ github.event_name == 'pull_request' && '0' || '1' }}" }
+        with:
+          path: repo
+          fetch-depth: "${{ github.event_name == 'pull_request' && '0' || '1' }}"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "${{ inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}"
           ref: "${{ inputs.harness-ref }}"
           path: harness
+
       - uses: ./harness/.github/actions/ci-setup
         with:
           lane: fast
           fork-git-org: "${{ inputs.fork-git-org }}"
+
       - name: Run fast verification
         shell: bash
         env:
@@ -55,19 +93,23 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            msg="$(mktemp)"; revs="$(mktemp)"
+            msg="$(mktemp)"
+            revs="$(mktemp)"
             trap 'rm -f "$msg" "$revs"' EXIT
-            git -C repo rev-list --no-merges "${PR_BASE}..${PR_HEAD}" > "$revs"
+            git -C repo rev-list --no-merges "${PR_BASE}..${PR_HEAD}" >"$revs"
             while IFS= read -r sha; do
-              git -C repo log -1 --format=%B "$sha" > "$msg"
+              git -C repo log -1 --format=%B "$sha" >"$msg"
               up git-hook --repo repo commit-msg --no-strip "$msg"
-            done < "$revs"
+            done <"$revs"
           fi
           up verify --repo repo --stage boundary,fmt,clippy,doc,nextest,deny,machete,check32
+
       - name: Record mandatory disclosures
         if: always()
         shell: bash
-        run: printf '### verify-fast\n> %s\n' "$UP_DISCLOSURES" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        run: |
+          printf '### verify-fast\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
 
   verify-diagnostics:
     if: github.event_name != 'pull_request_target' && inputs.run-diagnostics
@@ -75,32 +117,37 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: repo, fetch-depth: 1 }
+        with:
+          path: repo
+          fetch-depth: 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "${{ inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}"
           ref: "${{ inputs.harness-ref }}"
           path: harness
+
       - uses: ./harness/.github/actions/ci-setup
-        with: { lane: diagnostics }
+        with:
+          lane: diagnostics
+
       - name: Run diagnostics verification
         shell: bash
         run: |
           set -euo pipefail
           up verify --repo repo --stage hack
           if [ -f repo/qm/Cargo.toml ]; then
-            CARGO_PROFILE_DEV_DEBUG=1 CARGO_PROFILE_TEST_DEBUG=1 up verify --repo repo --stage asan,tsan
+            CARGO_PROFILE_DEV_DEBUG=1 CARGO_PROFILE_TEST_DEBUG=1 \
+              up verify --repo repo --stage asan,tsan
           fi
-          for mf in repo/verification/diagnostics/*/Cargo.toml; do
-            [ -f "$mf" ] || continue
-            lane="$(basename "$(dirname "$mf")")"
-            CARGO_TARGET_DIR="$HOME/.cache/up/target/diag/$lane" \
-              cargo +1.100.1 test --offline --locked --manifest-path "$mf" --all-targets --all-features
-          done
+          up verify --repo repo --stage diagnostics
+
       - name: Record mandatory disclosures
         if: always()
         shell: bash
-        run: printf '### verify-diagnostics\n> %s\n' "$UP_DISCLOSURES" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        run: |
+          printf '### verify-diagnostics\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
 
   verify-elf:
     if: github.event_name != 'pull_request_target' && inputs.run-elf
@@ -108,30 +155,47 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: repo, fetch-depth: 1 }
+        with:
+          path: repo
+          fetch-depth: 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "${{ inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}"
           ref: "${{ inputs.harness-ref }}"
           path: harness
+
       - uses: ./harness/.github/actions/ci-setup
-        with: { lane: elf, install-mise: "false" }
+        with:
+          lane: elf
+          install-mise: "false"
+
       - name: Install QEMU and run ELF verification
         shell: bash
         env:
           ELF_TARGETS: "${{ inputs.elf-targets || 'all' }}"
         run: |
           set -euo pipefail
-          [[ "$ELF_TARGETS" =~ ^[A-Za-z0-9._,-]+$ ]] || { echo "::error::Invalid elf-targets: $ELF_TARGETS"; exit 1; }
-          [ -d repo/safety-core ] || [ -d repo/safety-bindings ] || { echo "::error::run-elf=true requires safety-core/ or safety-bindings/"; exit 1; }
+          if ! [[ "$ELF_TARGETS" =~ ^[A-Za-z0-9._,-]+$ ]]; then
+            echo "::error::Invalid elf-targets: $ELF_TARGETS"
+            exit 1
+          fi
+          if [ ! -d repo/safety-core ] && [ ! -d repo/safety-bindings ]; then
+            echo "::error::run-elf=true requires safety-core/ or safety-bindings/"
+            exit 1
+          fi
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-misc
           command -v qemu-system-arm qemu-system-aarch64 qemu-system-riscv32 >/dev/null
-          up verify --repo repo --stage elf --elf-targets "$ELF_TARGETS" -- --qemu --stack-budget 4096
+          up verify --repo repo --stage elf --elf-targets "$ELF_TARGETS" \
+            -- --qemu --stack-budget 4096
+
       - name: Record mandatory disclosures
         if: always()
         shell: bash
-        run: printf '### verify-elf\n> %s\n' "$UP_DISCLOSURES" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        run: |
+          printf '### verify-elf\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
 
   verify-proofs:
     if: github.event_name != 'pull_request_target' && inputs.run-proofs
@@ -139,21 +203,31 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: repo, fetch-depth: 1 }
+        with:
+          path: repo
+          fetch-depth: 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "${{ inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}"
           ref: "${{ inputs.harness-ref }}"
           path: harness
+
       - uses: ./harness/.github/actions/ci-setup
-        with: { lane: proofs, install-mise: "false" }
+        with:
+          lane: proofs
+          install-mise: "false"
+
       - name: Run Lean 4 / Aeneas / nanoda proof verification
         shell: bash
         run: up verify --repo repo --stage proofs
+
       - name: Record mandatory disclosures
         if: always()
         shell: bash
-        run: printf '### verify-proofs\n> %s\n' "$UP_DISCLOSURES" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        run: |
+          printf '### verify-proofs\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
 
   verify-miri-kani:
     if: github.event_name != 'pull_request_target' && inputs.run-miri-kani
@@ -161,18 +235,28 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: repo, fetch-depth: 1 }
+        with:
+          path: repo
+          fetch-depth: 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "${{ inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}"
           ref: "${{ inputs.harness-ref }}"
           path: harness
+
       - uses: ./harness/.github/actions/ci-setup
-        with: { lane: miri-kani, install-mise: "false" }
+        with:
+          lane: miri-kani
+          install-mise: "false"
+
       - name: Run Miri and Kani verification
         shell: bash
         run: up verify --repo repo --stage miri,kani
+
       - name: Record mandatory disclosures
         if: always()
         shell: bash
-        run: printf '### verify-miri-kani\n> %s\n' "$UP_DISCLOSURES" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        run: |
+          printf '### verify-miri-kani\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
