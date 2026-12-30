@@ -588,6 +588,10 @@ pub(crate) fn canonical_or(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+pub(crate) fn absolutize_path(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 pub(crate) fn os_env(key: &str) -> Option<OsString> {
     env::var_os(key)
 }
@@ -842,7 +846,7 @@ pub fn warm_target_dir_with<F: Fn(&str) -> Option<OsString>>(
                 .join("up/target")
         });
     let key = fnv1a_64(canonical_or(repo).as_os_str().as_encoded_bytes());
-    let dir = base.join(format!("{key:016x}")).join(ws).join(lane);
+    let dir = std::path::absolute(base.join(format!("{key:016x}")).join(ws).join(lane))?;
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -1258,6 +1262,32 @@ mod tests {
         })
         .unwrap();
         assert!(from_up.starts_with(&up_tgt) && from_up.ends_with(Path::new("qm/nextest")));
+
+        let cwd = env::current_dir().unwrap();
+        let mut rel_to_tmp = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel_to_tmp.push("..");
+        }
+        for comp in tmp.path().components().skip(1) {
+            rel_to_tmp.push(comp);
+        }
+        let rel_cargo_tgt = rel_to_tmp.join("rel-cargo-target");
+        assert!(!rel_cargo_tgt.is_absolute());
+        let from_rel = warm_target_dir_with(&repo, "qm", "nextest", |k| {
+            (k == "CARGO_TARGET_DIR").then(|| rel_cargo_tgt.as_os_str().to_os_string())
+        })
+        .unwrap();
+        assert!(from_rel.is_absolute());
+        assert!(from_rel.is_dir());
+        assert_eq!(
+            fs::canonicalize(&from_rel).unwrap(),
+            fs::canonicalize(tmp.path().join("rel-cargo-target"))
+                .unwrap()
+                .join(format!(
+                    "{:016x}/qm/nextest",
+                    fnv1a_64(canonical_or(&repo).as_os_str().as_encoded_bytes())
+                ))
+        );
     }
 
     #[test]

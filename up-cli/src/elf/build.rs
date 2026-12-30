@@ -14,8 +14,8 @@ use regex::Regex;
 use tempfile::TempDir;
 
 use crate::common::{
-    CliError, Failure, canonical_or, configure_warm_cargo, find_rust_tool, find_tool, fnv1a_64,
-    format_cmd_failure, run_cmd_capture, strip_rust_comments_and_strings,
+    CliError, Failure, absolutize_path, canonical_or, configure_warm_cargo, find_rust_tool,
+    find_tool, fnv1a_64, format_cmd_failure, run_cmd_capture, strip_rust_comments_and_strings,
 };
 use crate::elf::targets::{QemuMachine, TargetSpec};
 
@@ -234,14 +234,16 @@ pub fn resolve_cache_root_with<F: Fn(&str) -> Option<OsString>>(
     env_get: F,
 ) -> PathBuf {
     let get = |k: &str| env_get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    cli.map(PathBuf::from)
+    let root = cli
+        .map(PathBuf::from)
         .or_else(|| get("UP_ELF_CACHE_DIR"))
         .or_else(|| get("UP_TARGET_DIR").map(|d| d.join("elf-target")))
         .or_else(|| get("CARGO_TARGET_DIR").map(|d| d.join("elf-target")))
         .or_else(|| get("XDG_CACHE_HOME").map(|d| d.join("up/elf-target")))
         .or_else(|| get("HOME").map(|h| h.join(".cache/up/elf-target")))
         .unwrap_or_else(|| env::temp_dir().join("up/elf-target"))
-        .join(key)
+        .join(key);
+    absolutize_path(root)
 }
 
 pub fn resolve_cache_root(cli: Option<&Path>, key: &str) -> PathBuf {
@@ -821,7 +823,8 @@ pub fn build_target(
         let _ = fs::copy(lock, root.join("Cargo.lock"));
     }
 
-    let cache_dir = target_cache_dir(cfg.cache_root, &sub.crate_dir, tgt.triple);
+    let cache_dir =
+        std::path::absolute(target_cache_dir(cfg.cache_root, &sub.crate_dir, tgt.triple))?;
     fs::create_dir_all(&cache_dir)?;
     let mut cmd = toolchain_command(&cfg.tc.cargo, &cfg.tc.channel);
     let base = "-Z build-std=core build --offline --release --target";
@@ -1184,6 +1187,17 @@ mod tests {
             }),
             cargo_tgt.join("elf-target/1.100.1-ab")
         );
+        let rel_target = resolve_cache_root_with(None, "1.100.1-ab", |k| {
+            (k == "CARGO_TARGET_DIR").then(|| OsString::from("relative-target"))
+        });
+        assert!(rel_target.is_absolute());
+        assert_eq!(
+            rel_target,
+            std::path::absolute("relative-target/elf-target/1.100.1-ab").unwrap()
+        );
+        let rel_cli = resolve_cache_root_with(Some(Path::new("rel-cli")), "1.100.1-ab", |_| None);
+        assert!(rel_cli.is_absolute());
+        assert_eq!(rel_cli, std::path::absolute("rel-cli/1.100.1-ab").unwrap());
 
         let src = "// pub fn up_audit_entry() {}\n/* pub fn up_audit_entry() {} /* nested */ */\nconst S: &str = \"/* pub fn up_audit_entry() {}\";\npub fn uvh_audit_entry() {}\n";
         assert_eq!(

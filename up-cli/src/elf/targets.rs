@@ -122,8 +122,8 @@ pub const TARGETS: &[TargetSpec] = &[
     TargetSpec {
         triple: "armv8r-none-eabihf",
         isa: Isa::Arm,
-        rom_origin: 0x0800_0000,
-        ram_origin: 0x2000_0000,
+        rom_origin: 0x0,
+        ram_origin: 0x0040_0000,
         text_fill: "=0x00f020e3",
         irq_reserve: 160,
         qemu: Some(QemuMachine::CortexR52),
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(r5.qemu, Some(QemuMachine::CortexR5));
         assert_eq!(QemuMachine::CortexR5.binary(), "qemu-system-arm");
         let r52 = find_target("armv8r-none-eabihf").unwrap();
-        assert_eq!((r52.rom_origin, r52.ram_origin), (0x0800_0000, 0x2000_0000));
+        assert_eq!((r52.rom_origin, r52.ram_origin), (0x0, 0x0040_0000));
         assert_eq!(r52.qemu, Some(QemuMachine::CortexR52));
         assert_eq!(QemuMachine::CortexR52.binary(), "qemu-system-arm");
     }

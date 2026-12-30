@@ -219,7 +219,9 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
   --argjson cli_branch "${CLI_BRANCH}" --arg spec_pin "${SPEC_COMMIT}" --arg only_csv "${ONLY_CSV}" '
   def rtrim: sub("/+$"; "");
   def to_https:
-    if startswith("ssh://git@") then sub("^ssh://git@"; "https://")
+    if startswith("ssh://git@") then
+      sub("^ssh://git@(?<h>[^/:]+)(:[0-9]+)?(?<t>/|$)";
+        "https://\(.h)\(.t)")
     elif startswith("git@") and contains(":") then "https://" + (ltrimstr("git@") | sub(":"; "/"))
     else . end;
   def norm_path:

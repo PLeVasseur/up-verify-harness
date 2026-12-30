@@ -25,7 +25,7 @@ use walkdir::WalkDir;
 
 use crate::cli::{Cli, Command as CliCommand, ElfArgs, ElfCommand, VerifyArgs};
 use crate::common::{
-    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, config_dir_for,
+    CheckResult, CliError, Ctx, Failure, RunOutcome, absolutize_path, canonical_or, config_dir_for,
     configure_warm_cargo, env_path, exe_dir, find_rust_tool, find_tool, find_tool_with, fnv1a_64,
     format_cmd_failure, is_executable_file, materialize_builtin_config_dir, os_env,
     path_with_cargo_bin, prepend_path, resolve_cargo_incremental, resolve_jobs,
@@ -309,6 +309,14 @@ fn eval_spec_audit_output(
     if success {
         return match validate_lean_check_ok_json(stdout) {
             LeanCheckJson::Ok(v) => Ok(v),
+            LeanCheckJson::Outdated { parsed, reason } => {
+                let detail = format!(
+                    "lean.spec-audit: {}",
+                    reason.lines().next().unwrap_or(&reason)
+                );
+                let failure = Failure::new("UP_LEAN_CHECK_OUTDATED", reason).with_next(TIER2_HINT);
+                Err((Some(parsed), detail, vec![failure]))
+            }
             LeanCheckJson::Invalid { parsed, reason } => {
                 let msg = format_invalid_lean_check_msg(parsed.as_ref(), reason, stdout, stderr);
                 let detail = format!("lean.spec-audit: {}", msg.lines().next().unwrap_or(&msg));
@@ -379,17 +387,15 @@ fn finalize_sanitizer_totals(out: &mut StageOut) {
 fn finalize_test_totals(out: &mut StageOut) {
     for (&stage, stats) in &out.test_stats {
         if stats.runs > 0 && !stats.failed && stats.passed == 0 {
-            let unit = if stage == "diagnostics" {
-                "diagnostic lane(s)"
-            } else {
-                "workspace(s)"
+            let (code, unit) = match stage {
+                "diagnostics" => ("ZERO_TESTS_EXECUTED", "diagnostic lane(s)"),
+                "careful" => ("CAREFUL_NO_TESTS_EXECUTED", "target(s)"),
+                _ => ("ZERO_TESTS_EXECUTED", "workspace(s)"),
             };
             let msg = format!("{stage}: 0 tests executed across {} {unit}", stats.runs);
             out.checks.push(CheckResult::fail(stage, 0, &msg));
-            out.failures.push(
-                Failure::new("ZERO_TESTS_EXECUTED", msg)
-                    .with_next(format!("up verify --stage {stage}")),
-            );
+            out.failures
+                .push(Failure::new(code, msg).with_next(format!("up verify --stage {stage}")));
         }
     }
 }
@@ -403,7 +409,7 @@ enum Job<'a> {
     Kani(&'a Workspace, &'static str, &'static str),
     Miri(&'a Workspace, bool),
     San(&'a Workspace, SanitizerKind),
-    Careful(&'a str, &'a Path, bool),
+    Careful(&'a str, &'a Path, bool, bool),
 }
 
 impl Job<'_> {
@@ -419,8 +425,8 @@ impl Job<'_> {
             Job::Diag(name, _) => format!("diagnostics.{name}"),
             Job::Miri(ws, tb) => format!("{}.{}", miri_lane(*tb), ws.label),
             Job::San(ws, kind) => format!("{}.{}", kind.name(), ws.label),
-            Job::Careful(name, _, true) => format!("careful.diagnostics.{name}"),
-            Job::Careful(label, _, false) => format!("careful.{label}"),
+            Job::Careful(name, _, true, _) => format!("careful.diagnostics.{name}"),
+            Job::Careful(label, _, false, _) => format!("careful.{label}"),
         }
     }
 
@@ -1120,19 +1126,10 @@ impl Runner<'_> {
                         ));
                     } else {
                         let _ = need("cargo-careful", CAREFUL_HINT)?;
-                        for w in wss {
-                            if w.is_safety() && workspace_forbids_unsafe(&w.dir) {
-                                out.checks.push(CheckResult::skip(
-                                    format!("careful.{}", w.label),
-                                    0,
-                                    "SKIP: forbid_unsafe_zero_external_deps",
-                                ));
-                            } else {
-                                items.push(Job::Careful(w.label, w.dir.as_path(), false));
-                            }
-                        }
-                        for (name, dir) in lanes {
-                            items.push(Job::Careful(name.as_str(), dir.as_path(), true));
+                        let targets = plan_careful_targets(wss, lanes, out);
+                        let multi_target = targets.len() > 1;
+                        for (label, dir, is_diag) in targets {
+                            items.push(Job::Careful(label, dir, is_diag, multi_target));
                         }
                     }
                 }
@@ -1270,6 +1267,7 @@ impl Runner<'_> {
         let test_stage = match &item {
             Job::Core(_, list) if list.contains(&"nextest") => Some("nextest"),
             Job::Diag(..) => Some("diagnostics"),
+            Job::Careful(..) => Some("careful"),
             _ => None,
         };
         let res = match item {
@@ -1302,8 +1300,8 @@ impl Runner<'_> {
             Job::Kani(ws, lane, flag) => self.run_kani(ws, lane, flag, jobs, &mut out),
             Job::Miri(ws, tb) => self.run_miri(ws, tb, jobs, &mut out),
             Job::San(ws, kind) => self.run_san(ws, kind, jobs, &mut out),
-            Job::Careful(label, dir, is_diag) => {
-                self.run_careful(label, dir, is_diag, jobs, &mut out)
+            Job::Careful(label, dir, is_diag, multi_target) => {
+                self.run_careful(label, dir, is_diag, multi_target, jobs, &mut out)
             }
         };
         if let Err(err) = res {
@@ -1702,6 +1700,7 @@ impl Runner<'_> {
         label: &str,
         dir: &Path,
         is_diag: bool,
+        multi_target: bool,
         j: usize,
         out: &mut StageOut,
     ) -> Result<(), CliError> {
@@ -1714,15 +1713,25 @@ impl Runner<'_> {
             j,
             self.extra,
         )?;
-        let allow_filtered = !self.extra.is_empty() && (self.multi_ws || self.multi_diag);
-        self.exec_checked(
+        let allow_filtered = !self.extra.is_empty() && multi_target;
+        let mut passed_count = 0u64;
+        let ok = self.exec_checked(
             out,
             &id,
             "CAREFUL_FAILED",
             &mut c,
             "up verify --stage careful".into(),
-            |stdout, _| check_libtest_summary(&id, "careful", stdout, allow_filtered),
+            |stdout, _| {
+                let (detail, passed) =
+                    check_libtest_summary_counts(&id, "careful", stdout, allow_filtered)?;
+                passed_count = passed;
+                Ok(detail)
+            },
         );
+        out.test_stats
+            .entry("careful")
+            .or_default()
+            .record(passed_count, ok);
         Ok(())
     }
 
@@ -1895,6 +1904,9 @@ impl Runner<'_> {
     fn run_lean(&self, jobs: usize, out: &mut StageOut) -> Result<(), CliError> {
         let (root, lake_args) = parse_lean_extra(self.extra)?;
         check_lake_symlinks(self.repo, "", "up verify --stage lean")?;
+        if root.is_none() {
+            clean_project_lean_build_outputs(self.repo)?;
+        }
         prune_orphan_lake_artifacts(self.repo)?;
         let (lake, sr) = resolve_pinned_lake_and_sysroot()?;
         let (ulc, eb, nb) = resolve_lean_stage_tools_with(&os_env, exe_dir().as_deref())?;
@@ -2065,6 +2077,47 @@ impl Runner<'_> {
 
 // --- Cargo, Miri, Kani, Sanitizer & Lean Helpers ---
 
+fn plan_careful_targets<'a>(
+    wss: &'a [Workspace],
+    lanes: &'a [(String, PathBuf)],
+    out: &mut StageOut,
+) -> Vec<(&'a str, &'a Path, bool)> {
+    let mut targets = Vec::new();
+    for w in wss {
+        if w.is_safety() && workspace_forbids_unsafe(&w.dir) {
+            out.checks.push(CheckResult::skip(
+                format!("careful.{}", w.label),
+                0,
+                "SKIP: forbid_unsafe_zero_external_deps",
+            ));
+        } else {
+            targets.push((w.label, w.dir.as_path(), false));
+        }
+    }
+    for (name, dir) in lanes {
+        targets.push((name.as_str(), dir.as_path(), true));
+    }
+    targets
+}
+
+/// Remove project-local `.lake/build/lib/lean` before a full default `lean` build so stale
+/// `.olean` files from dropped imports cannot mask `ORPHAN_LEAN_FILE`. Never touches
+/// `.lake/packages` or external read-only dependency stores.
+fn clean_project_lean_build_outputs(repo: &Path) -> Result<(), CliError> {
+    let lean_lib = repo.join(".lake/build/lib/lean");
+    match fs::symlink_metadata(&lean_lib) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => {
+            fs::remove_file(&lean_lib)?;
+        }
+        Ok(_) => {
+            fs::remove_dir_all(&lean_lib)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CliError::from(e)),
+    }
+    Ok(())
+}
+
 fn fmt_fix_hint(ws: &Workspace, tc: &str) -> String {
     if ws.label == "root" {
         format!("cargo {tc} fmt --all")
@@ -2093,7 +2146,7 @@ fn resolve_miri_sysroot_dir_with<F: Fn(&str) -> Option<OsString>>(
     env_lookup: F,
 ) -> PathBuf {
     if let Some(p) = env_path(&env_lookup, "MIRI_SYSROOT") {
-        return p;
+        return absolutize_path(p);
     }
     let base = env_path(&env_lookup, "UP_TARGET_DIR")
         .or_else(|| env_path(&env_lookup, "CARGO_TARGET_DIR"))
@@ -2103,7 +2156,7 @@ fn resolve_miri_sysroot_dir_with<F: Fn(&str) -> Option<OsString>>(
                 .unwrap_or_else(env::temp_dir)
                 .join("up")
         });
-    base.join("miri-sysroot").join(key)
+    absolutize_path(base.join("miri-sysroot").join(key))
 }
 
 fn build_miri_command(
@@ -2173,6 +2226,7 @@ fn ensure_miri_sysroot_at<F: FnOnce(&Path) -> Result<(), CliError>>(
     dir: PathBuf,
     setup: F,
 ) -> Result<PathBuf, CliError> {
+    let dir = std::path::absolute(&dir)?;
     if dir.join("lib").is_dir() {
         return Ok(dir);
     }
@@ -2987,9 +3041,19 @@ fn check_libtest_summary_counts(
     allow_filtered: bool,
 ) -> Result<(String, u64), Failure> {
     let (passed, ignored, filtered) = parse_libtest_summary(stdout).unwrap_or_default();
+    let prefix: String = tool
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if ignored > 0 {
         return Err(Failure::new(
-            format!("{}_TESTS_IGNORED", tool.to_ascii_uppercase()),
+            format!("{prefix}_TESTS_IGNORED"),
             format!("{id}: {ignored} test(s) ignored under {tool} ({passed} passed)"),
         )
         .with_next(format!(
@@ -2998,7 +3062,7 @@ fn check_libtest_summary_counts(
     }
     if passed == 0 && !(allow_filtered && filtered > 0) {
         return Err(Failure::new(
-            format!("{}_NO_TESTS_EXECUTED", tool.to_ascii_uppercase()),
+            format!("{prefix}_NO_TESTS_EXECUTED"),
             format!("{id}: 0 tests executed under {tool}"),
         )
         .with_next(format!(
@@ -4852,20 +4916,33 @@ mod tests {
     #[test]
     fn spec_audit_output_fails_closed_on_missing_or_malformed_json() {
         let valid = "ROOTS_READY UPProtocol.Spec.ok\n\
-            {\"ok\":true,\"roots\":[\"UPProtocol\"],\"errors\":[]}\n";
+            {\"ok\":true,\"roots\":[\"UPProtocol\"],\"checked_modules\":[\"UPProtocol\"],\"errors\":[]}\n";
         let ok_val = eval_spec_audit_output(true, valid, "").unwrap();
         assert_eq!(ok_val["ok"], json!(true));
+
+        let (_, detail_outdated, fail_outdated) = eval_spec_audit_output(
+            true,
+            "ROOTS_READY UPProtocol.Spec.ok\n{\"ok\":true,\"version\":\"0.1.0-thin\",\"roots\":[\"UPProtocol\"],\"errors\":[]}\n",
+            "",
+        )
+        .unwrap_err();
+        assert!(!detail_outdated.contains('\n'));
+        assert_eq!(fail_outdated.len(), 1);
+        assert_eq!(fail_outdated[0].code, "UP_LEAN_CHECK_OUTDATED");
+        assert!(fail_outdated[0].message.contains("checked_modules"));
 
         for raw in [
             "",
             "ROOTS_READY UPProtocol.Spec.ok\n",
             "not json\n",
             "{\"ok\":true,\"errors\":[]\n",
-            "{\"ok\":true,\"errors\":[]}\ntrailing\n",
+            "{\"ok\":true,\"checked_modules\":[],\"errors\":[]}\ntrailing\n",
             "{}\n",
             "{\"ok\":true}\n",
             "{\"ok\":\"true\",\"errors\":[]}\n",
             "{\"ok\":true,\"errors\":\"none\"}\n",
+            "{\"ok\":true,\"checked_modules\":\"UPProtocol\",\"errors\":[]}\n",
+            "{\"ok\":true,\"checked_modules\":[42],\"errors\":[]}\n",
         ] {
             let (_, detail, failures) = eval_spec_audit_output(true, raw, "").unwrap_err();
             assert!(!detail.contains('\n'));
@@ -5388,6 +5465,37 @@ mod tests {
             }),
             xdg.join("up/miri-sysroot/key1")
         );
+        let rel_miri = resolve_miri_sysroot_dir_with("key1", |k| {
+            (k == "MIRI_SYSROOT").then(|| OsString::from("rel-miri-sysroot"))
+        });
+        assert!(rel_miri.is_absolute());
+        assert_eq!(rel_miri, std::path::absolute("rel-miri-sysroot").unwrap());
+        let rel_tgt_miri = resolve_miri_sysroot_dir_with("key1", |k| {
+            (k == "CARGO_TARGET_DIR").then(|| OsString::from("rel-target"))
+        });
+        assert!(rel_tgt_miri.is_absolute());
+        assert_eq!(
+            rel_tgt_miri,
+            std::path::absolute("rel-target/miri-sysroot/key1").unwrap()
+        );
+        let miri_dest = tmp.path().join("rel-miri-populated");
+        let cwd = env::current_dir().unwrap();
+        let mut rel_dest = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel_dest.push("..");
+        }
+        for comp in miri_dest.components().skip(1) {
+            rel_dest.push(comp);
+        }
+        assert!(!rel_dest.is_absolute());
+        let got_miri = ensure_miri_sysroot_at(rel_dest, |staging| {
+            assert!(staging.is_absolute());
+            fs::create_dir_all(staging.join("lib"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(got_miri.is_absolute());
+        assert!(miri_dest.join("lib").is_dir());
 
         let w = ws("safety-bindings", tmp.path().to_path_buf());
         let miri_cmd = build_miri_command(
@@ -5563,5 +5671,146 @@ mod tests {
             plan_stages(&explicit, tmp.path(), &wss).unwrap(),
             vec!["careful"]
         );
+    }
+
+    #[test]
+    fn clean_project_lean_build_outputs_removes_stale_oleans_and_preserves_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let stale_olean = repo.join(".lake/build/lib/lean/UPProtocol/Thm/Basics/OrphanWarm.olean");
+        let pkg_file = repo.join(".lake/packages/dep/.lake/build/lib/lean/Dep.olean");
+        wr(
+            repo,
+            "UPProtocol/Thm/Basics/OrphanWarm.lean",
+            "theorem bad : 1 = 2 := rfl\n",
+        );
+        wr(
+            repo,
+            ".lake/build/lib/lean/UPProtocol/Thm/Basics/OrphanWarm.olean",
+            "stale",
+        );
+        wr(
+            repo,
+            ".lake/packages/dep/.lake/build/lib/lean/Dep.olean",
+            "keep",
+        );
+
+        clean_project_lean_build_outputs(repo).unwrap();
+        assert!(!stale_olean.exists());
+        assert!(!repo.join(".lake/build/lib/lean").exists());
+        assert!(pkg_file.is_file());
+        // Idempotent when `.lake/build/lib/lean` is already absent.
+        clean_project_lean_build_outputs(repo).unwrap();
+    }
+
+    #[test]
+    fn careful_filtered_anti_vacuity_and_check32_qemu_ppc_error_codes() {
+        let lib_one =
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let lib_filt =
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out\n";
+        let lib_ign =
+            "test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out\n";
+
+        // Normalized error code prefixes for non-alphanumeric tool names (`check32.qemu-ppc`).
+        let ppc_zero = check_libtest_summary_counts(
+            "check32.qm.qemu-ppc",
+            "check32.qemu-ppc",
+            lib_filt,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(ppc_zero.code, "CHECK32_QEMU_PPC_NO_TESTS_EXECUTED");
+        let ppc_ign =
+            check_libtest_summary_counts("check32.qm.qemu-ppc", "check32.qemu-ppc", lib_ign, true)
+                .unwrap_err();
+        assert_eq!(ppc_ign.code, "CHECK32_QEMU_PPC_TESTS_IGNORED");
+
+        // Runnable careful target planning: 1 runnable ws + 1 diagnostic lane -> 2 targets (multi_target).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        wr(
+            root,
+            "safety-core/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/c\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        );
+        wr(
+            root,
+            "safety-core/crates/c/Cargo.toml",
+            "[package]\nname = \"c\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n",
+        );
+        wr(
+            root,
+            "safety-core/crates/c/src/lib.rs",
+            "#![forbid(unsafe_code)]\n",
+        );
+        wr(root, "qm/Cargo.toml", "[workspace]\n");
+        wr(
+            root,
+            "verification/diagnostics/smoke/Cargo.toml",
+            "[workspace]\n[package]\nname = \"smoke\"\nversion = \"0.1.0\"\n",
+        );
+
+        let wss = discover_workspaces(root);
+        let lanes = discover_diagnostic_lanes(root);
+        let mut plan_out = StageOut::default();
+        let targets = plan_careful_targets(&wss, &lanes, &mut plan_out);
+        assert_eq!(targets.len(), 2);
+        assert!(
+            plan_out
+                .checks
+                .iter()
+                .any(|c| { c.id == "careful.safety-core" && c.status == "SKIP" })
+        );
+
+        // All-skipped safety-core-only repo yields 0 runnable targets and clean PASS.
+        let mut skip_out = StageOut::default();
+        let skip_targets = plan_careful_targets(&wss[..1], &[], &mut skip_out);
+        assert!(skip_targets.is_empty());
+        finalize_test_totals(&mut skip_out);
+        assert!(skip_out.failures.is_empty());
+
+        let run_careful_pair = |out_a: &str, out_b: &str| {
+            let mut acc = StageOut::default();
+            for (id, stdout) in [("careful.qm", out_a), ("careful.diagnostics.smoke", out_b)] {
+                let mut part = StageOut::default();
+                match check_libtest_summary_counts(id, "careful", stdout, true) {
+                    Ok((detail, passed)) => {
+                        part.checks.push(CheckResult::pass(id, 1, detail));
+                        part.test_stats
+                            .entry("careful")
+                            .or_default()
+                            .record(passed, true);
+                    }
+                    Err(failure) => {
+                        part.checks.push(CheckResult::fail(id, 1, &failure.message));
+                        part.failures.push(failure);
+                        part.test_stats
+                            .entry("careful")
+                            .or_default()
+                            .record(0, false);
+                    }
+                }
+                merge_stage_out(&mut acc, part);
+            }
+            finalize_test_totals(&mut acc);
+            acc
+        };
+
+        // (a) Filtered zero-match across all runnable careful targets fails closed.
+        let all_filtered = run_careful_pair(lib_filt, lib_filt);
+        assert_eq!(all_filtered.failures.len(), 1);
+        assert_eq!(all_filtered.failures[0].code, "CAREFUL_NO_TESTS_EXECUTED");
+        assert!(
+            all_filtered
+                .checks
+                .iter()
+                .any(|c| c.id == "careful" && c.status == "FAIL")
+        );
+
+        // (b) Filtered match in 1 of 2 runnable targets passes cleanly.
+        let one_hit = run_careful_pair(lib_one, lib_filt);
+        assert!(one_hit.failures.is_empty(), "{:?}", one_hit.failures);
+        assert!(one_hit.checks.iter().all(|c| c.status == "PASS"));
     }
 }

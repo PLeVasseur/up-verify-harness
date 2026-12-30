@@ -315,9 +315,12 @@ fn run_with_tools(
         if args.lake_only {
             checks.push(CheckResult::skip("kernel", 0, "SKIP (--lake-only)"));
         } else if lake_ok {
-            let check_orphans_in_ulc = args.root.is_none() && plan.targets.len() == 1;
+            let whole_project =
+                args.root.is_none() && args.crate_dir.is_none() && args.crate_name.is_none();
+            let check_orphans_in_ulc =
+                whole_project && !plan.multi_crate && plan.targets.len() == 1;
             let mut audited_mods: HashSet<String> = HashSet::new();
-            let mut saw_checked_mods = false;
+            let mut all_targets_audited = true;
             for target in &plan.targets {
                 let (mut kc, mut ke, target_mods) = run_kernel(
                     &plan,
@@ -329,8 +332,9 @@ fn run_with_tools(
                     check_orphans_in_ulc,
                 )?;
                 if let Some(mods) = target_mods {
-                    saw_checked_mods = true;
                     audited_mods.extend(mods);
+                } else {
+                    all_targets_audited = false;
                 }
                 if plan.targets.len() > 1
                     && let Some(subject) = &target.extraction
@@ -345,7 +349,7 @@ fn run_with_tools(
                 checks.extend(kc);
                 errors.extend(ke);
             }
-            if args.root.is_none() && plan.targets.len() > 1 && saw_checked_mods {
+            if whole_project && plan.targets.len() > 1 && all_targets_audited {
                 let orphan_errs = check_orphan_lean_files(&proofs_dir, &audited_mods);
                 if !orphan_errs.is_empty() {
                     checks.push(stage_check(
@@ -2160,15 +2164,19 @@ fn run_kernel(
     let st = ulc.wait()?;
     let retry = retry_cmd(p, false);
     let stdout_joined = lines.join("\n");
-    let checked_mods = parse_lean_check_json(&stdout_joined).and_then(|v| {
-        v.get("checked_modules")?
-            .as_array()?
-            .iter()
-            .map(|m| m.as_str().map(str::to_string))
-            .collect::<Option<Vec<String>>>()
-    });
     let mut ke = eval_proofs_lean_check(st.success(), &stdout_joined, &err_s, &retry);
     let ulc_ok = ke.is_empty();
+    let checked_mods = ulc_ok
+        .then(|| {
+            parse_lean_check_json(&stdout_joined).and_then(|v| {
+                v.get("checked_modules")?
+                    .as_array()?
+                    .iter()
+                    .map(|m| m.as_str().map(str::to_string))
+                    .collect::<Option<Vec<String>>>()
+            })
+        })
+        .flatten();
     let mut checks = vec![stage_check("up-lean-check", t0.elapsed(), &ke, "ok")];
     if no_nan {
         checks.push(CheckResult::skip("nanoda", 0, "SKIP (--no-nanoda)"));
@@ -2448,6 +2456,10 @@ fn lean_threads(cli_jobs: Option<usize>, budget: usize) -> usize {
 #[derive(Debug)]
 pub(crate) enum LeanCheckJson {
     Ok(Value),
+    Outdated {
+        parsed: Value,
+        reason: String,
+    },
     Invalid {
         parsed: Option<Value>,
         reason: String,
@@ -2491,20 +2503,42 @@ pub(crate) fn validate_lean_check_ok_json(stdout: &str) -> LeanCheckJson {
         };
     }
     match obj.get("errors").and_then(Value::as_array) {
-        Some(errs) if errs.is_empty() => LeanCheckJson::Ok(val),
+        Some(errs) if errs.is_empty() => {}
         Some(errs) => {
             let reason = format!(
                 "up-lean-check --json exited 0 with ok=true but {} error(s)",
                 errs.len()
             );
-            LeanCheckJson::Invalid {
+            return LeanCheckJson::Invalid {
                 parsed: Some(val),
                 reason,
+            };
+        }
+        None => {
+            return LeanCheckJson::Invalid {
+                parsed: Some(val),
+                reason: "up-lean-check --json output missing `errors` array".to_string(),
+            };
+        }
+    }
+    match obj.get("checked_modules") {
+        None => {
+            let ver = obj
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            LeanCheckJson::Outdated {
+                reason: format!(
+                    "up-lean-check --json output missing `checked_modules` (version={ver}); upgrade up-lean-check to v2.0.3+"
+                ),
+                parsed: val,
             }
         }
-        None => LeanCheckJson::Invalid {
+        Some(Value::Array(mods)) if mods.iter().all(Value::is_string) => LeanCheckJson::Ok(val),
+        Some(_) => LeanCheckJson::Invalid {
             parsed: Some(val),
-            reason: "up-lean-check --json output missing `errors` array".to_string(),
+            reason: "up-lean-check --json `checked_modules` must be an array of strings"
+                .to_string(),
         },
     }
 }
@@ -2539,6 +2573,9 @@ fn eval_proofs_lean_check(success: bool, stdout: &str, stderr: &str, retry: &str
     if success {
         return match validate_lean_check_ok_json(stdout) {
             LeanCheckJson::Ok(_) => Vec::new(),
+            LeanCheckJson::Outdated { reason, .. } => {
+                vec![fail("UP_LEAN_CHECK_OUTDATED", reason).with_next(TIER2_HINT)]
+            }
             LeanCheckJson::Invalid { parsed, reason } => {
                 let msg = format_invalid_lean_check_msg(parsed.as_ref(), reason, stdout, stderr);
                 vec![fail("LEAN_CHECK_INVALID_JSON", msg).with_next(retry)]
@@ -2821,7 +2858,7 @@ mod tests {
             lake: script("lake", "test -f lakefile.toml"),
             up_lean_check: script(
                 "check",
-                "case \"$*\" in *--gen-prefix*) exit 1 ;; esac\nprintf '%s\\n' 'ROOTS_READY Integration.ok' '{\"ok\":true,\"errors\":[]}'",
+                "case \"$*\" in *--gen-prefix*) exit 1 ;; esac\nprintf '%s\\n' 'ROOTS_READY Integration.ok' '{\"ok\":true,\"checked_modules\":[\"Integration\"],\"errors\":[]}'",
             ),
             nanoda: Some((
                 script("export", "echo \"$1\""),
@@ -3691,20 +3728,33 @@ mod tests {
 
     #[test]
     fn lean_check_json_fails_closed_on_missing_malformed_or_non_ok() {
-        let valid = "ROOTS_READY UpDemo.ok\n{\"ok\":true,\"errors\":[]}\n";
+        let valid =
+            "ROOTS_READY UpDemo.ok\n{\"ok\":true,\"checked_modules\":[\"UpDemo\"],\"errors\":[]}\n";
         assert!(eval_proofs_lean_check(true, valid, "", "up proofs").is_empty());
+
+        let outdated = eval_proofs_lean_check(
+            true,
+            "ROOTS_READY UpDemo.ok\n{\"ok\":true,\"version\":\"0.1.0-thin\",\"errors\":[]}\n",
+            "",
+            "up proofs",
+        );
+        assert_eq!(outdated.len(), 1);
+        assert_eq!(outdated[0].code, "UP_LEAN_CHECK_OUTDATED");
+        assert!(outdated[0].message.contains("checked_modules"));
 
         let invalid_cases = [
             "",
             "ROOTS_READY UpDemo.ok\n",
             "not json at all\n",
             "{\"ok\":true,\"errors\":[]\n",
-            "{\"ok\":true,\"errors\":[]}\ntrailing garbage\n",
+            "{\"ok\":true,\"checked_modules\":[],\"errors\":[]}\ntrailing garbage\n",
             "[]\n",
             "{\"errors\":[]}\n",
             "{\"ok\":null,\"errors\":[]}\n",
             "{\"ok\":true}\n",
             "{\"ok\":true,\"errors\":\"none\"}\n",
+            "{\"ok\":true,\"checked_modules\":\"UpDemo\",\"errors\":[]}\n",
+            "{\"ok\":true,\"checked_modules\":[123],\"errors\":[]}\n",
         ];
         for raw in invalid_cases {
             let errs = eval_proofs_lean_check(true, raw, "", "up proofs");
@@ -4256,5 +4306,229 @@ mod tests {
         let mut all_audited = audited;
         all_audited.insert("Sub.Orphan".to_string());
         assert!(check_orphan_lean_files(p, &all_audited).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn multi_crate_scoped_and_full_orphan_checks_and_outdated_ulc_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("multi");
+        for (krate, gen_dir) in [("crate-a", "CrateA"), ("crate-b", "CrateB")] {
+            wr(
+                &repo.join(format!("safety-core/crates/{krate}/Cargo.toml")),
+                &format!("[package]\nname = \"{krate}\"\nversion = \"0.1.0\"\n"),
+            );
+            wr(
+                &repo.join(format!("safety-core/crates/{krate}/src/lib.rs")),
+                "pub fn ok() {}\n",
+            );
+            wr(
+                &repo.join(format!("proofs/{gen_dir}/Funs.lean")),
+                &format!("{SPDX_HEADER}namespace {gen_dir}\nend {gen_dir}\n"),
+            );
+            wr(
+                &repo.join(format!("proofs/{gen_dir}AllProofs.lean")),
+                &format!("import {gen_dir}.Funs\n"),
+            );
+        }
+        wr(
+            &repo.join("safety-core/Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"crate-a\"\nversion = \"0.1.0\"\n\
+             [[package]]\nname = \"crate-b\"\nversion = \"0.1.0\"\n",
+        );
+        wr(
+            &repo.join("proofs/lean-toolchain"),
+            &format!("{PINNED_LEAN_TOOLCHAIN}\n"),
+        );
+        wr(
+            &repo.join("proofs/lakefile.toml"),
+            "name = \"multi\"\n[[lean_lib]]\nname = \"CrateA\"\n[[lean_lib]]\nname = \"CrateB\"\n",
+        );
+        wr(
+            &repo.join("proofs/proofs.toml"),
+            "[[crates]]\nname = \"crate-a\"\ngen_dir = \"CrateA\"\nroot = \"CrateAAllProofs\"\n\
+             [[crates]]\nname = \"crate-b\"\ngen_dir = \"CrateB\"\nroot = \"CrateBAllProofs\"\n",
+        );
+
+        let make_exec = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            wr(&p, body);
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let mock_charon = make_exec(
+            "mock-charon",
+            "#!/bin/sh\ndest=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--dest-file\" ]; then\n    dest=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf '%s' '{\"has_errors\":false,\"translated\":{}}' > \"$dest\"\n",
+        );
+        let mock_aeneas = make_exec(
+            "mock-aeneas",
+            "#!/bin/sh\ndest=\"\"\nns=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-dest\" ]; then\n    dest=\"$2\"\n    shift 2\n    continue\n  fi\n  if [ \"$1\" = \"-namespace\" ]; then\n    ns=\"$2\"\n    shift 2\n    continue\n  fi\n  shift\ndone\nprintf '%s\\n' \"namespace $ns\" \"end $ns\" > \"$dest/Funs.lean\"\n",
+        );
+        let mock_lake = make_exec("mock-lake", "#!/bin/sh\nexit 0\n");
+        let ulc_args_log = tmp.path().join("ulc-args.txt");
+        let mock_ulc = make_exec(
+            "mock-ulc",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n\
+                 root=\"$2\"\n\
+                 case \"$root\" in\n\
+                   CrateAAllProofs) printf '%s\\n' '{{\"ok\":true,\"checked_modules\":[\"CrateAAllProofs\",\"CrateA.Funs\"],\"errors\":[]}}' ;;\n\
+                   CrateBAllProofs) printf '%s\\n' '{{\"ok\":true,\"checked_modules\":[\"CrateBAllProofs\",\"CrateB.Funs\"],\"errors\":[]}}' ;;\n\
+                   *) exit 1 ;;\n\
+                 esac\n",
+                ulc_args_log.display()
+            ),
+        );
+        let base_args = |crate_name: Option<&str>| ProofsArgs {
+            crate_dir: None,
+            crate_name: crate_name.map(str::to_string),
+            gen_dir: None,
+            root: None,
+            spec: None,
+            update: false,
+            extract_only: false,
+            lake_only: false,
+            clean: true,
+            no_nanoda: true,
+            jobs: Some(1),
+        };
+        let tools = Tools {
+            charon: mock_charon.clone(),
+            aeneas: mock_aeneas.clone(),
+            up_lean_check: mock_ulc,
+            lake: mock_lake.clone(),
+            nanoda: None,
+            sysroot: None,
+        };
+        let ctx = Ctx::new(repo.clone(), false);
+
+        // (a) Scoped --crate-name run in a multi-crate repo must NOT pass --check-orphans or flag sibling crates.
+        let scoped_args = base_args(Some("crate-a"));
+        let (scoped_plan, spec_ext) = build_plan(&scoped_args, &ctx).unwrap();
+        let scoped_out = run_with_tools(
+            &scoped_args,
+            scoped_plan,
+            spec_ext,
+            &tools,
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        assert!(scoped_out.ok, "{:?}", scoped_out.errors);
+        let recorded = fs::read_to_string(&ulc_args_log).unwrap();
+        assert!(!recorded.contains("--check-orphans"), "args={recorded}");
+
+        // (b) Full multi-crate run passes when all files are covered, and catches an unimported orphan file.
+        let full_args = base_args(None);
+        let (clean_plan, spec_ext) = build_plan(&full_args, &ctx).unwrap();
+        let clean_out = run_with_tools(
+            &full_args,
+            clean_plan,
+            spec_ext,
+            &tools,
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        assert!(clean_out.ok, "{:?}", clean_out.errors);
+
+        wr(
+            &repo.join("proofs/Orphan/Bad.lean"),
+            "theorem bad : 1 = 2 := rfl\n",
+        );
+        let (orphan_plan, spec_ext) = build_plan(&full_args, &ctx).unwrap();
+        let orphan_out = run_with_tools(
+            &full_args,
+            orphan_plan,
+            spec_ext,
+            &tools,
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        assert!(!orphan_out.ok);
+        assert!(
+            orphan_out
+                .errors
+                .iter()
+                .any(|e| e.code == "ORPHAN_LEAN_FILE" && e.message.contains("Orphan.Bad")),
+            "{:?}",
+            orphan_out.errors
+        );
+
+        // (c) Partial target failure must NOT emit spurious ORPHAN_LEAN_FILE errors for the failed crate.
+        let mock_ulc_partial_fail = make_exec(
+            "mock-ulc-fail",
+            "#!/bin/sh\nroot=\"$2\"\n\
+             case \"$root\" in\n\
+               CrateAAllProofs) printf '%s\\n' '{\"ok\":false,\"errors\":[\"SORRY_FORBIDDEN(CrateA.bad)\"]}'; exit 1 ;;\n\
+               CrateBAllProofs) printf '%s\\n' '{\"ok\":true,\"checked_modules\":[\"CrateBAllProofs\",\"CrateB.Funs\"],\"errors\":[]}' ;;\n\
+             esac\n",
+        );
+        let fail_tools = Tools {
+            charon: mock_charon.clone(),
+            aeneas: mock_aeneas.clone(),
+            up_lean_check: mock_ulc_partial_fail,
+            lake: mock_lake.clone(),
+            nanoda: None,
+            sysroot: None,
+        };
+        let (fail_plan, spec_ext) = build_plan(&full_args, &ctx).unwrap();
+        let fail_out = run_with_tools(
+            &full_args,
+            fail_plan,
+            spec_ext,
+            &fail_tools,
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        assert!(!fail_out.ok);
+        assert!(
+            fail_out
+                .errors
+                .iter()
+                .any(|e| e.code == "UP_LEAN_CHECK_FAILED")
+        );
+        assert!(
+            !fail_out.errors.iter().any(|e| e.code == "ORPHAN_LEAN_FILE"),
+            "spurious orphan errors on target failure: {:?}",
+            fail_out.errors
+        );
+
+        // (d) Outdated up-lean-check lacking checked_modules fails closed with UP_LEAN_CHECK_OUTDATED.
+        let mock_ulc_old = make_exec(
+            "mock-ulc-old",
+            "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"version\":\"0.1.0-thin\",\"errors\":[]}'\n",
+        );
+        let old_tools = Tools {
+            charon: mock_charon,
+            aeneas: mock_aeneas,
+            up_lean_check: mock_ulc_old,
+            lake: mock_lake,
+            nanoda: None,
+            sysroot: None,
+        };
+        let (old_plan, spec_ext) = build_plan(&scoped_args, &ctx).unwrap();
+        let old_out = run_with_tools(
+            &scoped_args,
+            old_plan,
+            spec_ext,
+            &old_tools,
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        assert!(!old_out.ok);
+        assert!(
+            old_out
+                .errors
+                .iter()
+                .any(|e| e.code == "UP_LEAN_CHECK_OUTDATED"),
+            "{:?}",
+            old_out.errors
+        );
     }
 }

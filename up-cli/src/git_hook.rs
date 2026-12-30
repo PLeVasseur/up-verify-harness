@@ -90,10 +90,18 @@ struct Guard {
 
 /// Dispatch `up git-hook <commit-msg|pre-commit|pre-push>`.
 pub fn run(args: &GitHookArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
+    run_with(args, ctx, |k| env::var_os(k))
+}
+
+fn run_with(
+    args: &GitHookArgs,
+    ctx: &Ctx,
+    env_get: impl Fn(&str) -> Option<OsString>,
+) -> Result<RunOutcome, CliError> {
     let started = Instant::now();
     let cfg = (args.config.as_deref(), args.require_config);
     let deny = args.deny_file.as_deref();
-    let g = Guard::load(ctx.repo.clone(), cfg, deny, |k| env::var_os(k))?;
+    let g = Guard::load(ctx.repo.clone(), cfg, deny, env_get)?;
     let (id, errs) = match &args.command {
         GitHookCommand::CommitMsg { no_strip, file } => {
             ("commit-msg", g.commit_msg(file, !*no_strip)?)
@@ -465,11 +473,11 @@ impl Guard {
                         .with_next("push to an unprotected branch or tag ref instead"),
                 );
             }
-            self.scan_ref_name(rr, ex, &mut errs);
-            if *lr != "(delete)" && *lr != *rr {
-                self.scan_ref_name(lr, ex, &mut errs);
-            }
             if !is_zero_oid(lo) {
+                self.scan_ref_name(rr, ex, &mut errs);
+                if *lr != "(delete)" && *lr != *rr {
+                    self.scan_ref_name(lr, ex, &mut errs);
+                }
                 pushed_refs.push((lr, lo, rr, ro));
             }
         }
@@ -1787,7 +1795,7 @@ mod tests {
         has(&errs, "SECRET_LEAK");
 
         let ctx = Ctx::new(repo.clone(), false);
-        let interactive_out = run(
+        let interactive_out = run_with(
             &GitHookArgs {
                 config: Some(cfg.clone()),
                 require_config: false,
@@ -1798,11 +1806,12 @@ mod tests {
                 },
             },
             &ctx,
+            |_| None,
         )
         .unwrap();
         assert!(interactive_out.ok && interactive_out.exit_code == 0);
 
-        let ci_out = run(
+        let ci_out = run_with(
             &GitHookArgs {
                 config: Some(cfg),
                 require_config: false,
@@ -1813,6 +1822,7 @@ mod tests {
                 },
             },
             &ctx,
+            |_| None,
         )
         .unwrap();
         assert!(!ci_out.ok && ci_out.exit_code == 1);
@@ -2495,6 +2505,12 @@ mod tests {
         // Forbidden ref patterns and forbidden patterns inside branch/tag names are rejected.
         let wip_in = format!("refs/heads/wip/dev {base} refs/heads/wip/dev {z}\n");
         has(&push(&g, "origin", &bare, &wip_in), "FORBIDDEN_REF_NAME");
+        // Deleting a remote forbidden ref (`git push origin --delete wip/dev`) is allowed.
+        let del_wip_in = format!("(delete) {z} refs/heads/wip/dev {base}\n");
+        assert!(
+            push(&g, "origin", &bare, &del_wip_in).is_empty(),
+            "deleting remote forbidden ref should be allowed"
+        );
         let pat_ref_in =
             format!("refs/heads/INTERNAL-TAG-1 {base} refs/heads/INTERNAL-TAG-1 {z}\n");
         has(

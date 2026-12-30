@@ -2,7 +2,7 @@
 //! Optional verification tool helpers (`check32` big-endian `qemu-ppc` and offline `cargo-careful`).
 #![forbid(unsafe_code)]
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,8 +16,8 @@ use rustix::io::retry_on_intr;
 use serde_json::json;
 
 use crate::common::{
-    CliError, env_path, find_tool, format_cmd_failure, os_env, prepend_path, run_cmd_capture,
-    warm_target_dir,
+    CliError, absolutize_path, env_path, find_tool, format_cmd_failure, os_env, prepend_path,
+    run_cmd_capture, warm_target_dir,
 };
 use crate::verify::{
     CARGO_BASE, TC_HOST, TC_NIGHTLY, base_cmd, cargo_cmd, miri_sysroot_key, need, nightly_rustc,
@@ -176,7 +176,7 @@ where
         env_path(&env_lookup, "CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER")
     {
         if custom.is_file() {
-            custom
+            absolutize_path(custom)
         } else {
             custom.to_str().and_then(&find_bin).ok_or_else(|| {
                 format!("configured powerpc linker `{}` not found", custom.display())
@@ -186,8 +186,10 @@ where
         find_bin("powerpc-linux-gnu-gcc")
             .ok_or_else(|| "powerpc-linux-gnu-gcc not found".to_string())?
     };
-    let sysroot = env_path(&env_lookup, "UP_PPC_SYSROOT")
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_PPC_SYSROOT));
+    let sysroot = absolutize_path(
+        env_path(&env_lookup, "UP_PPC_SYSROOT")
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PPC_SYSROOT)),
+    );
     if !sysroot.join("lib/ld.so.1").is_file() || !sysroot.join("lib/libc.so.6").is_file() {
         return Err(format!(
             "powerpc runtime sysroot missing lib/ld.so.1 or lib/libc.so.6 under {}",
@@ -263,7 +265,7 @@ pub(crate) fn resolve_careful_cache_dir_with<F: Fn(&str) -> Option<OsString>>(
     env_lookup: F,
 ) -> PathBuf {
     if let Some(p) = env_path(&env_lookup, "UP_CAREFUL_CACHE_DIR") {
-        return p;
+        return absolutize_path(p);
     }
     let base = env_path(&env_lookup, "UP_TARGET_DIR")
         .or_else(|| env_path(&env_lookup, "CARGO_TARGET_DIR"))
@@ -273,7 +275,7 @@ pub(crate) fn resolve_careful_cache_dir_with<F: Fn(&str) -> Option<OsString>>(
                 .unwrap_or_else(env::temp_dir)
                 .join("up")
         });
-    base.join("careful-cache").join(key)
+    absolutize_path(base.join("careful-cache").join(key))
 }
 
 pub(crate) fn build_careful_setup_command(
@@ -307,16 +309,13 @@ pub(crate) fn ensure_careful_cache_at<F: FnOnce(&Path) -> Result<(), CliError>>(
     dir: PathBuf,
     setup: F,
 ) -> Result<PathBuf, CliError> {
-    if dir.join("cargo-careful/lib").is_dir() {
+    let dir = std::path::absolute(&dir)?;
+    let child = dir.join("cargo-careful");
+    if child.join("lib").is_dir() {
         return Ok(dir);
     }
-    let name = dir
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or("careful-cache");
-    let parent = dir.parent().unwrap_or(Path::new("/tmp"));
-    let lock = parent.join(format!("{name}.lock"));
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(&dir)?;
+    let lock = dir.join(".cargo-careful.lock");
     let _f = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -326,12 +325,12 @@ pub(crate) fn ensure_careful_cache_at<F: FnOnce(&Path) -> Result<(), CliError>>(
     #[cfg(unix)]
     retry_on_intr(|| flock(&_f, FlockOperation::LockExclusive))
         .map_err(|e| CliError::io(format!("flock {}", lock.display()), io::Error::from(e)))?;
-    if dir.join("cargo-careful/lib").is_dir() {
+    if child.join("lib").is_dir() {
         return Ok(dir);
     }
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let staging = parent.join(format!(
-        ".{name}.tmp.{}.{}",
+    let staging = dir.join(format!(
+        ".cargo-careful.tmp.{}.{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
@@ -341,10 +340,25 @@ pub(crate) fn ensure_careful_cache_at<F: FnOnce(&Path) -> Result<(), CliError>>(
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
-    if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
+    let staged_child = staging.join("cargo-careful");
+    if !staged_child.join("lib").is_dir() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(CliError::config(
+            "CAREFUL_SETUP_FAILED",
+            format!(
+                "cargo careful setup did not populate {}",
+                staged_child.join("lib").display()
+            ),
+        )
+        .with_next(CAREFUL_HINT));
     }
-    fs::rename(&staging, &dir)?;
+    if child.is_symlink() || child.is_file() {
+        fs::remove_file(&child)?;
+    } else if child.exists() {
+        fs::remove_dir_all(&child)?;
+    }
+    fs::rename(&staged_child, &child)?;
+    let _ = fs::remove_dir_all(&staging);
     Ok(dir)
 }
 
@@ -429,6 +443,7 @@ pub(crate) fn prepare_careful_run(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::ffi::OsStr;
 
     use super::*;
 
@@ -644,5 +659,68 @@ mod tests {
         assert!(!dargs.contains(&OsStr::new("--workspace")));
         assert!(!dargs.contains(&OsStr::new("--release")));
         assert!(dargs.contains(&OsStr::new("--profile")));
+    }
+
+    #[test]
+    fn careful_cache_absolutizes_relative_overrides_and_preserves_sibling_files() {
+        let rel_override = resolve_careful_cache_dir_with("k1", |k| {
+            (k == "UP_CAREFUL_CACHE_DIR").then(|| OsString::from("rel-careful-cache"))
+        });
+        assert!(rel_override.is_absolute());
+        assert_eq!(
+            rel_override,
+            std::path::absolute("rel-careful-cache").unwrap()
+        );
+
+        let rel_target = resolve_careful_cache_dir_with("k1", |k| {
+            (k == "CARGO_TARGET_DIR").then(|| OsString::from("rel-target"))
+        });
+        assert!(rel_target.is_absolute());
+        assert_eq!(
+            rel_target,
+            std::path::absolute("rel-target/careful-cache/k1").unwrap()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared-cache");
+        let sibling_file = shared.join("unrelated.txt");
+        let sibling_dir = shared.join("other-tool");
+        let stale_child = shared.join("cargo-careful/incomplete.txt");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::create_dir_all(stale_child.parent().unwrap()).unwrap();
+        fs::write(&sibling_file, "keep-me\n").unwrap();
+        fs::write(sibling_dir.join("data.bin"), "keep-dir\n").unwrap();
+        fs::write(&stale_child, "replace-me\n").unwrap();
+
+        let cwd = env::current_dir().unwrap();
+        let mut rel_shared = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            rel_shared.push("..");
+        }
+        for comp in shared.components().skip(1) {
+            rel_shared.push(comp);
+        }
+        assert!(!rel_shared.is_absolute());
+
+        let populated = ensure_careful_cache_at(rel_shared, |staging| {
+            assert!(staging.is_absolute());
+            let lib = staging.join("cargo-careful/lib");
+            fs::create_dir_all(&lib)?;
+            fs::write(lib.join("sysroot.rlib"), "ok")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(populated.is_absolute());
+        assert_eq!(
+            fs::canonicalize(&populated).unwrap(),
+            fs::canonicalize(&shared).unwrap()
+        );
+        assert!(shared.join("cargo-careful/lib/sysroot.rlib").is_file());
+        assert!(!stale_child.exists());
+        assert_eq!(fs::read_to_string(&sibling_file).unwrap(), "keep-me\n");
+        assert_eq!(
+            fs::read_to_string(sibling_dir.join("data.bin")).unwrap(),
+            "keep-dir\n"
+        );
     }
 }

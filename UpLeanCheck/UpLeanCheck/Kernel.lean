@@ -11,7 +11,7 @@ namespace UpLeanCheck.Kernel
 open Lean
 open System (FilePath)
 
-def toolVersion : String := "0.1.0-thin"
+def toolVersion : String := "2.0.3-thin"
 
 /-! ### Bounded Work-Stealing Parallelism -/
 

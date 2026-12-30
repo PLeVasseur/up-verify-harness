@@ -831,5 +831,70 @@ else
   fi
 fi
 
+# Warm-to-orphan regression: import -> build -> drop import + break -> clean build -> ORPHAN
+WARM_ORPHAN_PROJ="$WORK/WarmOrphanSpecProj"
+mkdir -p "$WARM_ORPHAN_PROJ/UPProtocol/Spec/Basics" "$WARM_ORPHAN_PROJ/UPProtocol/Thm/Basics"
+cp "$ULC_DIR/lean-toolchain" "$WARM_ORPHAN_PROJ/lean-toolchain"
+cat <<'EOF' >"$WARM_ORPHAN_PROJ/lakefile.toml"
+name = "warm-orphan-spec-proj"
+version = "0.1.0"
+defaultTargets = ["UPProtocol"]
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+[[lean_lib]]
+name = "UPProtocol"
+globs = ["UPProtocol"]
+EOF
+printf 'import UPProtocol.Spec.Basics.Ok\nimport UPProtocol.Thm.Basics.OrphanWarm\n' \
+  >"$WARM_ORPHAN_PROJ/UPProtocol.lean"
+cat <<'EOF' >"$WARM_ORPHAN_PROJ/UPProtocol/Spec/Basics/Ok.lean"
+namespace UPProtocol.Spec.Basics.Ok
+def ok : Nat := 1
+end UPProtocol.Spec.Basics.Ok
+EOF
+cat <<'EOF' >"$WARM_ORPHAN_PROJ/UPProtocol/Thm/Basics/OrphanWarm.lean"
+namespace UPProtocol.Thm.Basics.OrphanWarm
+theorem warm_ok : 1 = 1 := rfl
+end UPProtocol.Thm.Basics.OrphanWarm
+EOF
+if ! (cd "$WARM_ORPHAN_PROJ" && lake --no-cache build) >"$WARM_ORPHAN_PROJ/lake1.log" 2>&1; then
+  printf 'FAIL [setup]: warm orphan fixture initial lake build failed:\n' >&2
+  cat "$WARM_ORPHAN_PROJ/lake1.log" >&2
+  exit 1
+fi
+if z5a_out="$("$ULC" spec-audit --project "$WARM_ORPHAN_PROJ" --jobs 2 2>&1)"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [z5a:spec_warm_imported_ok]: %s\n' "$z5a_out"
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [z5a:spec_warm_imported_ok]: expected PASS:\n%s\n' "$z5a_out" >&2
+fi
+printf 'import UPProtocol.Spec.Basics.Ok\n' >"$WARM_ORPHAN_PROJ/UPProtocol.lean"
+cat <<'EOF' >"$WARM_ORPHAN_PROJ/UPProtocol/Thm/Basics/OrphanWarm.lean"
+namespace UPProtocol.Thm.Basics.OrphanWarm
+theorem warm_broken : 1 = 2 := rfl
+end UPProtocol.Thm.Basics.OrphanWarm
+EOF
+rm -rf -- "$WARM_ORPHAN_PROJ/.lake/build/lib/lean"
+if ! (cd "$WARM_ORPHAN_PROJ" && lake --no-cache build) >"$WARM_ORPHAN_PROJ/lake2.log" 2>&1; then
+  printf 'FAIL [setup]: warm orphan fixture clean rebuild failed:\n' >&2
+  cat "$WARM_ORPHAN_PROJ/lake2.log" >&2
+  exit 1
+fi
+if z5b_out="$("$ULC" spec-audit --project "$WARM_ORPHAN_PROJ" --jobs 2 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [z5b:spec_warm_to_orphan_fail]: expected FAIL, got PASS:\n%s\n' "$z5b_out" >&2
+else
+  if grep -Fq -- "ORPHAN_LEAN_FILE" <<<"$z5b_out" &&
+    grep -Fq -- "UPProtocol.Thm.Basics.OrphanWarm" <<<"$z5b_out"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [z5b:spec_warm_to_orphan_fail]: rejected dropped-import broken file as expected\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [z5b:spec_warm_to_orphan_fail]: missing ORPHAN_LEAN_FILE:\n%s\n' "$z5b_out" >&2
+  fi
+fi
+
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
