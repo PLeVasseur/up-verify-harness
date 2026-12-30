@@ -708,6 +708,23 @@ pub(crate) fn prepend_path(cmd: &mut Command, dir: Option<&Path>) {
     }
 }
 
+pub(crate) fn path_with_cargo_bin(
+    dir: Option<&Path>,
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<OsString> {
+    let cargo_bin = env_path(env_lookup, "CARGO_HOME")
+        .or_else(|| env_path(env_lookup, "HOME").map(|h| h.join(".cargo")))
+        .map(|d| d.join("bin"))
+        .filter(|p| p.is_dir());
+    env::join_paths(
+        dir.map(Path::to_path_buf)
+            .into_iter()
+            .chain(cargo_bin)
+            .chain(env_lookup("PATH").iter().flat_map(env::split_paths)),
+    )
+    .ok()
+}
+
 fn duration_ms(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
@@ -816,12 +833,14 @@ pub fn warm_target_dir_with<F: Fn(&str) -> Option<OsString>>(
     lane: &str,
     env_lookup: F,
 ) -> io::Result<PathBuf> {
-    let base = env_path(&env_lookup, "UP_TARGET_DIR").unwrap_or_else(|| {
-        env_path(&env_lookup, "XDG_CACHE_HOME")
-            .or_else(|| env_path(&env_lookup, "HOME").map(|h| h.join(".cache")))
-            .unwrap_or_else(|| PathBuf::from("/var/tmp"))
-            .join("up/target")
-    });
+    let base = env_path(&env_lookup, "UP_TARGET_DIR")
+        .or_else(|| env_path(&env_lookup, "CARGO_TARGET_DIR"))
+        .unwrap_or_else(|| {
+            env_path(&env_lookup, "XDG_CACHE_HOME")
+                .or_else(|| env_path(&env_lookup, "HOME").map(|h| h.join(".cache")))
+                .unwrap_or_else(|| PathBuf::from("/var/tmp"))
+                .join("up/target")
+        });
     let key = fnv1a_64(canonical_or(repo).as_os_str().as_encoded_bytes());
     let dir = base.join(format!("{key:016x}")).join(ws).join(lane);
     fs::create_dir_all(&dir)?;
@@ -1206,7 +1225,12 @@ mod tests {
         );
 
         let tmp = tempfile::tempdir().unwrap();
-        let (repo, cache) = (tmp.path().join("repo"), tmp.path().join("xdg-cache"));
+        let (repo, cache, cargo_tgt, up_tgt) = (
+            tmp.path().join("repo"),
+            tmp.path().join("xdg-cache"),
+            tmp.path().join("cargo-target"),
+            tmp.path().join("up-target"),
+        );
         fs::create_dir_all(&repo).unwrap();
         let warm = warm_target_dir_with(&repo, "safety-core", "charon", |k| {
             (k == "XDG_CACHE_HOME").then(|| cache.as_os_str().to_os_string())
@@ -1217,6 +1241,23 @@ mod tests {
                 && !warm.starts_with(&repo)
                 && warm.ends_with(Path::new("safety-core/charon"))
         );
+        let from_cargo = warm_target_dir_with(&repo, "qm", "nextest", |k| match k {
+            "CARGO_TARGET_DIR" => Some(cargo_tgt.as_os_str().to_os_string()),
+            "XDG_CACHE_HOME" => Some(cache.as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(
+            from_cargo.starts_with(&cargo_tgt) && from_cargo.ends_with(Path::new("qm/nextest"))
+        );
+        let from_up = warm_target_dir_with(&repo, "qm", "nextest", |k| match k {
+            "UP_TARGET_DIR" => Some(up_tgt.as_os_str().to_os_string()),
+            "CARGO_TARGET_DIR" => Some(cargo_tgt.as_os_str().to_os_string()),
+            "XDG_CACHE_HOME" => Some(cache.as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(from_up.starts_with(&up_tgt) && from_up.ends_with(Path::new("qm/nextest")));
     }
 
     #[test]
@@ -1678,5 +1719,61 @@ mod tests {
         assert!(lines[7].contains("let r#type ="));
         assert!(!lines[8].contains("line"));
         assert!(lines[9].contains("r#type"));
+    }
+
+    #[test]
+    fn path_with_cargo_bin_orders_tool_then_cargo_then_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool_dir = tmp.path().join("tool");
+        let cargo_home = tmp.path().join("cargo-home");
+        let cargo_bin = cargo_home.join("bin");
+        let home = tmp.path().join("home");
+        let home_cargo_bin = home.join(".cargo/bin");
+        let sys_bin = tmp.path().join("sys-bin");
+        for d in [&tool_dir, &cargo_bin, &home_cargo_bin, &sys_bin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let split = |v: OsString| env::split_paths(&v).collect::<Vec<_>>();
+
+        let explicit = path_with_cargo_bin(Some(&tool_dir), &|k| match k {
+            "CARGO_HOME" => Some(cargo_home.as_os_str().to_os_string()),
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "PATH" => Some(sys_bin.as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            split(explicit),
+            vec![tool_dir.clone(), cargo_bin, sys_bin.clone()]
+        );
+
+        let fallback = path_with_cargo_bin(Some(&tool_dir), &|k| match k {
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "PATH" => Some(sys_bin.as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            split(fallback),
+            vec![tool_dir.clone(), home_cargo_bin.clone(), sys_bin.clone()]
+        );
+
+        let missing_cargo = tmp.path().join("absent-cargo-home");
+        let omitted = path_with_cargo_bin(Some(&tool_dir), &|k| match k {
+            "CARGO_HOME" => Some(missing_cargo.as_os_str().to_os_string()),
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "PATH" => Some(sys_bin.as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(split(omitted), vec![tool_dir, sys_bin.clone()]);
+
+        let no_tool = path_with_cargo_bin(None, &|k| match k {
+            "HOME" => Some(home.as_os_str().to_os_string()),
+            "PATH" => Some(sys_bin.as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(split(no_tool), vec![home_cargo_bin, sys_bin]);
     }
 }

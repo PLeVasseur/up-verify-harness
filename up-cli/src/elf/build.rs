@@ -234,6 +234,8 @@ pub fn resolve_cache_root_with<F: Fn(&str) -> Option<OsString>>(
     let get = |k: &str| env_get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     cli.map(PathBuf::from)
         .or_else(|| get("UP_ELF_CACHE_DIR"))
+        .or_else(|| get("UP_TARGET_DIR").map(|d| d.join("elf-target")))
+        .or_else(|| get("CARGO_TARGET_DIR").map(|d| d.join("elf-target")))
         .or_else(|| get("XDG_CACHE_HOME").map(|d| d.join("up/elf-target")))
         .or_else(|| get("HOME").map(|h| h.join(".cache/up/elf-target")))
         .unwrap_or_else(|| env::temp_dir().join("up/elf-target"))
@@ -1148,6 +1150,35 @@ mod tests {
         assert_eq!(
             resolve_cache_root_with(None, "1.100.1-ab", le),
             env_dir.join("1.100.1-ab")
+        );
+        let up_tgt = tmp.path().join("up-target");
+        let cargo_tgt = tmp.path().join("cargo-target");
+        assert_eq!(
+            resolve_cache_root_with(None, "1.100.1-ab", |k| match k {
+                "UP_ELF_CACHE_DIR" => Some(env_dir.as_os_str().to_os_string()),
+                "UP_TARGET_DIR" => Some(up_tgt.as_os_str().to_os_string()),
+                "CARGO_TARGET_DIR" => Some(cargo_tgt.as_os_str().to_os_string()),
+                "XDG_CACHE_HOME" => Some(xdg.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            env_dir.join("1.100.1-ab")
+        );
+        assert_eq!(
+            resolve_cache_root_with(None, "1.100.1-ab", |k| match k {
+                "UP_TARGET_DIR" => Some(up_tgt.as_os_str().to_os_string()),
+                "CARGO_TARGET_DIR" => Some(cargo_tgt.as_os_str().to_os_string()),
+                "XDG_CACHE_HOME" => Some(xdg.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            up_tgt.join("elf-target/1.100.1-ab")
+        );
+        assert_eq!(
+            resolve_cache_root_with(None, "1.100.1-ab", |k| match k {
+                "CARGO_TARGET_DIR" => Some(cargo_tgt.as_os_str().to_os_string()),
+                "XDG_CACHE_HOME" => Some(xdg.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            cargo_tgt.join("elf-target/1.100.1-ab")
         );
 
         let src = "// pub fn up_audit_entry() {}\n/* pub fn up_audit_entry() {} /* nested */ */\nconst S: &str = \"/* pub fn up_audit_entry() {}\";\npub fn uvh_audit_entry() {}\n";

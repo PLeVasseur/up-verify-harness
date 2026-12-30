@@ -9,7 +9,7 @@ DEFAULT_UPSTREAM="https://github.com/eclipse-uprotocol"
 DEST=.
 CLI_DEST=0
 FORK_BASE="${FORK_BASE:-}"
-CLI_FORK_BASE=0
+USE_HTTPS=0
 DEFAULT_BRANCH=""
 CLI_BRANCH=0
 MANIFEST_FILE="${UP_REPOS_MANIFEST:-}"
@@ -34,7 +34,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-Usage: clone-all.sh [--dir|--dest DIR] [--org ORG | --fork-base URL] [--branch NAME]
+Usage: clone-all.sh [--dir|--dest DIR] [--org ORG | --fork-base URL] [--https] [--branch NAME]
                     [--only CSV] [--best-effort] [--hooks|--no-hooks] [--dry-run]
                     [--jobs N] [--manifest FILE] [--registry FILE] [-h|--help]
 Clones active repositories from registry/repo-profiles.json (default org: eclipse-uprotocol).
@@ -67,14 +67,15 @@ while [ "$#" -gt 0 ]; do
     --fork-base | --url-base)
       [ "$#" -ge 2 ] || die "$1 requires URL" 2
       FORK_BASE="$2"
-      CLI_FORK_BASE=1
       shift
       ;;
     --org)
       [ "$#" -ge 2 ] || die "--org requires org" 2
       FORK_BASE="https://github.com/$2"
-      CLI_FORK_BASE=1
       shift
+      ;;
+    --https)
+      USE_HTTPS=1
       ;;
     --branch)
       [ "$#" -ge 2 ] || die "--branch requires name" 2
@@ -214,9 +215,13 @@ fi
 
 TASKS_NUL="${TMP_DIR}/tasks.nul"
 jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "${FORK_BASE%/}" \
-  --argjson cli_fork "${CLI_FORK_BASE}" --arg def_branch "${DEFAULT_BRANCH}" \
+  --argjson use_https "${USE_HTTPS}" --arg def_branch "${DEFAULT_BRANCH}" \
   --argjson cli_branch "${CLI_BRANCH}" --arg spec_pin "${SPEC_COMMIT}" --arg only_csv "${ONLY_CSV}" '
   def rtrim: sub("/+$"; "");
+  def to_https:
+    if startswith("ssh://git@") then sub("^ssh://git@"; "https://")
+    elif startswith("git@") and contains(":") then "https://" + (ltrimstr("git@") | sub(":"; "/"))
+    else . end;
   def norm_path:
     if . == "" then ""
     else
@@ -287,9 +292,10 @@ jq -r --arg dest "${DEST}" --arg def_up "${DEFAULT_UPSTREAM}" --arg fork_base "$
           name, kind, lp: $lp, dir: $dir,
           base: ($dir | split("/") | last),
           url: (
-            if $cli_fork == 1 or (($v.origin_url // "") == "") then
+            (if $fork_base != "" or (($v.origin_url // "") == "") then
               ($fb + "/" + .name + ".git")
-            else $v.origin_url end
+            else $v.origin_url end)
+            | if $use_https == 1 then to_https else . end
           ),
           branch: (if $cli_branch == 1 then $br0 else ($v.active_branch // $br0) end),
           up: ($v.upstream // ""),
@@ -404,7 +410,12 @@ xargs -0 -P "${JOBS}" -n 1 sh -eu -c '
         exit "${clone_rc}"
       fi
     else
-      git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${tmp_dest}"
+      if ! git clone --quiet ${branch:+--branch "${branch}"} -- "${url}" "${tmp_dest}"; then
+        if [ "${url#git@}" != "${url}" ] || [ "${url#ssh://}" != "${url}" ]; then
+          printf "clone-all.sh: hint: retry with --https or --fork-base https://...\n" >&2
+        fi
+        exit 1
+      fi
     fi
     if [ "${kind}" = "lean" ] && [ -n "${pin}" ]; then
       want="$(git -C "${tmp_dest}" rev-parse --verify --quiet "${pin}^{commit}")" || want=""
@@ -461,21 +472,17 @@ xargs -0 -P "${JOBS}" -n 1 sh -eu -c '
   fi
 
   if [ "${CLONE_INSTALL_HOOKS}" -ne 0 ]; then
-    hooks_val="$(
-      realpath --relative-to="${dir}" "${CLONE_HOOKS_DIR}" 2>/dev/null ||
-        printf "%s" "${CLONE_HOOKS_DIR}"
-    )"
     if [ -f "${dir}/.git" ]; then
       wt_cfg="$(git -C "${dir}" config --bool --get extensions.worktreeConfig 2>/dev/null)" ||
         wt_cfg=""
       if [ "${wt_cfg}" = "true" ]; then
-        git -C "${dir}" config --worktree core.hooksPath "${hooks_val}"
+        git -C "${dir}" config --worktree core.hooksPath "${CLONE_HOOKS_DIR}"
       else
         printf "[WARN] %s: linked worktree without extensions.worktreeConfig=true; skipping hooksPath\n" \
           "${name}" >&2
       fi
     else
-      git -C "${dir}" config --local core.hooksPath "${hooks_val}"
+      git -C "${dir}" config --local core.hooksPath "${CLONE_HOOKS_DIR}"
     fi
   fi
 ' _ <"${TASKS_NUL}"

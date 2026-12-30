@@ -29,27 +29,13 @@ TMP_DIR=""
 STAGE=""
 ARC=""
 
-UP_RELEASE_BASE="${UP_RELEASE_BASE:-${DEFAULT_RELEASE_BASE}}"
-UP_RELEASE_BASE="${UP_RELEASE_BASE%/}"
+UP_RELEASE_BASE="${UP_RELEASE_BASE:-}"
 UP_SPEC_RELEASE_BASE="${UP_SPEC_RELEASE_BASE:-}"
 UP_SPEC_RELEASE_BASE="${UP_SPEC_RELEASE_BASE%/}"
 UP_SPEC_DIR="${UP_SPEC_DIR:-}"
 UP_SPEC_DIR="${UP_SPEC_DIR%/}"
 UP_LAKE_PACKAGES_DIR="${UP_LAKE_PACKAGES_DIR:-}"
 UP_LAKE_PACKAGES_DIR="${UP_LAKE_PACKAGES_DIR%/}"
-
-REL_VER="${UP_RELEASE_BASE##*/}"
-case "${REL_VER}" in
-  v[0-9]*[!A-Za-z0-9._-]*)
-    REL_VER="${UP_VER}"
-    ;;
-  v[0-9]*)
-    :
-    ;;
-  *)
-    REL_VER="${UP_VER}"
-    ;;
-esac
 
 SCRIPT_PATH="$(readlink -f -- "$0")"
 SCRIPT_DIR="${SCRIPT_PATH%/*}"
@@ -205,6 +191,30 @@ esac
 for req in git cc jq tar zstd sha256sum sed grep; do
   command -v "${req}" >/dev/null 2>&1 || die "missing prereq: ${req}" 1
 done
+
+if [ -z "${UP_RELEASE_BASE}" ]; then
+  rel_org="$(
+    (git -C "${HARNESS_DIR}" remote get-url origin 2>/dev/null || true) |
+      sed -nE 's#^(https://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9._-]+)/up-verify-harness(\.git)?/?$#\2#p'
+  )"
+  UP_RELEASE_BASE="${DEFAULT_RELEASE_BASE}"
+  if [ -n "${rel_org}" ] && [ "${rel_org}" != "." ] && [ "${rel_org}" != ".." ]; then
+    UP_RELEASE_BASE="https://github.com/${rel_org}/up-verify-harness/releases/download/${UP_VER}"
+  fi
+fi
+UP_RELEASE_BASE="${UP_RELEASE_BASE%/}"
+REL_VER="${UP_RELEASE_BASE##*/}"
+case "${REL_VER}" in
+  v[0-9]*[!A-Za-z0-9._-]*)
+    REL_VER="${UP_VER}"
+    ;;
+  v[0-9]*)
+    :
+    ;;
+  *)
+    REL_VER="${UP_VER}"
+    ;;
+esac
 
 if [ -z "${MIRROR}" ]; then
   command -v curl >/dev/null 2>&1 || die "missing prereq: curl" 1
@@ -633,6 +643,7 @@ scrub_lean_ro_dir() {
       fi
     done
   ' _ {} +
+  find "${slr_dir}" -type f \( -name '*.hash' -o -name '*.trace' \) -exec touch -- {} +
 }
 
 unpack_aeneas() {
@@ -754,10 +765,18 @@ hydrate_lean_packages() {
   hlp_re='^[[:space:]]*(public[[:space:]]+|meta[[:space:]]+)*'
   hlp_re="${hlp_re}import[[:space:]]+(all[[:space:]]+)?"
   hlp_mod_re='(Mathlib|Batteries)(\.[A-Za-z0-9_]+)*'
-  find "${hlp_src}" -path '*/.lake' -prune -o -type f -name '*.lean' -exec \
-    grep -hE "${hlp_re}${hlp_mod_re}" {} + 2>/dev/null |
-    sed -nE "s/${hlp_re}(${hlp_mod_re}).*/\\3/p" |
-    LC_ALL=C sort -u >"${hlp_mods}" || true
+  {
+    find "${hlp_src}" -path '*/.lake' -prune -o -type f -name '*.lean' -exec \
+      grep -hE "${hlp_re}${hlp_mod_re}" {} + 2>/dev/null || true
+    if [ -n "${REPO_DIR:-}" ] && [ -d "${REPO_DIR}/proofs" ]; then
+      find "${REPO_DIR}/proofs" -path '*/.lake' -prune -o -type f -name '*.lean' -exec \
+        grep -hE "${hlp_re}${hlp_mod_re}" {} + 2>/dev/null || true
+    fi
+  } | sed -nE "s/${hlp_re}(${hlp_mod_re}).*/\\3/p" >"${hlp_mods}.raw" || true
+  if [ -n "${UP_MATHLIB_EXTRA_MODS:-}" ]; then
+    printf '%s\n' "${UP_MATHLIB_EXTRA_MODS}" | tr ',' '\n' | tr ' ' '\n' >>"${hlp_mods}.raw"
+  fi
+  LC_ALL=C sort -u "${hlp_mods}.raw" >"${hlp_mods}"
   set --
   while IFS= read -r mod; do
     if [ -n "${mod}" ]; then
@@ -781,8 +800,81 @@ hydrate_lean_packages() {
     [ -d "${pkg}" ] || continue
     cp -a -- "${pkg}" "${STAGE}/${pkg##*/}"
   done
+  chmod -R u+w -- "${STAGE}"
+  hlp_probe="${TMP_DIR}/lean-warm-probe"
+  rm_rw "${hlp_probe}"
+  mkdir -p -- "${hlp_probe}"
+  printf '%s\n' "${LEAN_TC}" >"${hlp_probe}/lean-toolchain"
+  cat <<'EOF' >"${hlp_probe}/lakefile.toml"
+name = "warmprobe"
+defaultTargets = ["WarmProbe"]
+
+[[require]]
+name = "aeneas"
+path = "."
+
+[[lean_lib]]
+name = "WarmProbe"
+EOF
+  printf 'import Aeneas\n' >"${hlp_probe}/WarmProbe.lean"
+  jq --arg dir "${hlp_src}" '{
+    version: "1.3.0",
+    packagesDir: ".lake/packages",
+    name: "warmprobe",
+    lakeDir: ".lake",
+    fixedToolchain: false,
+    packages: (
+      [{
+        type: "path", name: "aeneas", scope: "", inherited: false,
+        configFile: "lakefile.lean", manifestFile: "lake-manifest.json", dir: $dir
+      }]
+      + [.packages[] | .inherited = true]
+    )
+  }' "${hlp_src}/lake-manifest.json" >"${hlp_probe}/lake-manifest.json"
+  {
+    hlp_acfg="lakefile.lean"
+    if [ -f "${hlp_src}/lakefile.toml" ]; then
+      hlp_acfg="lakefile.toml"
+    fi
+    printf 'aeneas\tfalse\t%s\t%s\n' "${hlp_acfg}" "${hlp_src}"
+    for pkg in "${STAGE}"/*; do
+      [ -d "${pkg}" ] || continue
+      hlp_pcfg="lakefile.lean"
+      if [ -f "${pkg}/lakefile.toml" ]; then
+        hlp_pcfg="lakefile.toml"
+      fi
+      printf '%s\ttrue\t%s\t%s\n' "${pkg##*/}" "${hlp_pcfg}" "${pkg}"
+    done
+  } | jq -Rn '
+    [inputs | split("\t") | {
+      type: "path", name: .[0], scope: "", inherited: (.[1] == "true"),
+      configFile: .[2], manifestFile: "lake-manifest.json", dir: .[3], copy: false
+    }] | {schemaVersion: "1.3.0", packages: .}
+  ' >"${hlp_probe}/pkgs.json"
+  hlp_jobs="$(resolve_lean_jobs)"
+  printf 'bootstrap.sh: warming proofwidgets & RO lean-packages hashes (%s)...\n' "${LEAN_VER}" >&2
+  env -u CI -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+    -u LAKE_OVERRIDE_LEAN -u LEAN \
+    LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+    LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+    LEAN_NUM_THREADS="${hlp_jobs}" \
+    "${lean_bin}/lake" --dir "${hlp_probe}" --no-cache \
+    --packages "${hlp_probe}/pkgs.json" build WarmProbe
+  if [ -f "${STAGE}/proofwidgets/widget/package-lock.json" ] &&
+    [ ! -f "${STAGE}/proofwidgets/widget/package-lock.json.hash" ]; then
+    die "warmup did not materialize proofwidgets/widget/package-lock.json.hash" 1
+  fi
   scrub_lean_ro_dir "${STAGE}"
-  stage_commit "${hlp_dest}" 1
+  chmod -R a-w -- "${STAGE}"
+  rm -rf -- "${hlp_probe}/.lake"
+  env -u CI -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+    -u LAKE_OVERRIDE_LEAN -u LEAN \
+    LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+    LAKE_CACHE_DIR="" ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+    LEAN_NUM_THREADS="${hlp_jobs}" \
+    "${lean_bin}/lake" --dir "${hlp_probe}" --no-cache \
+    --packages "${hlp_probe}/pkgs.json" build WarmProbe
+  stage_commit "${hlp_dest}" 0
 }
 
 build_spec_from_source() {
@@ -966,6 +1058,22 @@ if [ "${SKIP_TIER0}" -eq 0 ]; then
     fi
   fi
   expose "${up_bin}" up
+  if [ -z "${MIRROR}" ] && [ "${CARGO_NET_OFFLINE:-}" != "true" ] &&
+    [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+    fetch_root="${REPO_DIR:-${HARNESS_DIR}/up-cli}"
+    for mf in "${fetch_root}/safety-core/Cargo.toml" \
+      "${fetch_root}/safety-bindings/Cargo.toml"; do
+      if [ -f "${mf}" ] && [ -f "${mf%Cargo.toml}Cargo.lock" ]; then
+        cargo "+${RUST_MSRV}" fetch --locked --manifest-path "${mf}"
+      fi
+    done
+    for mf in "${fetch_root}/Cargo.toml" "${fetch_root}/qm/Cargo.toml" \
+      "${fetch_root}"/verification/diagnostics/*/Cargo.toml; do
+      if [ -f "${mf}" ] && [ -f "${mf%Cargo.toml}Cargo.lock" ]; then
+        cargo "+${RUST_ED2024}" fetch --locked --manifest-path "${mf}"
+      fi
+    done
+  fi
 elif [ "${NEED_TIER2}" -eq 1 ] && [ ! -d "${RUSTUP_DIR}/toolchains/${RUST_CHARON}-${TRIPLE}" ]; then
   if [ -n "${MIRROR}" ]; then
     need_zst "rust-${RUST_CHARON}-${TRIPLE}.tar.zst"
@@ -1132,7 +1240,9 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
   done
 
   pkgs_dest="${UP_LAKE_PACKAGES_DIR:-${UP_DATA}/lean-packages-${LEAN_VER}}"
-  if [ ! -d "${pkgs_dest}/mathlib" ]; then
+  if [ ! -d "${pkgs_dest}/mathlib" ] ||
+    { [ -f "${pkgs_dest}/proofwidgets/widget/package-lock.json" ] &&
+      [ ! -f "${pkgs_dest}/proofwidgets/widget/package-lock.json.hash" ]; }; then
     if [ -n "${UP_LAKE_PACKAGES_DIR}" ]; then
       guard_custom_dest UP_LAKE_PACKAGES_DIR "${pkgs_dest}" "mathlib"
     fi
@@ -1199,6 +1309,10 @@ if [ "${WITH_KANI}" -eq 1 ]; then
     fi
   fi
   expose "${kdir}/bin/kani-driver" kani-driver
+fi
+
+if [ "${NEED_TIER1}" -eq 1 ] && ! command -v shfmt >/dev/null 2>&1; then
+  printf 'bootstrap.sh: WARN: shfmt not found (optional; install OS package shfmt for script formatting)\n' >&2
 fi
 
 printf 'bootstrap.sh: complete (tier=%s). up is exposed at %s/up (private toolchains live in %s).\n' \

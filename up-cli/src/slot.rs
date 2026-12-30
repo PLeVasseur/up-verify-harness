@@ -195,6 +195,14 @@ fn env_truthy<F: Fn(&str) -> Option<OsString>>(env_get: &F, key: &str) -> bool {
     })
 }
 
+/// Bypass local host pool guardrails only on GitHub Actions or when `CI` is set without `pool.toml`.
+fn should_bypass_host_pool<F: Fn(&str) -> Option<OsString>>(
+    has_pool_config: bool,
+    env_get: &F,
+) -> bool {
+    env_truthy(env_get, "GITHUB_ACTIONS") || (env_truthy(env_get, "CI") && !has_pool_config)
+}
+
 /// Resolve `pool.toml`: `--config` -> `$UP_POOL_CONFIG` ->
 /// `$XDG_CONFIG_HOME/up/pool.toml` (or `$HOME/.config/up/pool.toml` when
 /// `XDG_CONFIG_HOME` is unset/empty) -> `PoolConfig::default()`.
@@ -795,14 +803,6 @@ impl PoolPlan {
             .or_else(|| env_path(env_get, "XDG_RUNTIME_DIR").map(|d| d.join("up-slots")))
             .unwrap_or_else(|| PathBuf::from(format!("/tmp/up-slots-{}", getuid().as_raw())));
         let guards = !is_ci && cfg.has_guards();
-        let dir_used: Vec<u128> = if guards {
-            cfg.dir_max_used
-                .iter()
-                .map(|e| cached_dir_used(&lock_dir, e))
-                .collect()
-        } else {
-            Vec::new()
-        };
         let (pid, mut attempt) = (std::process::id(), 0u32);
         loop {
             if let Some(sig) = signals.take() {
@@ -831,6 +831,11 @@ impl PoolPlan {
                         });
                         df.push(u128::from(st.f_bavail) * bs);
                     }
+                    let dir_used: Vec<u128> = cfg
+                        .dir_max_used
+                        .iter()
+                        .map(|e| cached_dir_used(&lock_dir, e))
+                        .collect();
                     evaluate_host_floors(cfg, self.max_slots, ram, &df, &dir_used)?
                 } else {
                     (self.max_slots, false)
@@ -1105,8 +1110,9 @@ fn run_inner<F: Fn(&str) -> Option<OsString>>(
             meta = json!({"nested_passthrough": true, "inherited_slot_ids": ids});
         }
     } else {
-        let (cfg, _) = load_pool_config_with(args.config.as_deref(), &env_get)?;
-        let (is_ci, nproc) = (env_truthy(&env_get, "CI"), resolve_slot_cap());
+        let (cfg, cfg_src) = load_pool_config_with(args.config.as_deref(), &env_get)?;
+        let is_ci = should_bypass_host_pool(cfg_src.is_some(), &env_get);
+        let nproc = resolve_slot_cap();
         #[cfg(target_os = "linux")]
         let allowed = sched_getaffinity(None).ok().map(|s| {
             (0..CpuSet::MAX_CPU)
@@ -1692,6 +1698,48 @@ LEAN_NUM_THREADS = "2"
         {
             let after = sched_getaffinity(None).unwrap();
             assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn ci_env_does_not_bypass_configured_host_pool() {
+        let ci_only = |k: &str| (k == "CI").then(|| OsString::from("true"));
+        let gha_only = |k: &str| (k == "GITHUB_ACTIONS").then(|| OsString::from("true"));
+        let ci_and_gha =
+            |k: &str| matches!(k, "CI" | "GITHUB_ACTIONS").then(|| OsString::from("true"));
+        assert!(!should_bypass_host_pool(true, &ci_only));
+        assert!(should_bypass_host_pool(false, &ci_only));
+        assert!(should_bypass_host_pool(true, &gha_only));
+        assert!(should_bypass_host_pool(true, &ci_and_gha));
+        assert!(!should_bypass_host_pool(true, &|_| None));
+        assert!(!should_bypass_host_pool(false, &|_| None));
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let pool_cfg = tmp.path().join("pool.toml");
+            fs::write(&pool_cfg, "max_slots = 1\nmin_free_mem_gib = 999999\n").unwrap();
+            let mut args = make_args(&["true"], None);
+            args.config = Some(pool_cfg);
+            let ctx = Ctx::new(tmp.path().to_path_buf(), false);
+            let lock_dir = tmp.path().join("locks");
+            let err = run_inner(&args, &ctx, |k| match k {
+                "CI" => Some(OsString::from("true")),
+                "UP_SLOT_LOCK_DIR" => Some(lock_dir.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert_eq!(
+                (err.exit_code, err.failure.code.as_str()),
+                (75, "HOST_LOW_RAM")
+            );
+            let gha_ok = run_inner(&args, &ctx, |k| match k {
+                "CI" | "GITHUB_ACTIONS" => Some(OsString::from("true")),
+                "UP_SLOT_LOCK_DIR" => Some(lock_dir.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(gha_ok.exit_code, 0);
         }
     }
 }

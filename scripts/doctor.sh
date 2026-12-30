@@ -165,11 +165,24 @@ chk() {
   fi
 }
 
+chk_host_opt() {
+  chk curl 0 "install curl (needed for online bootstrap; optional with --mirror)"
+  chk shfmt 0 "install shfmt (optional; shell script formatting)"
+  chk rg 0 "install ripgrep (optional; fast workspace search)"
+}
+
+chk_qemu() {
+  for qbin in qemu-system-arm qemu-system-riscv32 qemu-system-aarch64; do
+    chk "${qbin}" "${FULL}" "install qemu-system-arm + qemu-system-riscv (24.04: qemu-system-misc)"
+  done
+}
+
 if [ "${PRE_INSTALL}" -eq 1 ]; then
   for bin in git cc jq tar zstd sha256sum; do
     chk "${bin}" 1 "install ${bin}"
   done
-  chk curl 0 "install curl (needed for online bootstrap; optional with --mirror)"
+  chk_host_opt
+  chk_qemu
   printf 'doctor: OK=%d WARN=%d MISS=%d\n' "${OK_COUNT}" "${WARN}" "${MISS}"
   [ "${MISS}" -eq 0 ]
   exit $?
@@ -285,6 +298,15 @@ else
     "export PATH=\"${LOCAL_BIN}:\$PATH\""
 fi
 
+if cargo_orig="$(PATH="${ORIG_PATH}" command -v cargo 2>/dev/null)" &&
+  [ -f "${cargo_orig}" ] && [ -x "${cargo_orig}" ]; then
+  ok "CARGO_BIN" "cargo -> ${cargo_orig}"
+elif [ -x "${CARGO_BIN}/cargo" ]; then
+  miss "CARGO_BIN" "cargo not on PATH (${CARGO_BIN}/cargo)" 0 "export PATH=\"${CARGO_BIN}:\$PATH\""
+else
+  miss "CARGO_BIN" "cargo not found (${CARGO_BIN}/cargo)" 1 "${BOOT} --tier 0"
+fi
+
 if [ "${SPEC_PIN_MISSING}" -eq 1 ]; then
   miss "UP_SPEC_PIN" "file not found: ${SPEC_PIN}" 1 "unset UP_SPEC_PIN or fix path"
 fi
@@ -298,7 +320,7 @@ check_rust nightly-2026-11-25 "${FULL}" 2 c:rustc-dev c:llvm-tools c:rust-src
 for bin in git cc jq tar zstd sha256sum; do
   chk "${bin}" 1 "install ${bin}"
 done
-chk curl 0 "install curl (needed for online bootstrap; optional with --mirror)"
+chk_host_opt
 chk up 1 "${BOOT} --tier 0"
 
 if [ -n "${UP_CONFIG_DIR:-}" ] && [ ! -d "${UP_CONFIG_DIR}" ]; then
@@ -371,8 +393,14 @@ else
 fi
 
 pkgs_dir="${UP_LAKE_PACKAGES_DIR:-${UP_DATA}/lean-packages-${LEAN_VER}}"
-if [ -d "${pkgs_dir}/mathlib" ]; then
+if [ -d "${pkgs_dir}/mathlib" ] &&
+  { [ ! -f "${pkgs_dir}/proofwidgets/widget/package-lock.json" ] ||
+    [ -f "${pkgs_dir}/proofwidgets/widget/package-lock.json.hash" ]; }; then
   ok "lean-packages-${LEAN_VER}" "${pkgs_dir}"
+elif [ -d "${pkgs_dir}/mathlib" ]; then
+  miss "lean-packages-${LEAN_VER}" \
+    "unwarmed proofwidgets/widget/package-lock.json.hash in ${pkgs_dir}" \
+    "${FULL}" "${BOOT} --tier 2"
 else
   miss "lean-packages-${LEAN_VER}" "missing ${pkgs_dir}/mathlib" "${FULL}" "${BOOT} --tier 2"
 fi
@@ -437,9 +465,7 @@ if [ "${REQ_KANI}" -eq 1 ]; then
     fi
   fi
 fi
-for qbin in qemu-system-arm qemu-system-riscv32 qemu-system-aarch64; do
-  chk "${qbin}" "${FULL}" "install ${qbin}"
-done
+chk_qemu
 
 printf 'doctor: OK=%d WARN=%d MISS=%d\n' "${OK_COUNT}" "${WARN}" "${MISS}"
 if [ "${MISS}" -gt 0 ]; then

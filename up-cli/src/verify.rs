@@ -27,9 +27,10 @@ use crate::cli::{Cli, Command as CliCommand, ElfArgs, ElfCommand, VerifyArgs};
 use crate::common::{
     CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, config_dir_for,
     configure_warm_cargo, env_path, exe_dir, find_rust_tool, find_tool, find_tool_with, fnv1a_64,
-    format_cmd_failure, is_executable_file, materialize_builtin_config_dir, os_env, prepend_path,
-    resolve_cargo_incremental, resolve_jobs, resolve_lean_threads, run_cmd_capture,
-    strip_rust_comments_and_strings, warm_target_dir, write_file_atomic_if_missing,
+    format_cmd_failure, is_executable_file, materialize_builtin_config_dir, os_env,
+    path_with_cargo_bin, prepend_path, resolve_cargo_incremental, resolve_jobs,
+    resolve_lean_threads, run_cmd_capture, strip_rust_comments_and_strings, warm_target_dir,
+    write_file_atomic_if_missing,
 };
 use crate::proofs::{
     EnvFn, LEAN_ENV, LEAN_ENV_SCRUB, LeanCheckJson, TIER2_HINT, check_lake_symlinks,
@@ -1437,13 +1438,34 @@ impl Runner<'_> {
                 prepend_path(&mut cmd, bin.as_deref().and_then(Path::parent));
                 if self.exec(out, &id, "NEXTEST_FAILED", &mut cmd) {
                     let doc_id = format!("doctest.{}", ws.label);
+                    let zp_pkgs = zeroize_probe_packages(&ws.dir);
                     if let Some(reason) = doctest_skip_reason(self.fast, ex) {
                         out.checks.push(CheckResult::skip(doc_id, 0, reason));
+                        for pkg in zp_pkgs {
+                            out.checks.push(CheckResult::skip(
+                                format!("zeroize_probe.{pkg}"),
+                                0,
+                                reason,
+                            ));
+                        }
                     } else {
                         let caller_tmp = env::var_os("TMPDIR");
                         let mut dc =
                             build_doctest_command(ws, &tc, td.as_deref(), j, caller_tmp.as_deref());
                         self.exec(out, &doc_id, "DOCTEST_FAILED", &mut dc);
+                        for pkg in zp_pkgs {
+                            let zp_id = format!("zeroize_probe.{pkg}");
+                            let mut zc =
+                                build_zeroize_probe_command(ws, &tc, td.as_deref(), &pkg, j);
+                            self.exec_checked(
+                                out,
+                                &zp_id,
+                                "ZEROIZE_PROBE_FAILED",
+                                &mut zc,
+                                "up verify --stage nextest".into(),
+                                |s, _| check_libtest_summary(&zp_id, "zeroize_probe", s, false),
+                            );
+                        }
                     }
                 }
                 return Ok(());
@@ -1618,12 +1640,8 @@ impl Runner<'_> {
     }
 
     fn ensure_miri_sysroot(&self) -> Result<PathBuf, CliError> {
-        let dir = match env_path(&os_env, "MIRI_SYSROOT") {
-            Some(p) => p,
-            None => cache_root()
-                .join("miri-sysroot")
-                .join(miri_sysroot_key(&self.nightly_vv()?)),
-        };
+        let key = miri_sysroot_key(&self.nightly_vv()?);
+        let dir = resolve_miri_sysroot_dir_with(&key, os_env);
         ensure_miri_sysroot_at(dir, |staging| {
             let sysroot = nightly_rustc(&["--print", "sysroot"])?;
             let vendor = nightly_vendor_dir(Path::new(sysroot.trim()));
@@ -1655,19 +1673,15 @@ impl Runner<'_> {
         } else {
             MIRI_FLAGS.into()
         };
-        let mut c = cargo_cmd(
-            &ws.dir,
-            TC_NIGHTLY,
-            Some(&td),
+        let mut c = build_miri_command(
+            ws,
+            &sr,
+            &td,
+            &flags,
             j,
-            false,
-            &["miri", "test", "--locked", "--offline", "--all-features"],
+            self.extra,
+            env::vars_os().map(|(k, _)| k),
         );
-        c.env("RUST_TEST_THREADS", "1")
-            .env("MIRI_SYSROOT", &sr)
-            .env("MIRIFLAGS", &flags)
-            .args(workspace_flag(self.extra))
-            .args(self.extra);
         let id = format!("{lane}.{}", ws.label);
         self.exec_checked(
             out,
@@ -1708,22 +1722,8 @@ impl Runner<'_> {
             .current_dir(&ws.dir);
         #[cfg(unix)]
         c.arg0("cargo-kani");
-        let mut path_prefix = Vec::new();
-        if let Some(parent) = drv.parent() {
-            path_prefix.push(parent.to_path_buf());
-        }
-        if let Some(cargo_bin) = home_sub("CARGO_HOME", ".cargo")
-            .map(|d| d.join("bin"))
-            .filter(|p| p.is_dir())
-        {
-            path_prefix.push(cargo_bin);
-        }
-        if let Ok(joined) = env::join_paths(
-            path_prefix
-                .into_iter()
-                .chain(env::var_os("PATH").iter().flat_map(env::split_paths)),
-        ) {
-            c.env("PATH", joined);
+        if let Some(path) = path_with_cargo_bin(drv.parent(), &os_env) {
+            c.env("PATH", path);
         }
         if let Some(root) = drv.parent().and_then(Path::parent)
             && let Ok(tc) = fs::read_to_string(root.join("rust-toolchain-version"))
@@ -1999,6 +1999,57 @@ fn diag_fmt_fix_hint(repo: &Path, dir: &Path, name: &str) -> String {
 
 fn miri_lane(tree_borrows: bool) -> &'static str {
     if tree_borrows { "miri-tb" } else { "miri-sb" }
+}
+
+fn resolve_miri_sysroot_dir_with<F: Fn(&str) -> Option<OsString>>(
+    key: &str,
+    env_lookup: F,
+) -> PathBuf {
+    if let Some(p) = env_path(&env_lookup, "MIRI_SYSROOT") {
+        return p;
+    }
+    let base = env_path(&env_lookup, "UP_TARGET_DIR")
+        .or_else(|| env_path(&env_lookup, "CARGO_TARGET_DIR"))
+        .unwrap_or_else(|| {
+            env_path(&env_lookup, "XDG_CACHE_HOME")
+                .or_else(|| env_path(&env_lookup, "HOME").map(|h| h.join(".cache")))
+                .unwrap_or_else(env::temp_dir)
+                .join("up")
+        });
+    base.join("miri-sysroot").join(key)
+}
+
+fn build_miri_command(
+    ws: &Workspace,
+    sr: &Path,
+    td: &Path,
+    flags: &str,
+    jobs: usize,
+    extra: &[String],
+    env_keys: impl IntoIterator<Item = OsString>,
+) -> Command {
+    let mut c = cargo_cmd(
+        &ws.dir,
+        TC_NIGHTLY,
+        Some(td),
+        jobs,
+        false,
+        &["miri", "test", "--locked", "--offline", "--all-features"],
+    );
+    for key in env_keys {
+        if key
+            .to_str()
+            .is_some_and(|k| k.starts_with("CARGO_TARGET_") && k.ends_with("_RUNNER"))
+        {
+            c.env_remove(key);
+        }
+    }
+    c.env("RUST_TEST_THREADS", "1")
+        .env("MIRI_SYSROOT", sr)
+        .env("MIRIFLAGS", flags)
+        .args(workspace_flag(extra))
+        .args(extra);
+    c
 }
 
 fn nightly_vendor_dir(sysroot: &Path) -> PathBuf {
@@ -2292,6 +2343,36 @@ fn build_doctest_command(
     c
 }
 
+fn zeroize_probe_packages(ws_dir: &Path) -> Vec<String> {
+    let mut pkgs: Vec<String> = walk_files(ws_dir, |p| {
+        p.file_name() == Some(OsStr::new("zeroize_probe.rs"))
+            && p.parent().and_then(Path::file_name) == Some(OsStr::new("tests"))
+    })
+    .into_iter()
+    .filter_map(|p| {
+        let doc = parse_toml(&p.parent()?.parent()?.join("Cargo.toml"))?;
+        doc.get("package")?.get("name")?.as_str().map(String::from)
+    })
+    .collect();
+    pkgs.sort();
+    pkgs.dedup();
+    pkgs
+}
+
+fn build_zeroize_probe_command(
+    ws: &Workspace,
+    tc: &str,
+    td: Option<&Path>,
+    pkg: &str,
+    jobs: usize,
+) -> Command {
+    let mut c = cargo_cmd(&ws.dir, tc, td, jobs, false, &["test"]);
+    c.args(["--offline", "--locked", "--release", "--package", pkg])
+        .args(["--test", "zeroize_probe", "--all-features"])
+        .env("RUST_TEST_THREADS", "1");
+    c
+}
+
 fn miri_skip_reason(repo: &Path, ws: &Workspace, wss: &[Workspace]) -> Option<&'static str> {
     let is_harness = !wss
         .iter()
@@ -2513,7 +2594,7 @@ fn validate_sanitizer_extra(stage: &str, extra: &[String]) -> Result<(), CliErro
         .find(|a| a.contains("vendor") || a.contains("replace-with"))
     {
         return Err(CliError::usage(
-            format!("sanitizer rejects `{bad}` (breaks `-Zbuild-std=std`)"),
+            format!("sanitizer rejects `{bad}` (breaks `-Zbuild-std=std,proc_macro`)"),
             format!("up verify --stage {stage}"),
         ));
     }
@@ -2643,7 +2724,7 @@ fn build_sanitizer_command(
         "--lib",
         "--tests",
         "--all-features",
-        "-Zbuild-std=std",
+        "-Zbuild-std=std,proc_macro",
     ]);
     if vendor.is_dir() {
         c.args([
@@ -5203,5 +5284,196 @@ mod tests {
                 assert_eq!(nxt_out.checks[0].detail, "1 passed");
             }
         }
+    }
+
+    #[test]
+    fn miri_sysroot_target_precedence_runner_scrub_and_sanitizer_proc_macro() {
+        let tmp = tempfile::tempdir().unwrap();
+        let miri_sr = tmp.path().join("explicit-miri");
+        let up_tgt = tmp.path().join("up-target");
+        let cargo_tgt = tmp.path().join("cargo-target");
+        let xdg = tmp.path().join("xdg");
+        assert_eq!(
+            resolve_miri_sysroot_dir_with("key1", |k| match k {
+                "MIRI_SYSROOT" => Some(miri_sr.as_os_str().to_os_string()),
+                "UP_TARGET_DIR" => Some(up_tgt.as_os_str().to_os_string()),
+                "CARGO_TARGET_DIR" => Some(cargo_tgt.as_os_str().to_os_string()),
+                "XDG_CACHE_HOME" => Some(xdg.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            miri_sr
+        );
+        assert_eq!(
+            resolve_miri_sysroot_dir_with("key1", |k| match k {
+                "UP_TARGET_DIR" => Some(up_tgt.as_os_str().to_os_string()),
+                "CARGO_TARGET_DIR" => Some(cargo_tgt.as_os_str().to_os_string()),
+                "XDG_CACHE_HOME" => Some(xdg.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            up_tgt.join("miri-sysroot/key1")
+        );
+        assert_eq!(
+            resolve_miri_sysroot_dir_with("key1", |k| match k {
+                "CARGO_TARGET_DIR" => Some(cargo_tgt.as_os_str().to_os_string()),
+                "XDG_CACHE_HOME" => Some(xdg.as_os_str().to_os_string()),
+                _ => None,
+            }),
+            cargo_tgt.join("miri-sysroot/key1")
+        );
+        assert_eq!(
+            resolve_miri_sysroot_dir_with("key1", |k| {
+                (k == "XDG_CACHE_HOME").then(|| xdg.as_os_str().to_os_string())
+            }),
+            xdg.join("up/miri-sysroot/key1")
+        );
+
+        let w = ws("safety-bindings", tmp.path().to_path_buf());
+        let miri_cmd = build_miri_command(
+            &w,
+            &miri_sr,
+            &cargo_tgt,
+            MIRI_FLAGS,
+            2,
+            &[],
+            [
+                OsString::from("CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_RUNNER"),
+                OsString::from("CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER"),
+                OsString::from("CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER"),
+                OsString::from("PATH"),
+            ],
+        );
+        let me: BTreeMap<_, _> = miri_cmd.get_envs().collect();
+        assert_eq!(
+            me.get(OsStr::new("CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_RUNNER")),
+            Some(&None)
+        );
+        assert_eq!(
+            me.get(OsStr::new("CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_RUNNER")),
+            Some(&None)
+        );
+        assert!(!me.contains_key(OsStr::new("CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER")));
+
+        let san = build_sanitizer_command(
+            &w,
+            SanitizerKind::Asan,
+            "x86_64-unknown-linux-gnu",
+            tmp.path(),
+            &cargo_tgt,
+            2,
+            &[],
+        );
+        let args: Vec<_> = san.get_args().collect();
+        assert!(args.contains(&OsStr::new("-Zbuild-std=std,proc_macro")));
+    }
+
+    #[test]
+    fn zeroize_probe_discovery_and_command_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        wr(
+            root,
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"crate-a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        wr(
+            root,
+            "crates/a/tests/zeroize_probe.rs",
+            "#[test] fn t() {}\n",
+        );
+        wr(
+            root,
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"crate-b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        wr(
+            root,
+            "crates/b/tests/fixtures/zeroize_probe.rs",
+            "#[test] fn ignored_nested() {}\n",
+        );
+        assert_eq!(zeroize_probe_packages(root), vec!["crate-a".to_string()]);
+
+        let w = ws("qm", root.to_path_buf());
+        let cmd = build_zeroize_probe_command(&w, TC_HOST, Some(root), "crate-a", 2);
+        let args: Vec<_> = cmd.get_args().collect();
+        for want in [
+            "--offline",
+            "--locked",
+            "--release",
+            "--package",
+            "crate-a",
+            "--test",
+            "zeroize_probe",
+            "--all-features",
+        ] {
+            assert!(args.contains(&OsStr::new(want)), "missing arg {want}");
+        }
+        let envs: BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(env_str(&envs, "RUST_TEST_THREADS"), Some("1"));
+        assert_eq!(env_str(&envs, "CARGO_NET_OFFLINE"), Some("true"));
+        assert_eq!(env_str(&envs, "CARGO_TERM_COLOR"), Some("never"));
+        assert_eq!(env_str(&envs, "NO_COLOR"), Some("1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zeroize_probe_release_executes_and_fails_closed_on_vacuous_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        wr(
+            dir,
+            "Cargo.toml",
+            "[package]\nname = \"zp_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        wr(
+            dir,
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"zp_probe\"\nversion = \"0.1.0\"\n",
+        );
+        wr(dir, "src/lib.rs", "");
+        let td = dir.join("target");
+        let w = ws("qm", dir.to_path_buf());
+        let ctx = Ctx::new(dir.to_path_buf(), false);
+        let runner = Runner {
+            repo: dir,
+            ctx: &ctx,
+            fast: false,
+            explicit: true,
+            multi_ws: false,
+            multi_diag: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &[],
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let run_probe = |body: &str| {
+            wr(dir, "tests/zeroize_probe.rs", body);
+            let mut zc = build_zeroize_probe_command(&w, TC_HOST, Some(&td), "zp_probe", 1);
+            let mut out = StageOut::default();
+            runner.exec_checked(
+                &mut out,
+                "zeroize_probe.zp_probe",
+                "ZEROIZE_PROBE_FAILED",
+                &mut zc,
+                "up verify --stage nextest".into(),
+                |s, _| check_libtest_summary("zeroize_probe.zp_probe", "zeroize_probe", s, false),
+            );
+            out
+        };
+
+        let ok = run_probe("#[cfg(not(debug_assertions))]\n#[test]\nfn release_only() {}\n");
+        assert!(ok.failures.is_empty(), "{:?}", ok.failures);
+        assert_eq!(ok.checks[0].status, "PASS");
+        assert_eq!(ok.checks[0].detail, "1 passed");
+
+        let zero = run_probe("#[cfg(debug_assertions)]\n#[test]\nfn debug_only() {}\n");
+        assert_eq!(zero.failures.len(), 1);
+        assert_eq!(zero.failures[0].code, "ZEROIZE_PROBE_NO_TESTS_EXECUTED");
+
+        let ignored = run_probe("#[ignore]\n#[test]\nfn ignored_probe() {}\n");
+        assert_eq!(ignored.failures.len(), 1);
+        assert_eq!(ignored.failures[0].code, "ZEROIZE_PROBE_TESTS_IGNORED");
     }
 }

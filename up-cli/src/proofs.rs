@@ -5,9 +5,9 @@
 use crate::cli::ProofsArgs;
 use crate::common::{
     CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, env_path, exe_dir,
-    exit_status_code, format_cmd_failure, is_executable_file, os_env, prepend_path, resolve_jobs,
-    resolve_lean_threads_with, resolve_slot_cap, run_cmd_capture, spawn_io_err,
-    strip_rust_comments_and_strings, warm_target_dir,
+    exit_status_code, format_cmd_failure, is_executable_file, os_env, path_with_cargo_bin,
+    prepend_path, resolve_jobs, resolve_lean_threads_with, resolve_slot_cap, run_cmd_capture,
+    spawn_io_err, strip_rust_comments_and_strings, warm_target_dir,
 };
 use crate::registry::{Registry, WorkspaceProfile};
 use regex::{Regex, RegexBuilder};
@@ -74,10 +74,12 @@ static IMPL_TRAIT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RO_STORE_REBUILD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"\b(?:Building|Built)[ \t]+(?:(UPProtocol)|Aeneas|Mathlib)\b")
-        .unicode(false)
-        .build()
-        .expect("re")
+    RegexBuilder::new(
+        r"\b(?:Building|Built)[ \t]+(?:(UPProtocol)|Aeneas|Mathlib|Batteries|ProofWidgets|proofwidgets/|Aesop|Qq|ImportGraph|Plausible|LeanSearchClient|Cli)\b",
+    )
+    .unicode(false)
+    .build()
+    .expect("re")
 });
 
 struct Extraction {
@@ -1823,7 +1825,9 @@ fn extract_crate(
         .env("CARGO_BUILD_JOBS", &jobs_str)
         .env("RAYON_NUM_THREADS", &jobs_str)
         .env("CARGO_NET_OFFLINE", "true");
-    prepend_path(&mut ch, t.charon.parent());
+    if let Some(path) = path_with_cargo_bin(t.charon.parent(), &os_env) {
+        ch.env("PATH", path);
+    }
     let ch_out = run_cmd_capture(&mut ch)?;
     if !ch_out.success() {
         let (_, diag) = format_cmd_failure(&ch_out.stderr, &ch_out.stdout, "command failed");
@@ -3944,9 +3948,28 @@ mod tests {
         );
         // Local UpCore Built line never false-positives
         assert!(detect_ro_store_rebuild("✔ [1/4] Built UpCore.Types", "", true, true).is_none());
-        // Mathlib and Aeneas Built lines trigger when ro_pkgs=true
-        assert!(detect_ro_store_rebuild("✔ [2/5] Built Mathlib.Init", "", false, true).is_some());
+        // Mathlib, Aeneas, ProofWidgets, Batteries, Aesop, Qq & bundled RO packages trigger
+        for line in [
+            "✔ [2/5] Built Mathlib.Init",
+            "✔ [2/5] Built Batteries.Data.List",
+            "✔ [2/5] Built ProofWidgets.Data.Html",
+            "[2/5] Building proofwidgets/widgetPackageLock",
+            "✔ [2/5] Built Aesop.Main",
+            "✔ [2/5] Built Qq.Macro",
+            "✔ [2/5] Built ImportGraph.RequiredModules",
+            "✔ [2/5] Built Plausible.Sampleable",
+            "✔ [2/5] Built LeanSearchClient.Syntax",
+            "✔ [2/5] Built Cli.Basic",
+        ] {
+            assert!(
+                detect_ro_store_rebuild(line, "", false, true).is_some(),
+                "expected RO rebuild match for: {line}"
+            );
+        }
         assert!(detect_ro_store_rebuild("", "✔ [2/5] Built Aeneas.Std", false, true).is_some());
+        assert!(
+            detect_ro_store_rebuild("✔ [1/4] Built ClientProofs.Basic", "", true, true).is_none()
+        );
         // Disabled when neither store is read-only
         assert!(
             detect_ro_store_rebuild("✔ [3/7] Built UPProtocol.Spec.Basics", "", false, false)
