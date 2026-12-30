@@ -317,8 +317,7 @@ fn run_with_tools(
         } else if lake_ok {
             let whole_project =
                 args.root.is_none() && args.crate_dir.is_none() && args.crate_name.is_none();
-            let check_orphans_in_ulc =
-                whole_project && !plan.multi_crate && plan.targets.len() == 1;
+            let check_orphans_in_ulc = whole_project && plan.targets.len() == 1;
             let mut audited_mods: HashSet<String> = HashSet::new();
             let mut all_targets_audited = true;
             for target in &plan.targets {
@@ -4530,5 +4529,122 @@ mod tests {
             "{:?}",
             old_out.errors
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn multi_crate_single_configured_target_checks_orphans_when_unscoped_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("multi-single");
+        for krate in ["crate-a", "crate-b"] {
+            wr(
+                &repo.join(format!("safety-core/crates/{krate}/Cargo.toml")),
+                &format!("[package]\nname = \"{krate}\"\nversion = \"0.1.0\"\n"),
+            );
+            wr(
+                &repo.join(format!("safety-core/crates/{krate}/src/lib.rs")),
+                "pub fn ok() {}\n",
+            );
+        }
+        wr(
+            &repo.join("safety-core/Cargo.lock"),
+            "version = 4\n[[package]]\nname = \"crate-a\"\nversion = \"0.1.0\"\n\
+             [[package]]\nname = \"crate-b\"\nversion = \"0.1.0\"\n",
+        );
+        wr(
+            &repo.join("proofs/CrateA/Funs.lean"),
+            &format!("{SPDX_HEADER}namespace CrateA\nend CrateA\n"),
+        );
+        wr(
+            &repo.join("proofs/CrateAAllProofs.lean"),
+            "import CrateA.Funs\n",
+        );
+        wr(
+            &repo.join("proofs/Orphan/Bad.lean"),
+            "theorem bad : 1 = 2 := rfl\n",
+        );
+        wr(
+            &repo.join("proofs/lean-toolchain"),
+            &format!("{PINNED_LEAN_TOOLCHAIN}\n"),
+        );
+        wr(
+            &repo.join("proofs/lakefile.toml"),
+            "name = \"multi-single\"\n[[lean_lib]]\nname = \"CrateA\"\n",
+        );
+        wr(
+            &repo.join("proofs/proofs.toml"),
+            "[[crates]]\nname = \"crate-a\"\ngen_dir = \"CrateA\"\nroot = \"CrateAAllProofs\"\n",
+        );
+
+        let make_exec = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            wr(&p, body);
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let ulc_args_log = tmp.path().join("ulc-args.txt");
+        let tools = Tools {
+            charon: make_exec(
+                "mock-charon",
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do [ \"$1\" = --dest-file ] && printf '%s' '{\"has_errors\":false,\"translated\":{}}' > \"$2\"; shift; done\n",
+            ),
+            aeneas: make_exec(
+                "mock-aeneas",
+                "#!/bin/sh\ndest=\"\"; ns=\"\"\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in -dest) dest=\"$2\";; -namespace) ns=\"$2\";; esac; shift; done\nprintf 'namespace %s\\nend %s\\n' \"$ns\" \"$ns\" > \"$dest/Funs.lean\"\n",
+            ),
+            up_lean_check: make_exec(
+                "mock-ulc",
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\n\
+                     proj=\"\"; chk=0\n\
+                     while [ \"$#\" -gt 0 ]; do case \"$1\" in --project) proj=\"$2\";; --check-orphans) chk=1;; esac; shift; done\n\
+                     if [ \"$chk\" -eq 1 ] && [ -f \"$proj/Orphan/Bad.lean\" ]; then\n\
+                       printf '%s\\n' '{{\"ok\":false,\"errors\":[\"ORPHAN_LEAN_FILE(Orphan/Bad.lean)\"]}}'; exit 1\n\
+                     fi\n\
+                     printf '%s\\n' '{{\"ok\":true,\"checked_modules\":[\"CrateAAllProofs\",\"CrateA.Funs\"],\"errors\":[]}}'\n",
+                    ulc_args_log.display()
+                ),
+            ),
+            lake: make_exec("mock-lake", "#!/bin/sh\nexit 0\n"),
+            nanoda: None,
+            sysroot: None,
+        };
+        let ctx = Ctx::new(repo, false);
+        for (extra, expect_orphans) in [
+            (&["--clean", "--no-nanoda", "--jobs", "1"][..], true),
+            (
+                &[
+                    "--clean",
+                    "--no-nanoda",
+                    "--jobs",
+                    "1",
+                    "--crate-name",
+                    "crate-a",
+                ][..],
+                false,
+            ),
+        ] {
+            let args = proof_args(extra);
+            let (plan, spec_ext) = build_plan(&args, &ctx).unwrap();
+            assert!(plan.multi_crate && plan.targets.len() == 1);
+            let out = run_with_tools(&args, plan, spec_ext, &tools, Instant::now(), false).unwrap();
+            let recorded = fs::read_to_string(&ulc_args_log).unwrap();
+            assert_eq!(
+                recorded.contains("--check-orphans"),
+                expect_orphans,
+                "args={recorded}"
+            );
+            assert_eq!(out.ok, !expect_orphans, "{:?}", out.errors);
+            assert_eq!(
+                out.errors
+                    .iter()
+                    .any(|e| e.message.contains("ORPHAN_LEAN_FILE")),
+                expect_orphans,
+                "{:?}",
+                out.errors
+            );
+        }
     }
 }

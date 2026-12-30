@@ -428,10 +428,10 @@ ulc_needs_install() {
     return 0
   fi
   uni_have="$(cat -- "${uni_dir}/.stamp" 2>/dev/null)" || return 0
-  if [ "${uni_have}" = "prebuilt ${UP_VER} ${LEAN_TC}" ]; then
+  if [ "${uni_have}" = "prebuilt ${REL_VER} ${LEAN_TC}" ]; then
     return 1
   fi
-  uni_want="$(ulc_stamp 2>/dev/null)" || return 1
+  uni_want="$(ulc_stamp 2>/dev/null)" || return 0
   [ "${uni_have}" != "${uni_want}" ]
 }
 
@@ -1190,7 +1190,7 @@ if [ "${NEED_TIER2}" -eq 1 ]; then
       stage_init "${ulc_dir}"
       extract_arc "${ARC}" "${STAGE}"
       [ -e "${STAGE}/up-lean-check" ] || die "archive missing up-lean-check: ${ARC}" 1
-      printf 'prebuilt %s %s\n' "${UP_VER}" "${LEAN_TC}" >"${STAGE}/.stamp"
+      printf 'prebuilt %s %s\n' "${REL_VER}" "${LEAN_TC}" >"${STAGE}/.stamp"
     elif [ -f "${HARNESS_DIR}/UpLeanCheck/lakefile.toml" ]; then
       ulc_src="${TMP_DIR}/UpLeanCheck"
       rm -rf -- "${ulc_src}"

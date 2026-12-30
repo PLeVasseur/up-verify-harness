@@ -2249,6 +2249,15 @@ fn ensure_miri_sysroot_at<F: FnOnce(&Path) -> Result<(), CliError>>(
     if dir.join("lib").is_dir() {
         return Ok(dir);
     }
+    if dir.exists() && (!dir.is_dir() || fs::read_dir(&dir)?.next().is_some()) {
+        return Err(CliError::config(
+            "MIRI_SYSROOT_INVALID",
+            format!(
+                "refusing to replace non-empty MIRI_SYSROOT `{}` without `lib/`",
+                dir.display()
+            ),
+        ));
+    }
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let staging = parent.join(format!(
         ".{name}.tmp.{}.{}",
@@ -2262,7 +2271,12 @@ fn ensure_miri_sysroot_at<F: FnOnce(&Path) -> Result<(), CliError>>(
         return Err(err);
     }
     if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
+        if dir.join("lib").is_dir() {
+            let _ = fs::remove_dir_all(&dir);
+        } else if let Err(err) = fs::remove_dir(&dir) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err.into());
+        }
     }
     fs::rename(&staging, &dir)?;
     Ok(dir)
@@ -5812,5 +5826,32 @@ mod tests {
         let one_hit = run_careful_pair(lib_one, lib_filt);
         assert!(one_hit.failures.is_empty(), "{:?}", one_hit.failures);
         assert!(one_hit.checks.iter().all(|c| c.status == "PASS"));
+    }
+
+    #[test]
+    fn ensure_miri_sysroot_refuses_non_empty_unrecognized_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirty = tmp.path().join("user-dir");
+        wr(&dirty, "keep.txt", "do not wipe\n");
+        let err = ensure_miri_sysroot_at(dirty.clone(), |_| {
+            panic!("setup must not run for unrecognized non-empty MIRI_SYSROOT")
+        })
+        .unwrap_err();
+        assert_eq!(err.failure.code, "MIRI_SYSROOT_INVALID");
+        assert_eq!(
+            fs::read_to_string(dirty.join("keep.txt")).unwrap(),
+            "do not wipe\n"
+        );
+
+        // An existing empty directory is still populated cleanly.
+        let empty = tmp.path().join("empty-miri");
+        fs::create_dir_all(&empty).unwrap();
+        let populated = ensure_miri_sysroot_at(empty.clone(), |staging| {
+            fs::create_dir_all(staging.join("lib"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(populated, empty);
+        assert!(empty.join("lib").is_dir());
     }
 }
