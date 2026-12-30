@@ -44,6 +44,7 @@ case "${REL_VER}" in
     REL_VER="${UP_VER}"
     ;;
   v[0-9]*)
+    :
     ;;
   *)
     REL_VER="${UP_VER}"
@@ -144,6 +145,7 @@ NEED_TIER1=0
 NEED_TIER2=0
 case "${TIER}" in
   0)
+    :
     ;;
   1)
     NEED_TIER1=1
@@ -249,6 +251,7 @@ EOF
     SPEC_REPO="${SPEC_REPO%.git}"
     case "${SPEC_REPO}" in
       https://*/*)
+        :
         ;;
       *)
         die "invalid SPEC_PIN.json repo: ${SPEC_REPO}" 1
@@ -369,9 +372,9 @@ has_elan_default() {
 ulc_stamp() {
   [ -f "${HARNESS_DIR}/UpLeanCheck/lakefile.toml" ] || return 1
   uss_h="$(
-    cd "${HARNESS_DIR}/UpLeanCheck" &&
-      find . \( -path './.lake' -o -path './tests' \) -prune \
-        -o -type f \( -name 'lakefile.toml' -o -name '*.lean' \) -print |
+    cd "${HARNESS_DIR}/UpLeanCheck" || exit 1
+    find . \( -path './.lake' -o -path './tests' \) -prune \
+      -o -type f \( -name 'lakefile.toml' -o -name '*.lean' \) -print |
       LC_ALL=C sort |
       xargs sha256sum |
       sha256sum

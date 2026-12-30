@@ -180,6 +180,7 @@ elif [ -d "${DEST}" ]; then
 else
   case "${DEST}" in
     /*)
+      :
       ;;
     *)
       DEST="${PWD}/${DEST}"

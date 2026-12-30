@@ -244,6 +244,7 @@ check_rust() {
         comp="${item#c:}"
         case "${data}" in
           *"${NL}${comp}${NL}"* | *"${NL}${comp}-"*)
+            :
             ;;
           *)
             missing_comps="${missing_comps:+${missing_comps} }${comp}"
@@ -253,6 +254,7 @@ check_rust() {
       *)
         case "${data}" in
           *"${NL}rust-std-${item}${NL}"*)
+            :
             ;;
           *)
             missing_targets="${missing_targets:+${missing_targets} }${item}"
