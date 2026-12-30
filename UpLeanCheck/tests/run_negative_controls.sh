@@ -46,6 +46,7 @@ CASES=(
 )
 mkdir -p \
   "$WORK/Aeneas/Std" \
+  "$WORK/UPProtocol/Spec/Prelude" \
   "$WORK/UPProtocol/Spec/Basics" \
   "$WORK/UPProtocol/Spec/Wires" \
   "$WORK/UPProtocol/Spec/Profile/Wires" \
@@ -142,6 +143,7 @@ roots = [
   "UPProtocol.Spec.Safety.WireLeak",
   "UPProtocol.Spec.Safety.E2ELeak",
   "UPProtocol.Spec.Safety.NeutralOk",
+  "UPProtocol.Spec.Prelude.SeedNoncomp",
   "UPProtocol.Thm.Safety.Target",
 ]
 [[lean_lib]]
@@ -303,6 +305,13 @@ namespace UPProtocol.Spec.Safety.NeutralOk
 def neutralTag : Nat :=
   UPProtocol.Spec.Wires.Slots.slotTag + UPProtocol.Spec.Profile.Wires.Identity.profIdTag
 end UPProtocol.Spec.Safety.NeutralOk
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Prelude/SeedNoncomp.lean"
+namespace UPProtocol.Spec.Prelude.SeedNoncomp
+open Classical in
+noncomputable def specChoose (p : Nat → Prop) : Bool := decide (∃ n, p n)
+end UPProtocol.Spec.Prelude.SeedNoncomp
 EOF
 
 cat <<'EOF' >"$WORK/ModA/Funs.lean"
@@ -760,6 +769,67 @@ fi
 check_fail "y2:missing_src_dir" CaseClean.Proof "$WORK/DoesNotExist" "HYGIENE_MISSING_SRC_DIR"
 check_pass "y3:project_plus_src_ok" CaseClean.Proof "$WORK/CaseRawInterpClean" \
   --project "$WORK/CaseClean"
+
+# RT09-01: noncomputable / Classical.choice in UPProtocol/Spec/ (kernel + source hygiene)
+ULC_MODE=spec-audit check_fail \
+  "z1:spec_noncomp_rt09_01" UPProtocol.Spec.Prelude.SeedNoncomp "$WORK/UPProtocol/Spec/Prelude" \
+  "SPEC_NONCOMPUTABLE" "SPEC_CLASSICAL_CHOICE" "HYGIENE_SPEC_NONCOMPUTABLE"
+
+# RT09-05: on-disk orphan .lean file detection in spec-audit (auto-discovered) & proofs (--check-orphans)
+ORPHAN_PROJ="$WORK/OrphanSpecProj"
+mkdir -p "$ORPHAN_PROJ/UPProtocol/Spec/Basics" "$ORPHAN_PROJ/UPProtocol/Thm/Basics"
+cp "$ULC_DIR/lean-toolchain" "$ORPHAN_PROJ/lean-toolchain"
+cat <<'EOF' >"$ORPHAN_PROJ/lakefile.toml"
+name = "orphan-spec-proj"
+version = "0.1.0"
+defaultTargets = ["UPProtocol"]
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+[[lean_lib]]
+name = "UPProtocol"
+globs = ["UPProtocol"]
+EOF
+printf 'import UPProtocol.Spec.Basics.Ok\n' >"$ORPHAN_PROJ/UPProtocol.lean"
+printf 'namespace UPProtocol.Spec.Basics.Ok\ndef ok : Nat := 1\nend UPProtocol.Spec.Basics.Ok\n' \
+  >"$ORPHAN_PROJ/UPProtocol/Spec/Basics/Ok.lean"
+if ! (cd "$ORPHAN_PROJ" && lake --no-cache build) >"$ORPHAN_PROJ/lake.log" 2>&1; then
+  printf 'FAIL [setup]: orphan spec fixture lake build failed:\n' >&2
+  cat "$ORPHAN_PROJ/lake.log" >&2
+  exit 1
+fi
+if z2_out="$("$ULC" spec-audit --project "$ORPHAN_PROJ" --jobs 2 2>&1)"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [z2:spec_no_orphan_ok]: %s\n' "$z2_out"
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [z2:spec_no_orphan_ok]: expected PASS:\n%s\n' "$z2_out" >&2
+fi
+printf 'theorem orphan_broken : 1 = 2 := rfl\n' >"$ORPHAN_PROJ/UPProtocol/Thm/Basics/OrphanBroken.lean"
+if z3_out="$("$ULC" spec-audit --project "$ORPHAN_PROJ" --jobs 2 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [z3:spec_orphan_fail]: expected FAIL, got PASS:\n%s\n' "$z3_out" >&2
+else
+  if grep -Fq -- "ORPHAN_LEAN_FILE" <<<"$z3_out" && grep -Fq -- "UPProtocol.Thm.Basics.OrphanBroken" <<<"$z3_out"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [z3:spec_orphan_fail]: rejected orphan as expected\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [z3:spec_orphan_fail]: missing ORPHAN_LEAN_FILE:\n%s\n' "$z3_out" >&2
+  fi
+fi
+if z4_out="$("$ULC" proofs CaseClean.Proof --olean-dir "$OLEAN_DIR" --project "$WORK" --check-orphans --jobs 2 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [z4:proofs_orphan_fail]: expected FAIL, got PASS:\n%s\n' "$z4_out" >&2
+else
+  if grep -Fq -- "ORPHAN_LEAN_FILE" <<<"$z4_out"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [z4:proofs_orphan_fail]: rejected unimported proof file as expected\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [z4:proofs_orphan_fail]: missing ORPHAN_LEAN_FILE:\n%s\n' "$z4_out" >&2
+  fi
+fi
 
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

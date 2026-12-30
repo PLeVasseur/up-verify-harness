@@ -299,7 +299,8 @@ private def pushPendingOptErr (errs : Array String) (path : FilePath) (lineNo : 
     | none => errs
 
 /-- Audit one `.lean` source file after comment/string stripping, reporting exact line numbers. -/
-def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false) : IO (Array String) := do
+def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false)
+    (forbidNoncomputable : Bool := false) : IO (Array String) := do
   let raw ← IO.FS.readFile path
   let rawBs := raw.toUTF8
   let mut errs : Array String := #[]
@@ -359,6 +360,9 @@ def auditLeanSourceFile (path : FilePath) (allowEval : Bool := false) : IO (Arra
         optName := ""
       else if !ctorCtx && bannedKeywords.contains tok then
         errs := errs.push s!"HYGIENE_FORBIDDEN_TOKEN({path}:{lineNo}: {tok})"
+      else if forbidNoncomputable && !ctorCtx && tok == "noncomputable" then
+        errs := errs.push <|
+          s!"HYGIENE_SPEC_NONCOMPUTABLE({path}:{lineNo}: noncomputable is forbidden in UPProtocol/Spec/)"
       else if attrDepth > 0 && bannedAttrs.contains tok then
         errs := errs.push s!"HYGIENE_FORBIDDEN_ATTR({path}:{lineNo}: @[{tok}])"
       else if tok == "implemented_by" || tok == "extern" then
@@ -405,6 +409,15 @@ private def isUpExamplesRelPath : List String → Bool
   | "UPProtocol" :: "Examples" :: _ :: _ => true
   | _ => false
 
+private def hasAdjacentPair (a b : String) : List String → Bool
+  | x :: y :: rest => (x == a && y == b) || hasAdjacentPair a b (y :: rest)
+  | _ => false
+
+private def isUpSpecPath (path : FilePath) (rel : List String) : Bool :=
+  match rel with
+  | "UPProtocol" :: "Spec" :: _ => true
+  | _ => hasAdjacentPair "UPProtocol" "Spec" path.components
+
 private partial def collectLeanFiles (dir : FilePath) (relRev : List String := []) :
     IO (Array (FilePath × List String)) := do
   if !(← dir.isDir) then return #[]
@@ -417,13 +430,48 @@ private partial def collectLeanFiles (dir : FilePath) (relRev : List String := [
     else if p.extension == some "lean" then out := out.push (p, nextRel.reverse)
   return out
 
+private def relPathToModName? (rel : List String) : Option Name :=
+  match rel.reverse with
+  | [] => none
+  | file :: revInit =>
+    if file.endsWith "External_Template.lean" || (revInit.isEmpty && file == "lakefile.lean") then
+      none
+    else match (FilePath.mk file).fileStem with
+      | some stem =>
+        if stem.isEmpty then none
+        else
+          let segs := revInit.reverse ++ [stem]
+          parseModName? (".".intercalate segs)
+      | none => none
+
+/-- Check that every `.lean` source file under a Lake project directory is loaded into `pEnv`
+    (preventing silent skipping of unimported / unbuilt orphan files). -/
+def auditOrphanLeanFiles (projectDirs : List FilePath) (pEnv : Environment) : IO (Array String) := do
+  let mut loaded : Std.HashSet Name := {}
+  for m in pEnv.header.moduleNames do
+    loaded := loaded.insert m
+  let mut errs : Array String := #[]
+  for dir in projectDirs.eraseDups do
+    let isLakeRoot := (← (dir / "lakefile.toml").pathExists) || (← (dir / "lakefile.lean").pathExists)
+    if !isLakeRoot then continue
+    let files := (← collectLeanFiles dir).qsort fun a b => a.1.toString < b.1.toString
+    for (p, rel) in files do
+      if let some mod := relPathToModName? rel then
+        if !loaded.contains mod then
+          errs := errs.push <|
+            s!"ORPHAN_LEAN_FILE({p}: module {mod} is on disk but not imported/built into audited " ++
+            "modules; import it from the root or remove the unused file)"
+  return errs
+
 def auditSourceDir (dir : FilePath) (workers : Nat)
-    (allowExamplesEval : Bool := false) : IO (Array String) := do
+    (allowExamplesEval : Bool := false) (checkSpecNoncomputable : Bool := false) : IO (Array String) := do
   if !(← dir.isDir) then
     return #[s!"HYGIENE_MISSING_SRC_DIR({dir})"]
   let files := (← collectLeanFiles dir).qsort fun a b => a.1.toString < b.1.toString
   return (← parMapBounded workers files fun (p, rel) =>
-    auditLeanSourceFile p (allowEval := allowExamplesEval && isUpExamplesRelPath rel)).foldl
+    auditLeanSourceFile p
+      (allowEval := allowExamplesEval && isUpExamplesRelPath rel)
+      (forbidNoncomputable := checkSpecNoncomputable && isUpSpecPath p rel)).foldl
     (init := #[]) (· ++ ·)
 
 /-! ### 2. `proofs` Mode: `<Gen>.Funs` Coverage, Anti-Vacuity & Wire Neutrality -/
@@ -1439,7 +1487,6 @@ def isConcreteWireMod (m : Name) : Bool :=
   | "UPProtocol" :: role :: "Profile" :: "Wires" :: sub :: _ =>
     (role == "Spec" || role == "Thm") && !neutralProfileWireSubs.contains sub
   | _ => false
-def isSpecMod (m : Name) : Bool := m == `UPProtocol.Spec || (`UPProtocol.Spec).isPrefixOf m
 
 private def matchesGenFuns (genPrefix? : Option Name) : Name → Bool
   | m@(.str parent "Funs") =>
@@ -1617,6 +1664,7 @@ structure AuditResult where
   mode            : String
   roots           : Array Name
   modulesCount    : Nat
+  checkedModules  : Array Name := #[]
   nanodaRoots     : Array Name
   plumbingSkipped : Nat := 0
   errors          : Array String
@@ -1624,10 +1672,11 @@ structure AuditResult where
 
 /-- Run `proofs` mode: kernel checks + fail-closed `<Gen>.Funs` coverage + anti-vacuity / `.isOk`
     error-discard checks + transitive wire-neutrality + per-module/namespace joint bridges +
-    optional source hygiene. -/
+    optional source hygiene and orphan `.lean` file detection. -/
 def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool)
     (srcDirs : List FilePath) (exportFile? : Option FilePath) (emitStdout : Bool)
-    (workers : Nat) : IO AuditResult := do
+    (workers : Nat) (projectDirs : List FilePath := []) (checkOrphans : Bool := false) :
+    IO AuditResult := do
   let pEnv ← loadEnv roots
   let mut localModIdxs : Array Nat := #[]
   let mut hasSpecLoaded := false
@@ -1851,9 +1900,12 @@ def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool
             "not a top-level 'Or' or hypothesis-only 'gen x = ok r → Spec r')"
   for dir in srcDirs.eraseDups do
     errs := errs ++ (← auditSourceDir dir workers (allowExamplesEval := false))
+  if checkOrphans then
+    errs := errs ++ (← auditOrphanLeanFiles projectDirs pEnv)
+  let checkedModules := (localModIdxs.map fun i => pEnv.header.moduleNames[i]!).qsort Name.lt
   return {
     mode := "proofs", roots, modulesCount := localModIdxs.size,
-    nanodaRoots, plumbingSkipped, errors := errs
+    checkedModules, nanodaRoots, plumbingSkipped, errors := errs
   }
 
 /-! ### 3. `spec-audit` Mode: `UPProtocol` Layering, Wire Neutrality & Hygiene -/
@@ -2065,9 +2117,10 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
   return errs
 
 /-- Run `spec-audit` mode: load env, immediately flush `ROOTS_READY`, then run parallel kernel
-    soundness + layering + optional source hygiene. -/
+    soundness + layering + optional source hygiene and orphan `.lean` detection. -/
 def runSpecAudit (roots : Array Name) (srcDirs : List FilePath) (exportFile? : Option FilePath)
-    (emitStdout : Bool) (workers : Nat) (pruneRoots : Bool := false) : IO AuditResult := do
+    (emitStdout : Bool) (workers : Nat) (pruneRoots : Bool := false)
+    (projectDirs : List FilePath := []) (checkOrphans : Bool := false) : IO AuditResult := do
   let pEnv ← loadEnv roots
   let mut targetModIdxs : Array Nat := #[]
   for idx in [:pEnv.header.moduleNames.size] do
@@ -2094,8 +2147,12 @@ def runSpecAudit (roots : Array Name) (srcDirs : List FilePath) (exportFile? : O
       s!"ZERO_MODULES_AUDITED(spec-audit found 0 UPProtocol/UPProtocolCI modules for roots [{rs}]; " ++
       "run `lake build` and pass a UPProtocol root or --project <up-spec-lean4-dir>)"
   for dir in srcDirs.eraseDups do
-    errs := errs ++ (← auditSourceDir dir workers (allowExamplesEval := true))
+    errs := errs ++
+      (← auditSourceDir dir workers (allowExamplesEval := true) (checkSpecNoncomputable := true))
+  if checkOrphans then
+    errs := errs ++ (← auditOrphanLeanFiles projectDirs pEnv)
+  let checkedModules := (targetModIdxs.map fun i => pEnv.header.moduleNames[i]!).qsort Name.lt
   return { mode := "spec-audit", roots := outRoots, modulesCount := targetModIdxs.size,
-           nanodaRoots, errors := errs }
+           checkedModules, nanodaRoots, errors := errs }
 
 end UpLeanCheck.Modes

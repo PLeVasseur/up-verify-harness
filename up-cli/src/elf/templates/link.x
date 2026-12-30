@@ -3,8 +3,8 @@
  *
  * Canonical 5 bare-metal targets:
  *   thumbv7em-none-eabihf          : __ROM__=0x0        __RAM__=0x20000000 __TEXT_FILL__==0x00bf00bf
- *   armv7r-none-eabihf             : __ROM__=0x0        __RAM__=0x20000000 __TEXT_FILL__==0x00f020e3
- *   armv8r-none-eabihf             : __ROM__=0x0        __RAM__=0x20000000 __TEXT_FILL__==0x00f020e3
+ *   armv7r-none-eabihf             : __ROM__=0x0        __RAM__=0x00400000 __TEXT_FILL__==0x00f020e3
+ *   armv8r-none-eabihf             : __ROM__=0x08000000 __RAM__=0x20000000 __TEXT_FILL__==0x00f020e3
  *   riscv32imac-unknown-none-elf   : __ROM__=0x80000000 __RAM__=0x80400000 __TEXT_FILL__==0x01000100
  *   aarch64-unknown-none-softfloat : __ROM__=0x40000000 __RAM__=0x40800000 __TEXT_FILL__==0x1f2003d5
  *

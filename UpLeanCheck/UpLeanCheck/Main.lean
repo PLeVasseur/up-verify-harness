@@ -21,6 +21,7 @@ private structure CliOpts where
   exportRoots?    : Option FilePath := none
   emitNanodaRoots : Bool := false
   nonNeutral      : Bool := false
+  checkOrphans    : Bool := false
   jobs?           : Option Nat := none
   jsonOut         : Bool := false
   deriving Inhabited
@@ -48,6 +49,7 @@ private def usageText : String :=
   "  --olean-dir <Dir>    Add an explicit directory containing compiled .olean/.ir files\n" ++
   "  --src-dir <Dir>      Scan .lean files under <Dir> for forbidden tokens/options/attributes\n" ++
   "  --non-neutral        Allow concrete wire spec imports in `proofs` mode (wire-specific repos)\n" ++
+  "  --check-orphans      Reject on-disk .lean files under --project not loaded into the environment\n" ++
   "  --emit-nanoda-roots  Print `ROOTS_READY <decl...>` to stdout for leanexport/nanoda piping\n" ++
   "  --export-roots <F>   Write minimal Nanoda CLI root declarations to file <F>\n" ++
   "  --jobs, -j <N>       Parallel worker count (1..8; defaults to LEAN_NUM_THREADS or 2)\n" ++
@@ -70,10 +72,12 @@ private def jsonEscape (s : String) : String := Id.run do
 
 private def renderJson (r : AuditResult) : String :=
   let rootsJson := "[" ++ ",".intercalate (r.roots.toList.map fun n => jsonEscape n.toString) ++ "]"
+  let modsJson := "[" ++ ",".intercalate (r.checkedModules.toList.map fun n => jsonEscape n.toString) ++ "]"
   let errsJson := "[" ++ ",".intercalate (r.errors.toList.map jsonEscape) ++ "]"
   "{\"ok\":" ++ (if r.errors.isEmpty then "true" else "false") ++
   ",\"version\":" ++ jsonEscape toolVersion ++ ",\"mode\":" ++ jsonEscape r.mode ++
   ",\"roots\":" ++ rootsJson ++ ",\"modules_checked\":" ++ toString r.modulesCount ++
+  ",\"checked_modules\":" ++ modsJson ++
   ",\"nanoda_roots_count\":" ++ toString r.nanodaRoots.size ++
   ",\"error_count\":" ++ toString r.errors.size ++ ",\"errors\":" ++ errsJson ++ "}"
 
@@ -120,6 +124,9 @@ private def parseArgs (args : List String) : Except String CliOpts := do
       rem := tl
     | "--non-neutral" :: tl =>
       opts := { opts with nonNeutral := true }
+      rem := tl
+    | "--check-orphans" :: tl =>
+      opts := { opts with checkOrphans := true }
       rem := tl
     | "--json" :: tl =>
       opts := { opts with jsonOut := true }
@@ -270,10 +277,11 @@ def main (args : List String) : IO UInt32 := do
     let auditSrcDirs := (projectDirs ++ opts.srcDirs).eraseDups
     let res ← if opts.mode == "proofs" then
         runProofs rootNames genPrefix? opts.nonNeutral auditSrcDirs opts.exportRoots?
-          opts.emitNanodaRoots workers
+          opts.emitNanodaRoots workers (projectDirs := projectDirs) (checkOrphans := opts.checkOrphans)
       else
         runSpecAudit rootNames auditSrcDirs opts.exportRoots? opts.emitNanodaRoots workers
-          (pruneRoots := autoDiscovered)
+          (pruneRoots := autoDiscovered) (projectDirs := projectDirs)
+          (checkOrphans := autoDiscovered || opts.checkOrphans)
     let sortedErrs := res.errors.qsort (· < ·)
     let res := { res with errors := sortedErrs }
     if opts.jsonOut then IO.println (renderJson res)

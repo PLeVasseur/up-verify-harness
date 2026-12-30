@@ -176,6 +176,7 @@ chk_qemu() {
   for qbin in qemu-system-arm qemu-system-riscv32 qemu-system-aarch64; do
     chk "${qbin}" "${FULL}" "install qemu-system-arm + qemu-system-riscv (24.04: qemu-system-misc)"
   done
+  chk qemu-ppc 0 "install qemu-user gcc-powerpc-linux-gnu libc6-dev-powerpc-cross (optional; live BE check32)"
 }
 
 if [ "${PRE_INSTALL}" -eq 1 ]; then
@@ -466,6 +467,7 @@ if [ "${REQ_KANI}" -eq 1 ]; then
     fi
   fi
 fi
+chk cargo-careful 0 "cargo install cargo-careful (optional; up verify --stage careful)"
 chk_qemu
 
 printf 'doctor: OK=%d WARN=%d MISS=%d\n' "${OK_COUNT}" "${WARN}" "${MISS}"

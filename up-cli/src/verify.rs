@@ -40,17 +40,21 @@ use crate::proofs::{
     run_nanoda_pipe, should_emit_run_banner, validate_lean_check_ok_json,
 };
 use crate::registry::{Registry, WorkspaceProfile};
+use crate::verify_tools::{
+    CAREFUL_HINT, CHECK32_TARGETS, Check32CompilePlan, PPC_TARGET, QEMU_PPC_HINT, QemuPpcPlan,
+    build_check32_command, build_check32_qemu_ppc_command, plan_qemu_ppc, prepare_careful_run,
+    resolve_check32_compile_plan,
+};
 
 const TC_SAFETY: &str = "+1.88.0";
-const TC_HOST: &str = "+1.100.1";
-const TC_NIGHTLY: &str = "+nightly-2026-12-01";
+pub(crate) const TC_HOST: &str = "+1.100.1";
+pub(crate) const TC_NIGHTLY: &str = "+nightly-2026-12-01";
 const TIER0_HINT: &str = "${UP_HARNESS_DIR:-../up-verify-harness}/scripts/bootstrap.sh --tier 0 && ${UP_HARNESS_DIR:-../up-verify-harness}/scripts/doctor.sh";
 const TIER0_FULL_HINT: &str = "${UP_HARNESS_DIR:-../up-verify-harness}/scripts/bootstrap.sh --tier 0 && ${UP_HARNESS_DIR:-../up-verify-harness}/scripts/doctor.sh --full";
 const TIER1_HINT: &str = "${UP_HARNESS_DIR:-../up-verify-harness}/scripts/bootstrap.sh --tier 1 && ${UP_HARNESS_DIR:-../up-verify-harness}/scripts/doctor.sh";
 const TIER3_HINT: &str = "${UP_HARNESS_DIR:-../up-verify-harness}/scripts/bootstrap.sh --tier 3 && ${UP_HARNESS_DIR:-../up-verify-harness}/scripts/doctor.sh --with-kani";
-const CHECK32_TARGETS: [&str; 2] = ["i686-unknown-linux-gnu", "powerpc-unknown-linux-gnu"];
 const CLIPPY_SAFETY: &str = include_str!("../../config/clippy-safety.toml");
-const CARGO_BASE: [&str; 3] = ["--offline", "--locked", "--workspace"];
+pub(crate) const CARGO_BASE: [&str; 3] = ["--offline", "--locked", "--workspace"];
 const JOB_VARS: [&str; 4] = [
     "CARGO_BUILD_JOBS",
     "RUST_TEST_THREADS",
@@ -59,7 +63,7 @@ const JOB_VARS: [&str; 4] = [
 ];
 const MIRI_FLAGS: &str = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check \
     -Zmiri-preemption-rate=0.1 -Zmiri-provenance-gc=1000 -Zmiri-disable-leak-backtraces";
-const STAGES: [&str; 17] = [
+const STAGES: [&str; 18] = [
     "proofs",
     "lean",
     "boundary",
@@ -76,6 +80,7 @@ const STAGES: [&str; 17] = [
     "miri",
     "asan",
     "tsan",
+    "careful",
     "diagnostics",
 ];
 
@@ -398,6 +403,7 @@ enum Job<'a> {
     Kani(&'a Workspace, &'static str, &'static str),
     Miri(&'a Workspace, bool),
     San(&'a Workspace, SanitizerKind),
+    Careful(&'a str, &'a Path, bool),
 }
 
 impl Job<'_> {
@@ -413,6 +419,8 @@ impl Job<'_> {
             Job::Diag(name, _) => format!("diagnostics.{name}"),
             Job::Miri(ws, tb) => format!("{}.{}", miri_lane(*tb), ws.label),
             Job::San(ws, kind) => format!("{}.{}", kind.name(), ws.label),
+            Job::Careful(name, _, true) => format!("careful.diagnostics.{name}"),
+            Job::Careful(label, _, false) => format!("careful.{label}"),
         }
     }
 
@@ -424,7 +432,7 @@ impl Job<'_> {
             Job::Kani(..) => 3,
             Job::Miri(_, true) => 4,
             Job::Miri(_, false) => 5,
-            Job::San(..) => 6,
+            Job::San(..) | Job::Careful(..) => 6,
             Job::Cargo("hack" | "check32", _) => 7,
             Job::InProc("boundary") => 8,
             Job::Cargo("fmt" | "machete", _) => 9,
@@ -1103,6 +1111,31 @@ impl Runner<'_> {
                         items.extend(wss.iter().map(|w| Job::San(w, k)));
                     }
                 }
+                "careful" => {
+                    if wss.is_empty() && lanes.is_empty() {
+                        out.checks.push(CheckResult::skip(
+                            "careful",
+                            0,
+                            "no Rust workspace or diagnostic lane",
+                        ));
+                    } else {
+                        let _ = need("cargo-careful", CAREFUL_HINT)?;
+                        for w in wss {
+                            if w.is_safety() && workspace_forbids_unsafe(&w.dir) {
+                                out.checks.push(CheckResult::skip(
+                                    format!("careful.{}", w.label),
+                                    0,
+                                    "SKIP: forbid_unsafe_zero_external_deps",
+                                ));
+                            } else {
+                                items.push(Job::Careful(w.label, w.dir.as_path(), false));
+                            }
+                        }
+                        for (name, dir) in lanes {
+                            items.push(Job::Careful(name.as_str(), dir.as_path(), true));
+                        }
+                    }
+                }
                 "diagnostics" => {
                     out.stage_meta.insert(
                         "diagnostics".into(),
@@ -1269,6 +1302,9 @@ impl Runner<'_> {
             Job::Kani(ws, lane, flag) => self.run_kani(ws, lane, flag, jobs, &mut out),
             Job::Miri(ws, tb) => self.run_miri(ws, tb, jobs, &mut out),
             Job::San(ws, kind) => self.run_san(ws, kind, jobs, &mut out),
+            Job::Careful(label, dir, is_diag) => {
+                self.run_careful(label, dir, is_diag, jobs, &mut out)
+            }
         };
         if let Err(err) = res {
             if let Some(kind) = san_kind {
@@ -1595,47 +1631,98 @@ impl Runner<'_> {
 
     fn run_check32(&self, ws: &Workspace, j: usize, out: &mut StageOut) -> Result<(), CliError> {
         let tc_dir = home_sub("RUSTUP_HOME", ".rustup").map(|h| h.join("toolchains"));
-        if let Some(dir) = tc_dir.as_deref()
-            && let Some(tc) = [TC_HOST, TC_NIGHTLY].into_iter().find(|&tc| {
-                CHECK32_TARGETS
-                    .iter()
-                    .all(|t| has_rustup_target(dir, tc, t))
-            })
-        {
-            let td = warm_target_dir(self.repo, ws.label, "check32")?;
-            let mut c = build_check32_command(ws, tc, &td, &CHECK32_TARGETS, j, self.extra);
-            self.exec(
-                out,
-                &format!("check32.{}", ws.label),
-                "CHECK32_FAILED",
-                &mut c,
-            );
+        let (compile_ok, ppc_tc) =
+            match resolve_check32_compile_plan(tc_dir.as_deref(), TIER0_HINT)? {
+                Check32CompilePlan::Combined(tc) => {
+                    let td = warm_target_dir(self.repo, ws.label, "check32")?;
+                    let mut c =
+                        build_check32_command(&ws.dir, tc, &td, &CHECK32_TARGETS, j, self.extra);
+                    let ok = self.exec(
+                        out,
+                        &format!("check32.{}", ws.label),
+                        "CHECK32_FAILED",
+                        &mut c,
+                    );
+                    (ok, Some(tc))
+                }
+                Check32CompilePlan::Split(split) => {
+                    let mut all_ok = true;
+                    let mut ppc_tc = None;
+                    for (tgt, tc) in split {
+                        if tgt == PPC_TARGET {
+                            ppc_tc = Some(tc);
+                        }
+                        let td = warm_target_dir(self.repo, ws.label, &format!("check32-{tgt}"))?;
+                        let mut c = build_check32_command(&ws.dir, tc, &td, &[tgt], j, self.extra);
+                        all_ok &= self.exec(
+                            out,
+                            &format!("check32.{}.{tgt}", ws.label),
+                            "CHECK32_FAILED",
+                            &mut c,
+                        );
+                    }
+                    (all_ok, ppc_tc)
+                }
+            };
+        let Some(ppc_tc) = ppc_tc.filter(|_| compile_ok) else {
             return Ok(());
+        };
+        let ppc_id = format!("check32.{}.qemu-ppc", ws.label);
+        match plan_qemu_ppc()? {
+            QemuPpcPlan::Run(prereqs) => {
+                let td = warm_target_dir(self.repo, ws.label, "check32-qemu-ppc")?;
+                let mut c =
+                    build_check32_qemu_ppc_command(&ws.dir, ppc_tc, &td, &prereqs, j, self.extra);
+                let allow_filtered = !self.extra.is_empty();
+                self.exec_checked(
+                    out,
+                    &ppc_id,
+                    "CHECK32_QEMU_PPC_FAILED",
+                    &mut c,
+                    "up verify --stage check32".into(),
+                    |stdout, _| {
+                        check_libtest_summary(&ppc_id, "check32.qemu-ppc", stdout, allow_filtered)
+                            .map(|d| format!("{d} (QEMU_EMULATED_ONLY)"))
+                    },
+                );
+            }
+            QemuPpcPlan::FailMissing(msg) => {
+                out.checks.push(CheckResult::fail(&ppc_id, 0, &msg));
+                out.failures.push(
+                    Failure::new("CHECK32_QEMU_PPC_PREREQ_MISSING", msg).with_next(QEMU_PPC_HINT),
+                );
+            }
+            QemuPpcPlan::Skip(msg) => out.checks.push(CheckResult::skip(ppc_id, 0, msg)),
         }
-        for tgt in CHECK32_TARGETS {
-            let tc = tc_dir
-                .as_deref()
-                .and_then(|d| {
-                    [TC_HOST, TC_NIGHTLY]
-                        .into_iter()
-                        .find(|&tc| has_rustup_target(d, tc, tgt))
-                })
-                .ok_or_else(|| {
-                    CliError::config(
-                        "CHECK32_TARGET_MISSING",
-                        format!("missing 32-bit target `{tgt}`"),
-                    )
-                    .with_next(TIER0_HINT)
-                })?;
-            let td = warm_target_dir(self.repo, ws.label, &format!("check32-{tgt}"))?;
-            let mut c = build_check32_command(ws, tc, &td, &[tgt], j, self.extra);
-            self.exec(
-                out,
-                &format!("check32.{}.{tgt}", ws.label),
-                "CHECK32_FAILED",
-                &mut c,
-            );
-        }
+        Ok(())
+    }
+
+    fn run_careful(
+        &self,
+        label: &str,
+        dir: &Path,
+        is_diag: bool,
+        j: usize,
+        out: &mut StageOut,
+    ) -> Result<(), CliError> {
+        let (id, mut c) = prepare_careful_run(
+            self.repo,
+            &self.nightly_vv()?,
+            label,
+            dir,
+            is_diag,
+            j,
+            self.extra,
+        )?;
+        let allow_filtered = !self.extra.is_empty() && (self.multi_ws || self.multi_diag);
+        self.exec_checked(
+            out,
+            &id,
+            "CAREFUL_FAILED",
+            &mut c,
+            "up verify --stage careful".into(),
+            |stdout, _| check_libtest_summary(&id, "careful", stdout, allow_filtered),
+        );
         Ok(())
     }
 
@@ -2052,7 +2139,7 @@ fn build_miri_command(
     c
 }
 
-fn nightly_vendor_dir(sysroot: &Path) -> PathBuf {
+pub(crate) fn nightly_vendor_dir(sysroot: &Path) -> PathBuf {
     sysroot.join("lib/rustlib/src/rust/library/vendor")
 }
 
@@ -2154,35 +2241,6 @@ fn resolve_ws_toolchain(ws: &Workspace) -> String {
     if ws.is_safety() { TC_SAFETY } else { TC_HOST }.into()
 }
 
-fn has_rustup_target(toolchains_dir: &Path, tc: &str, tgt: &str) -> bool {
-    let pfx = tc.trim_start_matches('+');
-    fs::read_dir(toolchains_dir).is_ok_and(|rd| {
-        rd.flatten().any(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|s| s == pfx || s.starts_with(&format!("{pfx}-")))
-                && e.path().join("lib/rustlib").join(tgt).is_dir()
-        })
-    })
-}
-
-fn build_check32_command(
-    ws: &Workspace,
-    tc: &str,
-    td: &Path,
-    targets: &[&str],
-    j: usize,
-    extra: &[String],
-) -> Command {
-    let mut c = cargo_cmd(&ws.dir, tc, Some(td), j, false, &["check"]);
-    c.args(CARGO_BASE).args(["--all-targets", "--all-features"]);
-    for tgt in targets {
-        c.args(["--target", tgt]);
-    }
-    c.args(extra);
-    c
-}
-
 fn set_job_vars(cmd: &mut Command, jobs: usize) {
     let j = jobs.max(1).to_string();
     for v in JOB_VARS {
@@ -2190,7 +2248,7 @@ fn set_job_vars(cmd: &mut Command, jobs: usize) {
     }
 }
 
-fn cargo_cmd(
+pub(crate) fn cargo_cmd(
     dir: &Path,
     tc: &str,
     td: Option<&Path>,
@@ -2495,7 +2553,7 @@ fn workspace_forbids_unsafe(ws_dir: &Path) -> bool {
             }))
 }
 
-fn miri_sysroot_key(rustc_vv: &str) -> String {
+pub(crate) fn miri_sysroot_key(rustc_vv: &str) -> String {
     let hash = fnv1a_64(rustc_vv.trim().as_bytes());
     let commit = rustc_vv
         .lines()
@@ -2508,7 +2566,7 @@ fn miri_sysroot_key(rustc_vv: &str) -> String {
     }
 }
 
-fn nightly_rustc(args: &[&str]) -> Result<String, CliError> {
+pub(crate) fn nightly_rustc(args: &[&str]) -> Result<String, CliError> {
     let mut c = base_cmd(rust_tool_bin("rustc"), &[("RUSTUP_AUTO_INSTALL", "0")]);
     c.arg(TC_NIGHTLY).args(args).env_remove("RUSTUP_TOOLCHAIN");
     let cap = run_cmd_capture(&mut c)?;
@@ -2519,7 +2577,7 @@ fn nightly_rustc(args: &[&str]) -> Result<String, CliError> {
     Err(CliError::config("NIGHTLY_TOOLCHAIN_MISSING", diag).with_next(TIER0_FULL_HINT))
 }
 
-fn workspace_flag(extra: &[String]) -> Option<&'static str> {
+pub(crate) fn workspace_flag(extra: &[String]) -> Option<&'static str> {
     let selected = extra
         .iter()
         .take_while(|a| !matches!(a.as_str(), "--" | "--cbmc-args"))
@@ -2749,7 +2807,10 @@ fn reject_noop_extra(stage: &str, extra: &[String]) -> Result<(), CliError> {
             (_, "-h" | "--help" | "-V" | "--version" | "--print") => true,
             (_, s) if s.starts_with("--help=") || s.starts_with("--print=") => true,
             ("kani", "--only-codegen" | "--no-codegen" | "--only-instrument") => true,
-            ("nextest" | "asan" | "tsan" | "diagnostics" | "miri", "--no-run" | "--list") => true,
+            (
+                "nextest" | "asan" | "tsan" | "careful" | "diagnostics" | "miri",
+                "--no-run" | "--list",
+            ) => true,
             _ => false,
         });
     let Some(flag) = flag else {
@@ -3021,7 +3082,7 @@ fn summarize_test_pass(stdout: &str, stderr: &str) -> String {
     "ok".to_string()
 }
 
-fn rust_tool_bin(name: &str) -> PathBuf {
+pub(crate) fn rust_tool_bin(name: &str) -> PathBuf {
     find_rust_tool(name).unwrap_or_else(|| PathBuf::from(name))
 }
 
@@ -3059,7 +3120,7 @@ fn resolve_lean_stage_tools_with(
     ))
 }
 
-fn base_cmd(bin: impl AsRef<OsStr>, pairs: &[(&str, &str)]) -> Command {
+pub(crate) fn base_cmd(bin: impl AsRef<OsStr>, pairs: &[(&str, &str)]) -> Command {
     let mut c = Command::new(bin);
     c.env_remove("MIMALLOC_PURGE_DELAY")
         .env("CARGO_TERM_COLOR", "never")
@@ -3068,7 +3129,7 @@ fn base_cmd(bin: impl AsRef<OsStr>, pairs: &[(&str, &str)]) -> Command {
     c
 }
 
-fn need(name: &str, hint: &str) -> Result<PathBuf, CliError> {
+pub(crate) fn need(name: &str, hint: &str) -> Result<PathBuf, CliError> {
     find_tool(name).ok_or_else(|| CliError::missing_tool(name, hint))
 }
 
@@ -3249,7 +3310,7 @@ mod tests {
             }
             reject(stage, &["--", "--help"]);
         }
-        for stage in ["nextest", "miri", "asan", "tsan", "diagnostics"] {
+        for stage in ["nextest", "miri", "asan", "tsan", "careful", "diagnostics"] {
             reject(stage, &["--no-run"]);
             reject(stage, &["--", "--list"]);
         }
@@ -3791,6 +3852,7 @@ mod tests {
             "fmt",
             "asan",
             "tsan",
+            "careful",
             "diagnostics",
         ];
         let mut args = empty_args();
@@ -5475,5 +5537,31 @@ mod tests {
         let ignored = run_probe("#[ignore]\n#[test]\nfn ignored_probe() {}\n");
         assert_eq!(ignored.failures.len(), 1);
         assert_eq!(ignored.failures[0].code, "ZEROIZE_PROBE_TESTS_IGNORED");
+    }
+
+    #[test]
+    fn careful_stage_is_opt_in_in_stage_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        wr(tmp.path(), "safety-core/Cargo.toml", "[workspace]\n");
+        wr(tmp.path(), "qm/Cargo.toml", "[workspace]\n");
+        let wss = discover_workspaces(tmp.path());
+        assert!(
+            !plan_stages(&empty_args(), tmp.path(), &wss)
+                .unwrap()
+                .contains(&"careful")
+        );
+        let mut fast = empty_args();
+        fast.fast = true;
+        assert!(
+            !plan_stages(&fast, tmp.path(), &wss)
+                .unwrap()
+                .contains(&"careful")
+        );
+        let mut explicit = empty_args();
+        explicit.stage = vec!["careful".into()];
+        assert_eq!(
+            plan_stages(&explicit, tmp.path(), &wss).unwrap(),
+            vec!["careful"]
+        );
     }
 }

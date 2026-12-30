@@ -32,9 +32,17 @@ const DEFAULT_PUSH_HOST: &str = "github.com";
 const STDIN_CHUNK_OIDS: usize = 200;
 const DIFF_FLAGS: &str = "--no-ext-diff --no-textconv --no-color";
 
-type Blobs = Vec<(String, String)>;
 type Patterns = Vec<(String, BytesRegex)>;
 type Remote<'a> = (Option<&'a str>, Vec<&'a str>, Option<&'a str>, bool);
+
+struct DiffBlob {
+    oid: String,
+    loc: String,
+    changed: bool,
+    saw_hunk: bool,
+}
+
+type Blobs = Vec<DiffBlob>;
 
 struct RepoCtx {
     top: PathBuf,
@@ -56,6 +64,9 @@ struct GitGuardConfig {
     protected_paths: Vec<String>,
     private_repos: Vec<String>,
     forbidden_patterns: Vec<String>,
+    forbidden_ref_patterns: Vec<String>,
+    verify_visibility: bool,
+    require_private: bool,
     max_blob_bytes: Option<u64>,
 }
 
@@ -71,6 +82,9 @@ struct Guard {
     private_repos: BTreeSet<String>,
     cfg_forbidden: Patterns,
     deny_forbidden: Patterns,
+    forbidden_refs: Patterns,
+    verify_visibility: bool,
+    require_private: bool,
     max_blob: u64,
 }
 
@@ -177,6 +191,7 @@ impl Guard {
             }
         }
         let cfg_forbidden = compile_patterns(cfg.forbidden_patterns)?;
+        let forbidden_refs = compile_patterns(cfg.forbidden_ref_patterns)?;
         let deny_txt = match deny {
             Some(p) => fs::read_to_string(p)
                 .map_err(|e| CliError::io("deny file", e).at(p.display().to_string()))?,
@@ -199,6 +214,9 @@ impl Guard {
             private_repos,
             cfg_forbidden,
             deny_forbidden,
+            forbidden_refs,
+            verify_visibility: cfg.verify_visibility,
+            require_private: cfg.require_private,
             max_blob: cfg.max_blob_bytes.unwrap_or(DEFAULT_MAX_BLOB_BYTES),
         })
     }
@@ -309,19 +327,28 @@ impl Guard {
     fn pre_commit(&self) -> Result<Vec<Failure>, CliError> {
         let mut errs = Vec::new();
         let repo_ctx = self.check_repo_guards(&mut errs);
+        let ex = repo_ctx.strict_priv.is_some();
         let diff_c = format!("diff --cached --raw -p --no-abbrev -U0 {DIFF_FLAGS}");
         let diff = self.git(&diff_c, None)?;
-        let blobs = self.scan_diff(
-            &diff,
-            Some(&repo_ctx.top),
-            repo_ctx.strict_priv.is_some(),
-            &mut errs,
-        );
-        self.check_blob_sizes(&blobs, &mut errs)?;
+        let blobs = self.scan_diff(&diff, Some(&repo_ctx.top), ex, &mut errs);
+        self.check_blobs(&blobs, ex, &mut errs)?;
         Ok(errs)
     }
 
     fn pre_push(&self, remote: &str, url: &str, stdin: &str) -> Result<Vec<Failure>, CliError> {
+        self.pre_push_with_visibility(remote, url, stdin, query_gh_visibility)
+    }
+
+    fn pre_push_with_visibility<F>(
+        &self,
+        remote: &str,
+        url: &str,
+        stdin: &str,
+        query_visibility: F,
+    ) -> Result<Vec<Failure>, CliError>
+    where
+        F: Fn(&str) -> Result<String, String>,
+    {
         let mut errs = Vec::new();
         let repo_ctx = self.check_repo_guards(&mut errs);
         let strict_priv = repo_ctx.strict_priv;
@@ -406,6 +433,11 @@ impl Guard {
             );
             errs.push(err("PRIVATE_REPO_PUSH_MISMATCH", m, url).with_next(next));
         }
+        let must_verify_private = self.require_private
+            || (self.verify_visibility && (!broad_priv.is_empty() || target_priv.is_some()));
+        if must_verify_private {
+            verify_remote_visibility_with(url, &parsed, &mut errs, &query_visibility);
+        }
         let ex = strict_priv.is_some() && strict_priv == target_priv;
 
         let mut excluded_remotes: BTreeSet<&str> = repo_ctx
@@ -420,7 +452,7 @@ impl Guard {
             excluded_remotes.insert(remote);
         }
 
-        let mut commits = BTreeSet::new();
+        let mut pushed_refs: Vec<(&str, &str, &str, &str)> = Vec::new();
         for line in stdin.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
             let [lr, lo, rr, ro, ..] = f.as_slice() else {
@@ -433,13 +465,74 @@ impl Guard {
                         .with_next("push to an unprotected branch or tag ref instead"),
                 );
             }
-            if is_zero_oid(lo) {
-                continue;
+            self.scan_ref_name(rr, ex, &mut errs);
+            if *lr != "(delete)" && *lr != *rr {
+                self.scan_ref_name(lr, ex, &mut errs);
             }
-            let rng = format!("{ro}..{lo}");
+            if !is_zero_oid(lo) {
+                pushed_refs.push((lr, lo, rr, ro));
+            }
+        }
+
+        let unique_los: Vec<&str> = pushed_refs
+            .iter()
+            .map(|&(_, lo, _, _)| lo)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let obj_types = self.resolve_object_types(&unique_los)?;
+
+        let mut commits = BTreeSet::new();
+        let mut extra_blobs: Blobs = Vec::new();
+        for (_, lo, rr, ro) in pushed_refs {
+            let kind = obj_types.get(lo).map(String::as_str).unwrap_or("commit");
+            let commit_oid = match kind {
+                "tag" => {
+                    let raw_tag = self.git_args(["cat-file", "tag", lo], None)?;
+                    self.scan_annotated_tag(&raw_tag, rr, ex, &mut errs);
+                    match self.peel_object(lo)? {
+                        Some((peeled_oid, peeled_type)) => match peeled_type.as_str() {
+                            "commit" => Some(peeled_oid),
+                            "blob" => {
+                                extra_blobs.push(DiffBlob {
+                                    oid: peeled_oid,
+                                    loc: rr.to_string(),
+                                    changed: true,
+                                    saw_hunk: false,
+                                });
+                                None
+                            }
+                            "tree" => {
+                                self.collect_tree_blobs(&peeled_oid, rr, &mut extra_blobs)?;
+                                None
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    }
+                }
+                "blob" => {
+                    extra_blobs.push(DiffBlob {
+                        oid: lo.to_string(),
+                        loc: rr.to_string(),
+                        changed: true,
+                        saw_hunk: false,
+                    });
+                    None
+                }
+                "tree" => {
+                    self.collect_tree_blobs(lo, rr, &mut extra_blobs)?;
+                    None
+                }
+                _ => Some(lo.to_string()),
+            };
+            let Some(target_oid) = commit_oid else {
+                continue;
+            };
+            let rng = format!("{ro}..{target_oid}");
             let hit = (!is_zero_oid(ro)).then(|| self.git_str_args(["rev-list", &rng], None).ok());
             let fb = || {
-                let mut args = vec!["rev-list".to_string(), lo.to_string()];
+                let mut args = vec!["rev-list".to_string(), target_oid.clone()];
                 if !excluded_remotes.is_empty() {
                     args.push("--not".to_string());
                     for name in &excluded_remotes {
@@ -471,25 +564,211 @@ impl Guard {
             }
             let diff = self.git(&diff_c, Some(sin.as_bytes()))?;
             let blobs = self.scan_diff(&diff, None, ex, &mut errs);
-            self.check_blob_sizes(&blobs, &mut errs)?;
+            self.check_blobs(&blobs, ex, &mut errs)?;
+        }
+        if !extra_blobs.is_empty() {
+            self.check_blobs(&extra_blobs, ex, &mut errs)?;
         }
         Ok(errs)
     }
 
-    fn check_blob_sizes(&self, blobs: &Blobs, errs: &mut Vec<Failure>) -> Result<(), CliError> {
+    fn scan_ref_name(&self, ref_name: &str, ex: bool, errs: &mut Vec<Failure>) {
+        self.scan_content(
+            ref_name.as_bytes(),
+            (!ex, true),
+            || ref_name.to_string(),
+            errs,
+        );
+        if !ex {
+            for (pat, re) in &self.forbidden_refs {
+                if re.is_match(ref_name.as_bytes()) {
+                    errs.push(
+                        err("FORBIDDEN_REF_NAME", format!("ref matches `{pat}`"), ref_name)
+                            .with_next(
+                                "rename or delete the branch/tag ref before pushing (check `forbidden_ref_patterns` in git-guard.toml)",
+                            ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn resolve_object_types(&self, oids: &[&str]) -> Result<BTreeMap<String, String>, CliError> {
+        let mut out = BTreeMap::new();
+        for chunk in oids.chunks(STDIN_CHUNK_OIDS) {
+            let sin: String = chunk.iter().flat_map(|o| [*o, "\n"]).collect();
+            let res = self.git_str(
+                "cat-file --batch-check=%(objecttype) --buffer",
+                Some(sin.as_bytes()),
+            )?;
+            for (oid, line) in chunk.iter().zip(res.lines()) {
+                out.insert((*oid).to_string(), line.trim().to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    fn peel_object(&self, oid: &str) -> Result<Option<(String, String)>, CliError> {
+        let q = format!("{oid}^{{}}\n");
+        let res = self.git_str_args(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            Some(q.as_bytes()),
+        )?;
+        let line = res.lines().next().unwrap_or("").trim();
+        let mut parts = line.split_whitespace();
+        let (Some(p_oid), Some(p_type)) = (parts.next(), parts.next()) else {
+            return Ok(None);
+        };
+        if p_type == "missing" {
+            return Ok(None);
+        }
+        Ok(Some((p_oid.to_string(), p_type.to_string())))
+    }
+
+    fn collect_tree_blobs(
+        &self,
+        tree_oid: &str,
+        ref_loc: &str,
+        out: &mut Blobs,
+    ) -> Result<(), CliError> {
+        let raw = self.git_args(["ls-tree", "-r", tree_oid], None)?;
+        for line in raw.split(|&b| b == b'\n') {
+            let Some((meta, path_b)) = split_byte(line, b'\t') else {
+                continue;
+            };
+            let Ok(meta_s) = std::str::from_utf8(meta) else {
+                continue;
+            };
+            let mut it = meta_s.split_whitespace();
+            let (Some(mode), Some(kind), Some(oid)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            if kind == "blob" && mode != "160000" && !is_zero_oid(oid) {
+                let path = String::from_utf8_lossy(path_b);
+                out.push(DiffBlob {
+                    oid: oid.to_string(),
+                    loc: format!("{ref_loc}:{path}"),
+                    changed: true,
+                    saw_hunk: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_annotated_tag(&self, raw: &[u8], loc: &str, ex: bool, errs: &mut Vec<Failure>) {
+        let text = String::from_utf8_lossy(raw);
+        let mut in_body = false;
+        let mut trailers = BTreeSet::new();
+        let exp_dco = self.required_dco.as_deref();
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if !in_body {
+                if line.is_empty() {
+                    in_body = true;
+                    continue;
+                }
+                if let Some(tagger) = line.strip_prefix("tagger ") {
+                    // Check tagger line for secrets, home paths, and explicit deny patterns
+                    // without false-positiving on the signer's own email in `forbidden_patterns`.
+                    self.scan_content(tagger.as_bytes(), (false, true), || loc.to_string(), errs);
+                }
+                continue;
+            }
+            let t = line.trim();
+            if let Some((hdr, _)) = t.split_once(':') {
+                let k = hdr.trim_end();
+                for (label, key) in &self.forbidden_trailers {
+                    if k.eq_ignore_ascii_case(key) {
+                        trailers.insert(label.as_str());
+                    }
+                }
+            }
+            let dco_line = line.trim_end();
+            let ok_dco = exp_dco.is_some_and(|e| dco_line == e);
+            self.scan_content(
+                line.as_bytes(),
+                (!ok_dco && !ex, !ok_dco),
+                || loc.to_string(),
+                errs,
+            );
+        }
+        for tr in trailers {
+            errs.push(
+                err(
+                    "TAG_FORBIDDEN_TRAILER",
+                    format!("forbidden trailer `{tr}`"),
+                    loc,
+                )
+                .with_next(format!(
+                    "recreate annotated tag `{loc}` without `{tr}` (`git tag -f -a ...`)"
+                )),
+            );
+        }
+    }
+
+    fn check_blobs(
+        &self,
+        blobs: &Blobs,
+        ex: bool,
+        errs: &mut Vec<Failure>,
+    ) -> Result<(), CliError> {
         let cat = "cat-file --batch-check=%(objectsize) --buffer";
+        let mut raw_scan: Vec<(&str, &str)> = Vec::new();
         for chunk in blobs.chunks(STDIN_CHUNK_OIDS) {
-            let sin: String = chunk.iter().flat_map(|(o, _)| [o.as_str(), "\n"]).collect();
+            let sin: String = chunk.iter().flat_map(|b| [b.oid.as_str(), "\n"]).collect();
             let out = self.git_str(cat, Some(sin.as_bytes()))?;
-            for ((_, path), line) in chunk.iter().zip(out.lines()) {
+            for (blob, line) in chunk.iter().zip(out.lines()) {
                 let s = line.trim();
-                if s.parse::<u64>().is_ok_and(|sz| sz > self.max_blob) {
+                let Ok(sz) = s.parse::<u64>() else {
+                    continue;
+                };
+                if sz > self.max_blob {
                     let m = format!("blob {s} B > {}", self.max_blob);
                     let next = format!(
-                        "remove or shrink `{path}` to <= {} bytes (unstage with `git reset HEAD -- <file>` or rewrite outgoing history)",
-                        self.max_blob
+                        "remove or shrink `{}` to <= {} bytes (unstage with `git reset HEAD -- <file>` or rewrite outgoing history)",
+                        blob.loc, self.max_blob
                     );
-                    errs.push(err("BLOB_TOO_LARGE", m, path).with_next(next));
+                    errs.push(err("BLOB_TOO_LARGE", m, &blob.loc).with_next(next));
+                } else if sz > 0 && blob.changed && !blob.saw_hunk {
+                    raw_scan.push((blob.oid.as_str(), blob.loc.as_str()));
+                }
+            }
+        }
+        self.scan_raw_blobs(&raw_scan, ex, errs)
+    }
+
+    fn scan_raw_blobs(
+        &self,
+        blobs: &[(&str, &str)],
+        ex: bool,
+        errs: &mut Vec<Failure>,
+    ) -> Result<(), CliError> {
+        for chunk in blobs.chunks(STDIN_CHUNK_OIDS) {
+            let sin: String = chunk.iter().flat_map(|(oid, _)| [*oid, "\n"]).collect();
+            let raw = self.git("cat-file --batch --buffer", Some(sin.as_bytes()))?;
+            let mut pos = 0usize;
+            for &(_, loc) in chunk {
+                let Some(nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                let hdr = std::str::from_utf8(&raw[pos..pos + nl]).unwrap_or("");
+                pos += nl + 1;
+                let parts: Vec<&str> = hdr.split_whitespace().collect();
+                if parts.len() < 3 || parts[1] == "missing" {
+                    continue;
+                }
+                let Ok(sz) = parts[2].parse::<usize>() else {
+                    break;
+                };
+                if pos.saturating_add(sz) > raw.len() {
+                    break;
+                }
+                let content = &raw[pos..pos + sz];
+                self.scan_content(content, (!ex, true), || loc.to_string(), errs);
+                pos += sz;
+                if raw.get(pos) == Some(&b'\n') {
+                    pos += 1;
                 }
             }
         }
@@ -653,6 +932,7 @@ impl Guard {
 
     fn scan_diff(&self, d: &[u8], top: Option<&Path>, ex: bool, out: &mut Vec<Failure>) -> Blobs {
         let (mut commit, mut file, mut blobs) = (None::<&str>, Cow::Borrowed(""), Vec::new());
+        let mut blob_index: BTreeMap<(Option<String>, String), usize> = BTreeMap::new();
         let (mut line_no, mut in_patch, mut in_hunk) = (1usize, false, false);
         for raw in d.split(|&b| b == b'\n') {
             let line = raw.strip_suffix(b"\r").unwrap_or(raw);
@@ -681,17 +961,7 @@ impl Guard {
                 };
                 let dst = String::from_utf8_lossy(p);
                 let loc = commit.map_or_else(|| dst.to_string(), |s| format!("{s}:{dst}"));
-                for (pat, re) in self.active_pats(!ex, true) {
-                    if re.is_match(dst.as_bytes()) {
-                        let next = format!(
-                            "rename or remove file matching `{pat}` (or check `forbidden_patterns` in git-guard.toml)"
-                        );
-                        out.push(
-                            err("FORBIDDEN_PATTERN_LEAK", format!("file `{pat}`"), &loc)
-                                .with_next(next),
-                        );
-                    }
-                }
+                self.scan_content(dst.as_bytes(), (!ex, true), || loc.clone(), out);
                 if let Some(top) = top
                     && entry.mode == "120000"
                     && fs::metadata(top.join(&*dst)).is_err()
@@ -702,7 +972,14 @@ impl Guard {
                     out.push(err("DANGLING_SYMLINK", "dangling symlink", &dst).with_next(next));
                 }
                 if entry.mode != "160000" && !is_zero_oid(entry.oid) {
-                    blobs.push((entry.oid.to_string(), loc));
+                    let idx = blobs.len();
+                    blob_index.insert((commit.map(str::to_string), dst.into_owned()), idx);
+                    blobs.push(DiffBlob {
+                        oid: entry.oid.to_string(),
+                        loc,
+                        changed: entry.src_oid != entry.oid,
+                        saw_hunk: false,
+                    });
                 }
             } else if !in_hunk && let Some(rest) = line.strip_prefix(b"+++ ") {
                 let t = rest.strip_suffix(b"\t").unwrap_or(rest);
@@ -712,6 +989,11 @@ impl Guard {
                 }
             } else if let Some(start) = parse_hunk_start(line) {
                 (line_no, in_hunk) = (start, true);
+                if let Some(&idx) =
+                    blob_index.get(&(commit.map(str::to_string), file.as_ref().to_string()))
+                {
+                    blobs[idx].saw_hunk = true;
+                }
             } else if in_hunk {
                 if let Some(added) = line.strip_prefix(b"+") {
                     let loc = || match (commit, &*file) {
@@ -941,6 +1223,7 @@ fn is_trailer_block(para: &[&str]) -> bool {
 
 struct RawEntry<'a> {
     mode: &'a str,
+    src_oid: &'a str,
     oid: &'a str,
     src: Option<&'a [u8]>,
     dst: Option<&'a [u8]>,
@@ -951,7 +1234,7 @@ fn parse_raw_entry(line: &[u8]) -> Option<RawEntry<'_>> {
     let mut it = std::str::from_utf8(meta).ok()?.split_whitespace();
     let _src_mode = it.next()?;
     let mode = it.next()?;
-    let _src_oid = it.next()?;
+    let src_oid = it.next()?;
     let oid = it.next()?;
     let status = it.next()?;
     let (src, dst) = if status == "D" {
@@ -964,6 +1247,7 @@ fn parse_raw_entry(line: &[u8]) -> Option<RawEntry<'_>> {
     };
     Some(RawEntry {
         mode,
+        src_oid,
         oid,
         src,
         dst,
@@ -1033,6 +1317,92 @@ fn parse_remote_url(raw: &str) -> Remote<'_> {
     let repo = pop.filter(|s| !s.is_empty());
     let host = (!dirty && repo.is_some()).then_some(host).flatten();
     (host, orgs, repo, local)
+}
+
+fn github_slug<'a>((host, orgs, repo, local): &Remote<'a>) -> Option<String> {
+    if *local || orgs.len() != 1 {
+        return None;
+    }
+    let h = (*host)?;
+    let r = (*repo)?;
+    if !h.eq_ignore_ascii_case(DEFAULT_PUSH_HOST) {
+        return None;
+    }
+    Some(format!("{}/{r}", orgs[0]))
+}
+
+fn query_gh_visibility(slug: &str) -> Result<String, String> {
+    let mut cmd = Command::new("gh");
+    cmd.args(["repo", "view", slug, "--json", "visibility"])
+        .stdin(Stdio::null())
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1")
+        .env_remove("MIMALLOC_PURGE_DELAY");
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run `gh repo view`: {e}"))?;
+    if !out.status.success() {
+        let err_s = String::from_utf8_lossy(&out.stderr);
+        let out_s = String::from_utf8_lossy(&out.stdout);
+        let (_, diag) = format_cmd_failure(&err_s, &out_s, "gh repo view failed");
+        return Err(format!(
+            "`gh repo view {slug}` rc={}: {diag}",
+            exit_status_code(out.status)
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("invalid JSON from `gh repo view`: {e}"))?;
+    val.get("visibility")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "missing `visibility` field in `gh repo view` JSON".to_string())
+}
+
+fn verify_remote_visibility_with<F>(
+    url: &str,
+    parsed: &Remote<'_>,
+    errs: &mut Vec<Failure>,
+    query: &F,
+) where
+    F: Fn(&str) -> Result<String, String>,
+{
+    let Some(slug) = github_slug(parsed) else {
+        errs.push(
+            err(
+                "PRIVATE_REPO_VISIBILITY_FAILED",
+                "cannot verify PRIVATE visibility for non-GitHub or malformed remote URL",
+                url,
+            )
+            .with_next("push to a verified PRIVATE GitHub remote URL (`git remote -v`)"),
+        );
+        return;
+    };
+    let next = format!(
+        "verify `{slug}` is PRIVATE (`gh repo view {slug} --json visibility`) before pushing"
+    );
+    match query(&slug) {
+        Ok(vis) if vis.eq_ignore_ascii_case("PRIVATE") => {}
+        Ok(vis) => {
+            errs.push(
+                err(
+                    "PRIVATE_REPO_VISIBILITY_FAILED",
+                    format!("remote `{slug}` visibility is `{vis}` (expected `PRIVATE`)"),
+                    url,
+                )
+                .with_next(next),
+            );
+        }
+        Err(why) => {
+            errs.push(
+                err(
+                    "PRIVATE_REPO_VISIBILITY_FAILED",
+                    format!("failed to verify PRIVATE visibility for `{slug}`: {why}"),
+                    url,
+                )
+                .with_next(next),
+            );
+        }
+    }
 }
 
 struct CommitMatchers {
@@ -2096,5 +2466,246 @@ mod tests {
                 "FORBIDDEN_PUSH_TARGET",
             );
         }
+    }
+
+    #[test]
+    fn pre_push_scans_ref_names_annotated_tags_and_raw_blob_tags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare_dir = tmp.path().join("origin.git");
+        fs::create_dir_all(&bare_dir).unwrap();
+        test_git(&bare_dir, &["init", "--bare"]);
+        let bare = bare_dir.to_str().unwrap().to_string();
+
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        test_git(&repo, &["remote", "add", "origin", &bare]);
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "required_dco = \"Jane Dev <jane@example.org>\"\n\
+                    forbidden_trailers = [\"Co-Authored-By:\"]\n\
+                    forbidden_patterns = [\"INTERNAL-TAG-\", \"(?i-u)jane@example\\\\.org\"]\n\
+                    forbidden_ref_patterns = [\"^refs/heads/wip/\"]\n\
+                    max_blob_bytes = 1024\n";
+        let g = load_toml(&repo, &cfg, toml);
+
+        let ok_msg = "feat: init\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        let base = commit_file(&repo, "ok.txt", "clean\n", ok_msg);
+        test_git(&repo, &["push", "origin", "HEAD:refs/heads/main"]);
+        let z = "0".repeat(40);
+
+        // Forbidden ref patterns and forbidden patterns inside branch/tag names are rejected.
+        let wip_in = format!("refs/heads/wip/dev {base} refs/heads/wip/dev {z}\n");
+        has(&push(&g, "origin", &bare, &wip_in), "FORBIDDEN_REF_NAME");
+        let pat_ref_in =
+            format!("refs/heads/INTERNAL-TAG-1 {base} refs/heads/INTERNAL-TAG-1 {z}\n");
+        has(
+            &push(&g, "origin", &bare, &pat_ref_in),
+            "FORBIDDEN_PATTERN_LEAK",
+        );
+
+        // Clean annotated tag with DCO passes even when user email is in forbidden_patterns.
+        test_git(
+            &repo,
+            &[
+                "tag",
+                "-a",
+                "v1.0.0",
+                "-m",
+                "Release v1.0.0\n\nSigned-off-by: Jane Dev <jane@example.org>",
+            ],
+        );
+        let ok_tag = test_git(&repo, &["rev-parse", "refs/tags/v1.0.0"]);
+        let ok_tag_in = format!("refs/tags/v1.0.0 {ok_tag} refs/tags/v1.0.0 {z}\n");
+        assert!(push(&g, "origin", &bare, &ok_tag_in).is_empty());
+
+        // Leaky annotated tag message on an already-pushed commit is caught.
+        let aws = concat!("AKIA", "0123456789ABCDEF");
+        let home = concat!("/ho", "me/alice/ws");
+        let bad_tag_msg = format!(
+            "Release INTERNAL-TAG-99 {aws} {home}\n\nCo-Authored-By: Bot <b@example.org>\n"
+        );
+        test_git(&repo, &["tag", "-a", "v9.9.9", "-m", &bad_tag_msg]);
+        let bad_tag = test_git(&repo, &["rev-parse", "refs/tags/v9.9.9"]);
+        let bad_tag_in = format!("refs/tags/v9.9.9 {bad_tag} refs/tags/v9.9.9 {z}\n");
+        let tag_errs = push(&g, "origin", &bare, &bad_tag_in);
+        has(&tag_errs, "FORBIDDEN_PATTERN_LEAK");
+        has(&tag_errs, "SECRET_LEAK");
+        has(&tag_errs, "HOME_PATH_LEAK");
+        has(&tag_errs, "TAG_FORBIDDEN_TRAILER");
+
+        // Annotated tag pointing to a raw blob enforces content scan AND max_blob_bytes.
+        fs::write(
+            repo.join("raw_secret.bin"),
+            format!("\x00INTERNAL-TAG-7 {aws}\n"),
+        )
+        .unwrap();
+        let raw_blob = test_git(&repo, &["hash-object", "-w", "raw_secret.bin"]);
+        fs::remove_file(repo.join("raw_secret.bin")).unwrap();
+        test_git(
+            &repo,
+            &["tag", "-a", "blob-leak", &raw_blob, "-m", "raw blob"],
+        );
+        let blob_tag = test_git(&repo, &["rev-parse", "refs/tags/blob-leak"]);
+        let blob_tag_in = format!("refs/tags/blob-leak {blob_tag} refs/tags/blob-leak {z}\n");
+        let blob_errs = push(&g, "origin", &bare, &blob_tag_in);
+        has(&blob_errs, "FORBIDDEN_PATTERN_LEAK");
+        has(&blob_errs, "SECRET_LEAK");
+
+        fs::write(repo.join("raw_big.bin"), vec![0u8; 1025]).unwrap();
+        let big_blob = test_git(&repo, &["hash-object", "-w", "raw_big.bin"]);
+        fs::remove_file(repo.join("raw_big.bin")).unwrap();
+        let big_ref_in = format!("refs/tags/big-blob {big_blob} refs/tags/big-blob {z}\n");
+        has(&push(&g, "origin", &bare, &big_ref_in), "BLOB_TOO_LARGE");
+    }
+
+    #[test]
+    fn binary_and_diff_suppressed_files_are_scanned_in_pre_commit_and_pre_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare_dir = tmp.path().join("origin.git");
+        fs::create_dir_all(&bare_dir).unwrap();
+        test_git(&bare_dir, &["init", "--bare"]);
+        let bare = bare_dir.to_str().unwrap().to_string();
+
+        let repo = tmp.path().join("example-repo");
+        init_repo(&repo);
+        test_git(&repo, &["remote", "add", "origin", &bare]);
+        let cfg = tmp.path().join("guard.toml");
+        let toml = "required_dco = \"Jane Dev <jane@example.org>\"\n\
+                    forbidden_patterns = [\"INTERNAL-BIN-TOKEN\"]\n";
+        let g = load_toml(&repo, &cfg, toml);
+
+        let ok_msg = "feat: seed\n\nSigned-off-by: Jane Dev <jane@example.org>";
+        let base = commit_file(&repo, "clean.txt", "hello\nworld\n", ok_msg);
+        test_git(&repo, &["push", "origin", "HEAD:refs/heads/main"]);
+
+        // Clean NUL binary passes pre-commit.
+        fs::write(repo.join("ok.bin"), b"\x00\x01\x02clean-binary\n").unwrap();
+        test_git(&repo, &["add", "ok.bin"]);
+        assert!(g.pre_commit().unwrap().is_empty());
+        test_git(&repo, &["reset", "--hard", &base]);
+
+        // NUL-byte binary and `.gitattributes -diff` file carrying leaks are caught in BOTH hooks.
+        let aws = concat!("AKIA", "0123456789ABCDEF");
+        let home = concat!("/ho", "me/alice/ws");
+        fs::write(
+            repo.join("nul_leak.bin"),
+            format!("\x00INTERNAL-BIN-TOKEN {aws} {home}\n"),
+        )
+        .unwrap();
+        fs::write(repo.join(".gitattributes"), "*.md -diff\n").unwrap();
+        fs::write(repo.join("suppressed.md"), "INTERNAL-BIN-TOKEN\n").unwrap();
+        test_git(
+            &repo,
+            &["add", "nul_leak.bin", ".gitattributes", "suppressed.md"],
+        );
+
+        let pc_errs = g.pre_commit().unwrap();
+        has(&pc_errs, "FORBIDDEN_PATTERN_LEAK");
+        has(&pc_errs, "SECRET_LEAK");
+        has(&pc_errs, "HOME_PATH_LEAK");
+        assert!(
+            pc_errs
+                .iter()
+                .any(|e| e.location.as_deref() == Some("suppressed.md"))
+        );
+
+        test_git(&repo, &["commit", "--no-verify", "-m", ok_msg]);
+        let leaky = test_git(&repo, &["rev-parse", "HEAD"]);
+        let push_in = format!("refs/heads/main {leaky} refs/heads/main {base}\n");
+        let pp_errs = push(&g, "origin", &bare, &push_in);
+        has(&pp_errs, "FORBIDDEN_PATTERN_LEAK");
+        has(&pp_errs, "SECRET_LEAK");
+        has(&pp_errs, "HOME_PATH_LEAK");
+        assert!(pp_errs.iter().any(|e| {
+            e.location
+                .as_deref()
+                .is_some_and(|l| l.ends_with(":suppressed.md"))
+        }));
+    }
+
+    #[test]
+    fn require_private_and_verify_visibility_fail_closed_on_public_or_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("my-private-ops");
+        init_repo(&repo);
+        let priv_url = "git@github.com:example-org/my-private-ops.git";
+        test_git(&repo, &["remote", "add", "origin", priv_url]);
+
+        let cfg = tmp.path().join("req-priv.toml");
+        let g_req = load_toml(
+            &repo,
+            &cfg,
+            "allowed_push_orgs = [\"example-org\"]\nrequire_private = true\n",
+        );
+
+        // PRIVATE -> passes.
+        assert!(
+            g_req
+                .pre_push_with_visibility("origin", priv_url, "", |slug| {
+                    assert_eq!(slug, "example-org/my-private-ops");
+                    Ok("PRIVATE".into())
+                })
+                .unwrap()
+                .is_empty()
+        );
+        // Trailing slash + ssh://:22 port both normalize cleanly.
+        assert!(
+            g_req
+                .pre_push_with_visibility(
+                    "origin",
+                    "ssh://git@github.com:22/example-org/my-private-ops.git/",
+                    "",
+                    |slug| {
+                        assert_eq!(slug, "example-org/my-private-ops");
+                        Ok("PRIVATE".into())
+                    }
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        // PUBLIC, INTERNAL, gh error, and non-GitHub/local URLs all fail closed.
+        for resp in [
+            Ok("PUBLIC".into()),
+            Ok("INTERNAL".into()),
+            Err("gh auth missing".into()),
+        ] {
+            let errs = g_req
+                .pre_push_with_visibility("origin", priv_url, "", |_| resp.clone())
+                .unwrap();
+            has(&errs, "PRIVATE_REPO_VISIBILITY_FAILED");
+        }
+        let local_errs = g_req
+            .pre_push_with_visibility("origin", "/tmp/local-ops.git", "", |_| {
+                panic!("must fail before calling gh on local path")
+            })
+            .unwrap();
+        has(&local_errs, "PRIVATE_REPO_VISIBILITY_FAILED");
+
+        // Shared policy with `verify_visibility = true` checks ONLY `private_repos`, skipping public repos.
+        let shared_cfg = tmp.path().join("shared.toml");
+        let pub_repo = tmp.path().join("public-repo");
+        init_repo(&pub_repo);
+        let shared_toml = "allowed_push_orgs = [\"example-org\"]\n\
+                           private_repos = [\"my-private-ops\"]\n\
+                           verify_visibility = true\n";
+        let g_pub = load_toml(&pub_repo, &shared_cfg, shared_toml);
+        assert!(
+            g_pub
+                .pre_push_with_visibility(
+                    "origin",
+                    "git@github.com:example-org/public-repo.git",
+                    "",
+                    |_| panic!("public repo must not invoke visibility check")
+                )
+                .unwrap()
+                .is_empty()
+        );
+        let g_priv = load_toml(&repo, &shared_cfg, shared_toml);
+        has(
+            &g_priv
+                .pre_push_with_visibility("origin", priv_url, "", |_| Ok("PUBLIC".into()))
+                .unwrap(),
+            "PRIVATE_REPO_VISIBILITY_FAILED",
+        );
     }
 }

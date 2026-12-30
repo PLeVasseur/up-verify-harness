@@ -12,6 +12,7 @@ pub mod proofs;
 pub mod registry;
 pub mod slot;
 pub mod verify;
+pub(crate) mod verify_tools;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

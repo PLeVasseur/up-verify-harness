@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# `up-verify-harness` (`v2.0.2`)
+# `up-verify-harness` (`v2.0.3`)
 
 Rust and Lean 4 verification harness for uProtocol Rust crates and Lean 4 specifications.
 Provides the `up` CLI (`up-cli/`) and standalone Lean 4.36 auditor (`up-lean-check`),
@@ -56,7 +56,7 @@ them automatically without shadowing your `~/.local/bin` tools or `elan` default
   - `1`: Tier 0 plus locked `.mise.toml` tools.
   - `2` / `all`: Tier 1 plus Lean 4.36, Charon, Aeneas, `nanoda_bin`, and a source-built
     `up-lean-check` (requires `glibc >= 2.30`; fetches from `UP_RELEASE_BASE`, defaulting to
-    `v2.0.2`, or from `--offline-mirror <DIR>`).
+    `v2.0.3`, or from `--offline-mirror <DIR>`).
   - `3` (or `--with-kani`): adds Kani.
 - **Cloning repositories:** run `./up-verify-harness/scripts/clone-all.sh` (default org:
   `eclipse-uprotocol`; git hooks enabled by default). Supported flags include `--only <csv>`,

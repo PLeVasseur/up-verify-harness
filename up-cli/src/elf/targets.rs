@@ -53,6 +53,8 @@ impl Isa {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QemuMachine {
     CortexM4,
+    CortexR5,
+    CortexR52,
     Rv32,
     Aarch64,
 }
@@ -60,7 +62,7 @@ pub enum QemuMachine {
 impl QemuMachine {
     pub const fn binary(self) -> &'static str {
         match self {
-            Self::CortexM4 => "qemu-system-arm",
+            Self::CortexM4 | Self::CortexR5 | Self::CortexR52 => "qemu-system-arm",
             Self::Rv32 => "qemu-system-riscv32",
             Self::Aarch64 => "qemu-system-aarch64",
         }
@@ -112,19 +114,19 @@ pub const TARGETS: &[TargetSpec] = &[
         triple: "armv7r-none-eabihf",
         isa: Isa::Arm,
         rom_origin: 0x0,
-        ram_origin: 0x2000_0000,
+        ram_origin: 0x0040_0000,
         text_fill: "=0x00f020e3",
         irq_reserve: 160,
-        qemu: None,
+        qemu: Some(QemuMachine::CortexR5),
     },
     TargetSpec {
         triple: "armv8r-none-eabihf",
         isa: Isa::Arm,
-        rom_origin: 0x0,
+        rom_origin: 0x0800_0000,
         ram_origin: 0x2000_0000,
         text_fill: "=0x00f020e3",
         irq_reserve: 160,
-        qemu: None,
+        qemu: Some(QemuMachine::CortexR52),
     },
 ];
 
@@ -207,8 +209,15 @@ mod tests {
                 .irq_reserve,
             272
         );
-        assert!(TARGETS[..3].iter().all(|t| t.qemu.is_some()));
-        assert!(TARGETS[3..].iter().all(|t| t.qemu.is_none()));
+        assert!(TARGETS.iter().all(|t| t.qemu.is_some()));
+        let r5 = find_target("armv7r-none-eabihf").unwrap();
+        assert_eq!((r5.rom_origin, r5.ram_origin), (0x0, 0x0040_0000));
+        assert_eq!(r5.qemu, Some(QemuMachine::CortexR5));
+        assert_eq!(QemuMachine::CortexR5.binary(), "qemu-system-arm");
+        let r52 = find_target("armv8r-none-eabihf").unwrap();
+        assert_eq!((r52.rom_origin, r52.ram_origin), (0x0800_0000, 0x2000_0000));
+        assert_eq!(r52.qemu, Some(QemuMachine::CortexR52));
+        assert_eq!(QemuMachine::CortexR52.binary(), "qemu-system-arm");
     }
 
     #[test]

@@ -64,7 +64,7 @@ const HELP_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "verify",
-        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n  up verify --stage lean -- --root <MOD>  # scope lake/spec-audit/nanoda\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, diagnostics\nNotes: elf runs --qemu unless --fast or -- --no-qemu is passed;\n       check32 checks qm on i686/powerpc (--all-targets); miri smart-skips safe no_std.",
+        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n  up verify --stage lean -- --root <MOD>  # scope lake/spec-audit/nanoda\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, careful, diagnostics\nNotes: elf runs --qemu unless --fast or -- --no-qemu is passed;\n       check32 runs i686/powerpc check (+ live qemu-ppc if ready); miri/careful skip safe no_std.",
     ),
 ];
 

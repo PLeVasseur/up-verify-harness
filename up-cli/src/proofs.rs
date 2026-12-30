@@ -54,7 +54,7 @@ pub(crate) const LEAN_ENV_SCRUB: [&str; 6] = [
 ];
 pub(crate) type EnvFn<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 type FailRes = Result<Vec<Failure>, CliError>;
-type KernelOut = Result<(Vec<CheckResult>, Vec<Failure>), CliError>;
+type KernelOut = Result<(Vec<CheckResult>, Vec<Failure>, Option<Vec<String>>), CliError>;
 
 /// Minimum worker stack size for `nanoda_bin` (128 MiB; verified on all 19,083 spec roots).
 pub(crate) const DEFAULT_NANODA_STACK_BYTES: u64 = 134_217_728;
@@ -315,9 +315,23 @@ fn run_with_tools(
         if args.lake_only {
             checks.push(CheckResult::skip("kernel", 0, "SKIP (--lake-only)"));
         } else if lake_ok {
+            let check_orphans_in_ulc = args.root.is_none() && plan.targets.len() == 1;
+            let mut audited_mods: HashSet<String> = HashSet::new();
+            let mut saw_checked_mods = false;
             for target in &plan.targets {
-                let (mut kc, mut ke) =
-                    run_kernel(&plan, target, tools, &lake_dir, &pkgs, tmp.path())?;
+                let (mut kc, mut ke, target_mods) = run_kernel(
+                    &plan,
+                    target,
+                    tools,
+                    &lake_dir,
+                    &pkgs,
+                    tmp.path(),
+                    check_orphans_in_ulc,
+                )?;
+                if let Some(mods) = target_mods {
+                    saw_checked_mods = true;
+                    audited_mods.extend(mods);
+                }
                 if plan.targets.len() > 1
                     && let Some(subject) = &target.extraction
                 {
@@ -330,6 +344,18 @@ fn run_with_tools(
                 }
                 checks.extend(kc);
                 errors.extend(ke);
+            }
+            if args.root.is_none() && plan.targets.len() > 1 && saw_checked_mods {
+                let orphan_errs = check_orphan_lean_files(&proofs_dir, &audited_mods);
+                if !orphan_errs.is_empty() {
+                    checks.push(stage_check(
+                        "lean-orphans",
+                        Duration::ZERO,
+                        &orphan_errs,
+                        "ok",
+                    ));
+                    errors.extend(orphan_errs);
+                }
             }
         } else {
             checks.push(CheckResult::skip("kernel", 0, "SKIP (lake failed)"));
@@ -1988,6 +2014,69 @@ fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize, banner: bo
     Ok(errs)
 }
 
+pub(crate) fn check_orphan_lean_files(
+    proofs_dir: &Path,
+    audited_modules: &HashSet<String>,
+) -> Vec<Failure> {
+    let mut orphans = Vec::new();
+    let keep = |e: &walkdir::DirEntry| {
+        !matches!(
+            e.file_name().to_str(),
+            Some(".lake" | ".git" | "target" | "build")
+        )
+    };
+    for e in WalkDir::new(proofs_dir)
+        .into_iter()
+        .filter_entry(keep)
+        .flatten()
+    {
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let p = e.path();
+        let Ok(rel) = p.strip_prefix(proofs_dir) else {
+            continue;
+        };
+        let Some(fname) = rel.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !fname.ends_with(".lean")
+            || fname.ends_with("External_Template.lean")
+            || rel == Path::new("lakefile.lean")
+        {
+            continue;
+        }
+        let Some(stem) = rel.file_stem().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let mut parts: Vec<String> = rel
+            .parent()
+            .into_iter()
+            .flat_map(|par| par.components())
+            .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+            .collect();
+        parts.push(stem.to_string());
+        let mod_name = parts.join(".");
+        if !audited_modules.contains(&mod_name) {
+            orphans.push((rel.display().to_string(), mod_name));
+        }
+    }
+    orphans.sort();
+    orphans
+        .into_iter()
+        .map(|(rel, mod_name)| {
+            fail(
+                "ORPHAN_LEAN_FILE",
+                format!(
+                    "{rel}: module `{mod_name}` is on disk under proofs/ but not imported into audited proof roots"
+                ),
+            )
+            .at(rel)
+            .with_next("import the module from the proof root or remove the unused .lean file")
+        })
+        .collect()
+}
+
 fn run_kernel(
     p: &Plan,
     target: &ProofTarget,
@@ -1995,6 +2084,7 @@ fn run_kernel(
     dir: &Path,
     pkgs: &Value,
     tmp: &Path,
+    check_orphans: bool,
 ) -> KernelOut {
     let (t0, no_nan) = (Instant::now(), t.nanoda.is_none());
     let overlap = !no_nan && p.jobs >= 2;
@@ -2019,6 +2109,7 @@ fn run_kernel(
     cmd.args(
         [
             target.non_neutral.then_some("--non-neutral"),
+            check_orphans.then_some("--check-orphans"),
             (!no_nan).then_some("--emit-nanoda-roots"),
         ]
         .into_iter()
@@ -2069,6 +2160,13 @@ fn run_kernel(
     let st = ulc.wait()?;
     let retry = retry_cmd(p, false);
     let stdout_joined = lines.join("\n");
+    let checked_mods = parse_lean_check_json(&stdout_joined).and_then(|v| {
+        v.get("checked_modules")?
+            .as_array()?
+            .iter()
+            .map(|m| m.as_str().map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+    });
     let mut ke = eval_proofs_lean_check(st.success(), &stdout_joined, &err_s, &retry);
     let ulc_ok = ke.is_empty();
     let mut checks = vec![stage_check("up-lean-check", t0.elapsed(), &ke, "ok")];
@@ -2089,7 +2187,7 @@ fn run_kernel(
         }
         None => {}
     }
-    Ok((checks, ke))
+    Ok((checks, ke, checked_mods))
 }
 
 fn run_nanoda_plan(
@@ -4133,5 +4231,30 @@ mod tests {
         wr(&custom_pin, &json!({"commit": env_sha}).to_string());
         let env_pin = |k: &str| (k == "UP_SPEC_PIN").then(|| custom_pin.as_os_str().to_os_string());
         assert_eq!(read_spec_pin(&repo, &env_pin).unwrap(), env_sha);
+    }
+
+    #[test]
+    fn orphan_lean_file_detector_flags_unimported_files_and_ignores_templates_and_lake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        wr(&p.join("lakefile.lean"), "-- root lakefile ignored\n");
+        wr(&p.join("AllProofs.lean"), "import Sub.Good\n");
+        wr(&p.join("Sub/Good.lean"), "def ok : Nat := 1\n");
+        wr(&p.join("Sub/FunsExternal_Template.lean"), "-- template\n");
+        wr(&p.join(".lake/build/Hidden.lean"), "-- lake dir ignored\n");
+        wr(&p.join("Sub/Orphan.lean"), "theorem bad : 1 = 2 := rfl\n");
+
+        let audited: HashSet<String> = ["AllProofs", "Sub.Good"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let errs = check_orphan_lean_files(p, &audited);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].code, "ORPHAN_LEAN_FILE");
+        assert!(errs[0].message.contains("Sub.Orphan"));
+
+        let mut all_audited = audited;
+        all_audited.insert("Sub.Orphan".to_string());
+        assert!(check_orphan_lean_files(p, &all_audited).is_empty());
     }
 }

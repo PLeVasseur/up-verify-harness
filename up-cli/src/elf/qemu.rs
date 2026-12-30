@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Minimal 3-ISA QEMU semihosting smoke runner (`--qemu`, `QEMU_EMULATED_ONLY`).
+//! Minimal 5-ISA QEMU semihosting smoke runner (`--qemu`, `QEMU_EMULATED_ONLY`).
 
 use std::io::Read;
 #[cfg(unix)]
@@ -24,7 +24,7 @@ const RV32_CPU_PRIMARY: &str = "rv32i,m=true,a=true,c=true,zicsr=true,sv32=false
 const RV32_CPU_LEGACY: &str = "sifive-e31";
 const COMMON_ARGS: &str = "-nic none -no-reboot -nodefaults -no-user-config \
     -accel tcg,thread=single -smp 1 -display none -monitor none -serial null \
-    -chardev stdio,id=semi0,signal=off -semihosting-config enable=on,target=native,chardev=semi0 -kernel";
+    -chardev stdio,id=semi0,signal=off -semihosting-config enable=on,target=native,chardev=semi0";
 
 #[derive(Debug, Clone)]
 pub struct QemuOutcome {
@@ -50,7 +50,12 @@ pub fn parse_qemu_version(output: &str) -> Option<(u32, u32)> {
     Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?))
 }
 
-/// Build deterministic QEMU argv for `mps2-an386` (CM4), `virt` (RV32), or `virt` (AArch64).
+fn escape_qemu_opt(value: &str) -> String {
+    value.replace(',', ",,")
+}
+
+/// Build deterministic QEMU argv for all 5 canonical ISAs (`mps2-an386`, `none`/Cortex-R5F,
+/// `mps3-an536`/Cortex-R52, `virt`/RV32, `virt`/AArch64).
 pub fn build_qemu_argv(machine: QemuMachine, smoke_elf: &Path, rv32_legacy: bool) -> Vec<String> {
     let cpu = if rv32_legacy {
         RV32_CPU_LEGACY
@@ -59,6 +64,8 @@ pub fn build_qemu_argv(machine: QemuMachine, smoke_elf: &Path, rv32_legacy: bool
     };
     let head = match machine {
         QemuMachine::CortexM4 => "-machine mps2-an386 -cpu cortex-m4".into(),
+        QemuMachine::CortexR5 => "-machine none -cpu cortex-r5f -m 16M".into(),
+        QemuMachine::CortexR52 => "-machine mps3-an536 -cpu cortex-r52".into(),
         QemuMachine::Rv32 => format!("-machine virt -m 16M -bios none -cpu {cpu}"),
         QemuMachine::Aarch64 => {
             "-machine virt,virtualization=off,secure=off,gic-version=2 -m 16M -cpu cortex-a53"
@@ -70,7 +77,20 @@ pub fn build_qemu_argv(machine: QemuMachine, smoke_elf: &Path, rv32_legacy: bool
         .chain(COMMON_ARGS.split_whitespace())
         .map(str::to_string)
         .collect();
-    args.push(smoke_elf.display().to_string());
+    let elf_path = smoke_elf.display().to_string();
+    match machine {
+        QemuMachine::CortexR5 => {
+            args.push("-device".into());
+            args.push(format!(
+                "loader,file={},cpu-num=0",
+                escape_qemu_opt(&elf_path)
+            ));
+        }
+        _ => {
+            args.push("-kernel".into());
+            args.push(elf_path);
+        }
+    }
     args
 }
 
@@ -255,13 +275,30 @@ mod tests {
     }
 
     #[test]
-    fn builds_expected_semihosting_argv_for_all_three_machines() {
+    fn builds_expected_semihosting_argv_for_all_five_machines() {
         let elf = Path::new("smoke.elf");
         let arm = build_qemu_argv(QemuMachine::CortexM4, elf, false);
         assert!(arm.windows(2).any(|w| w == ["-machine", "mps2-an386"]));
         assert!(!arm.iter().any(|a| a.contains("lm3s6965evb")));
         assert!(arm.windows(2).any(|w| w == ["-cpu", "cortex-m4"]));
         assert!(arm.iter().any(|a| a.contains("enable=on,target=native")));
+        assert!(arm.windows(2).any(|w| w == ["-kernel", "smoke.elf"]));
+
+        let r5_elf = Path::new("dir,comma/smoke.elf");
+        let r5 = build_qemu_argv(QemuMachine::CortexR5, r5_elf, false);
+        assert!(r5.windows(2).any(|w| w == ["-machine", "none"]));
+        assert!(r5.windows(2).any(|w| w == ["-cpu", "cortex-r5f"]));
+        assert!(r5.windows(2).any(|w| w == ["-m", "16M"]));
+        assert!(
+            r5.windows(2)
+                .any(|w| { w == ["-device", "loader,file=dir,,comma/smoke.elf,cpu-num=0"] })
+        );
+        assert!(!r5.iter().any(|a| a == "-kernel"));
+
+        let r52 = build_qemu_argv(QemuMachine::CortexR52, elf, false);
+        assert!(r52.windows(2).any(|w| w == ["-machine", "mps3-an536"]));
+        assert!(r52.windows(2).any(|w| w == ["-cpu", "cortex-r52"]));
+        assert!(r52.windows(2).any(|w| w == ["-kernel", "smoke.elf"]));
 
         let rv_new = build_qemu_argv(QemuMachine::Rv32, elf, false);
         assert!(rv_new.windows(2).any(|w| w == ["-machine", "virt"]));

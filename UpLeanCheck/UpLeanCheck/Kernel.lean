@@ -55,6 +55,9 @@ def ownerMod? (env : Environment) (decl : Name) : Option Name :=
 def isStdlibMod (m : Name) : Bool :=
   ["Init", "Std", "Lean", "Lake"].contains (nameRootStr m)
 
+def isSpecMod (m : Name) : Bool :=
+  m == `UPProtocol.Spec || (`UPProtocol.Spec).isPrefixOf m
+
 /-- Parse a dotted Lean module name (`Seg(.Seg)*`), rejecting empty or malformed segments. -/
 def parseModName? (s : String) : Option Name :=
   if s.isEmpty || s.length > 256 then none
@@ -250,6 +253,10 @@ private def scanEntries (tag : String) (mod : Name) (entries : Array (Name × Ar
     if arr.isEmpty then continue
     if bannedCompilerExts.contains extName then
       errs := errs.push s!"FORBIDDEN_COMPILER_EXT({mod} {tag}: {extName}, count={arr.size})"
+    else if isSpecMod mod && extName == `Lean.noncomputableExt then
+      errs := errs.push <|
+        s!"SPEC_NONCOMPUTABLE({mod} {tag}: found {arr.size} noncomputable declaration(s); " ++
+        "UPProtocol.Spec.* definitions must be executable/computable)"
     else if extName == `Lean.Compiler.implementedByAttr then implCount := implCount + arr.size
   return (errs, implCount)
 
@@ -393,12 +400,52 @@ def auditTransitiveClosure (pEnv : Environment) (targetModIdxs : Array Nat) : Ar
       stack := nextStack
   return errs
 
+/-- Audit executable computability of `UPProtocol.Spec.*`: reject any non-`Prop` safe `def`
+    whose non-stdlib / `Classical.*` computational definition closure reaches `Classical.choice`.
+    Stopping at non-`Classical` stdlib defs avoids false positives from erased `Prop` proof terms
+    inside computable `Init`/`Std` helpers, while `Lean.noncomputableExt` catches any transitive
+    noncomputable dependency regardless of origin. -/
+def auditSpecComputability (pEnv : Environment) (targetModIdxs : Array Nat) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  for idx in targetModIdxs do
+    let mod := pEnv.header.moduleNames[idx]!
+    if !isSpecMod mod then continue
+    for ci in pEnv.header.moduleData[idx]!.constants do
+      if let .defnInfo dv := ci then
+        if dv.safety != .safe || isPropFormerType dv.type then continue
+        let mut visited : Std.HashSet Name := ({} : Std.HashSet Name).insert dv.name
+        let mut stack : Array Name := dv.value.getUsedConstants
+        let mut usesChoice := false
+        while !stack.isEmpty && !usesChoice do
+          let c := stack.back!
+          stack := stack.pop
+          if c == `Classical.choice then
+            usesChoice := true
+          else if !visited.contains c then
+            visited := visited.insert c
+            let followStdlib := (`Classical).isPrefixOf c
+            let om := (ownerMod? pEnv c).getD Name.anonymous
+            if followStdlib || !isStdlibMod om then
+              match pEnv.find? c with
+              | some (.defnInfo sub) =>
+                if sub.safety == .safe && !isPropFormerType sub.type then
+                  stack := sub.value.foldConsts stack fun d st =>
+                    if visited.contains d then st else st.push d
+              | _ => pure ()
+        if usesChoice then
+          errs := errs.push <|
+            s!"SPEC_CLASSICAL_CHOICE({mod}: {dv.name} depends on Classical.choice; " ++
+            "UPProtocol.Spec.* definitions must be executable/computable)"
+  return errs
+
 /-- Run parallel per-module soundness audit + transitive closure audit across `targetModIdxs`. -/
 def runKernelAudit (pEnv : Environment) (targetModIdxs : Array Nat) (workers : Nat)
     (allowSafetyExampleLean : Bool := false) : IO (Array String) := do
   let perMod ← parMapBounded workers targetModIdxs fun idx =>
     auditTargetModule pEnv idx allowSafetyExampleLean
-  return perMod.foldl (init := #[]) (· ++ ·) ++ auditTransitiveClosure pEnv targetModIdxs
+  return perMod.foldl (init := #[]) (· ++ ·) ++
+    auditTransitiveClosure pEnv targetModIdxs ++
+    auditSpecComputability pEnv targetModIdxs
 
 /-! ### Minimal Nanoda CLI Root Selection (`leanexport | nanoda_bin`) -/
 

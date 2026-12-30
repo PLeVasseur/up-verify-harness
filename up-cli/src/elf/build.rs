@@ -30,6 +30,8 @@ const AUDIT_ROOT_TPL: &str = include_str!("templates/audit_root.rs");
 const BUILD_RS_TPL: &str = include_str!("templates/build.rs");
 const SMOKE_RT_TPL: &str = include_str!("templates/smoke_rt.rs");
 const SMOKE_ARM_TPL: &str = include_str!("templates/smoke_arm.rs");
+const SMOKE_ARMV7R_TPL: &str = include_str!("templates/smoke_armv7r.rs");
+const SMOKE_ARMV8R_TPL: &str = include_str!("templates/smoke_armv8r.rs");
 const SMOKE_RV32_TPL: &str = include_str!("templates/smoke_riscv32.rs");
 const SMOKE_A64_TPL: &str = include_str!("templates/smoke_aarch64.rs");
 
@@ -802,6 +804,8 @@ pub fn build_target(
     if let Some((m, (s_src, s_fn))) = smoke {
         let arch = match m {
             QemuMachine::CortexM4 => SMOKE_ARM_TPL,
+            QemuMachine::CortexR5 => SMOKE_ARMV7R_TPL,
+            QemuMachine::CortexR52 => SMOKE_ARMV8R_TPL,
             QemuMachine::Rv32 => SMOKE_RV32_TPL,
             QemuMachine::Aarch64 => SMOKE_A64_TPL,
         };
