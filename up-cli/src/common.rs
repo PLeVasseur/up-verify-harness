@@ -906,7 +906,7 @@ pub fn materialize_builtin_config_dir() -> io::Result<PathBuf> {
     Ok(root)
 }
 
-/// Resolve harness config dir (`UP_CONFIG_DIR` -> bundled `config/` -> XDG -> embedded `deny*.toml`).
+/// Resolve the preferred config directory (explicit, user, installed, bundled, embedded).
 pub fn resolve_config_dir() -> Result<Option<PathBuf>, CliError> {
     match resolve_config_dir_with(os_env, exe_dir().as_deref())? {
         Some(dir) => Ok(Some(dir)),
@@ -918,6 +918,21 @@ pub fn resolve_config_dir_with<F: Fn(&str) -> Option<OsString>>(
     env_lookup: F,
     exe_dir: Option<&Path>,
 ) -> Result<Option<PathBuf>, CliError> {
+    Ok(config_dirs_with(env_lookup, exe_dir)?.into_iter().next())
+}
+
+/// A user directory may override just one policy, leaving others at their installed defaults.
+pub(crate) fn config_dir_for(name: &str) -> Result<Option<PathBuf>, CliError> {
+    Ok(config_dirs_with(os_env, exe_dir().as_deref())?
+        .into_iter()
+        .find(|dir| dir.join(name).is_file()))
+}
+
+fn config_dirs_with<F: Fn(&str) -> Option<OsString>>(
+    env_lookup: F,
+    exe_dir: Option<&Path>,
+) -> Result<Vec<PathBuf>, CliError> {
+    let mut dirs = Vec::new();
     if let Some(explicit) = env_path(&env_lookup, "UP_CONFIG_DIR") {
         fs::read_dir(&explicit).map_err(|err| {
             CliError::config(
@@ -930,28 +945,30 @@ pub fn resolve_config_dir_with<F: Fn(&str) -> Option<OsString>>(
             .at(explicit.display().to_string())
             .with_next("env -u UP_CONFIG_DIR up verify")
         })?;
-        return Ok(Some(explicit));
+        dirs.push(explicit);
+    }
+    let home = env_path(&env_lookup, "HOME");
+    for (var, fallback, suffix) in [
+        ("XDG_CONFIG_HOME", ".config", "up"),
+        ("XDG_DATA_HOME", ".local/share", "up/config"),
+    ] {
+        if let Some(dir) = env_path(&env_lookup, var)
+            .or_else(|| home.as_ref().map(|h| h.join(fallback)))
+            .map(|d| d.join(suffix))
+            .filter(|p| p.is_dir())
+        {
+            dirs.push(dir);
+        }
     }
     if let Some(exe) = exe_dir {
         for (depth, dir) in exe.ancestors().take(4).enumerate() {
             let cand = dir.join("config");
             if cand.is_dir() && (depth < 2 || cand.join("deny.toml").is_file()) {
-                return Ok(Some(cand));
+                dirs.push(cand);
             }
         }
     }
-    let home = env_path(&env_lookup, "HOME");
-    Ok([
-        ("XDG_DATA_HOME", ".local/share", "up/config"),
-        ("XDG_CONFIG_HOME", ".config", "up"),
-    ]
-    .into_iter()
-    .find_map(|(var, fb, suffix)| {
-        env_path(&env_lookup, var)
-            .or_else(|| home.as_ref().map(|h| h.join(fb)))
-            .map(|d| d.join(suffix))
-            .filter(|p| p.is_dir())
-    }))
+    Ok(dirs)
 }
 
 /// Captured output and wall-clock duration of a subprocess run.
@@ -1266,7 +1283,7 @@ mod tests {
         };
         assert_eq!(
             resolve_config_dir_with(one("UP_CONFIG_DIR", &explicit), Some(&exe_bin)).unwrap(),
-            Some(explicit)
+            Some(explicit.clone())
         );
         let not_dir = tmp.path().join("not-a-dir");
         fs::write(&not_dir, "x").unwrap();
@@ -1278,8 +1295,44 @@ mod tests {
                 (2, "CONFIG_DIR_MISSING")
             );
         }
+        let config = tmp.path().join("user");
+        fs::create_dir_all(config.join("up")).unwrap();
+        let xdg = |key: &str| match key {
+            "XDG_CONFIG_HOME" => Some(config.clone().into_os_string()),
+            "XDG_DATA_HOME" => Some(xdg_data.clone().into_os_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_config_dir_with(xdg, Some(&exe_bin)).unwrap(),
+            Some(config.join("up"))
+        );
+        let all = |key: &str| match key {
+            "UP_CONFIG_DIR" => Some(explicit.clone().into_os_string()),
+            _ => xdg(key),
+        };
+        let dirs = config_dirs_with(all, Some(&exe_bin)).unwrap();
+        assert_eq!(
+            dirs,
+            [
+                explicit,
+                config.join("up"),
+                xdg_cfg.clone(),
+                exe_cfg.clone()
+            ]
+        );
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join(".config/up")).unwrap();
+        fs::create_dir_all(home.join(".local/share/up/config")).unwrap();
+        assert_eq!(
+            resolve_config_dir_with(one("HOME", &home), None).unwrap(),
+            Some(home.join(".config/up"))
+        );
         assert_eq!(
             resolve_config_dir_with(one("XDG_DATA_HOME", &xdg_data), Some(&exe_bin)).unwrap(),
+            Some(xdg_cfg.clone())
+        );
+        assert_eq!(
+            resolve_config_dir_with(|_| None, Some(&exe_bin)).unwrap(),
             Some(exe_cfg)
         );
         assert_eq!(

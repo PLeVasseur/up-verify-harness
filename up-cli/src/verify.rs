@@ -10,10 +10,11 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 use std::{env, fs, thread};
 
+use regex::Regex;
 #[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
 #[cfg(unix)]
@@ -24,18 +25,18 @@ use walkdir::WalkDir;
 
 use crate::cli::{Cli, Command as CliCommand, ElfArgs, ElfCommand, VerifyArgs};
 use crate::common::{
-    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, configure_warm_cargo, env_path,
-    exe_dir, find_rust_tool, find_tool, find_tool_with, fnv1a_64, format_cmd_failure,
-    is_executable_file, materialize_builtin_config_dir, os_env, prepend_path,
-    resolve_cargo_incremental, resolve_config_dir, resolve_jobs, resolve_lean_threads,
-    run_cmd_capture, strip_rust_comments_and_strings, warm_target_dir,
-    write_file_atomic_if_missing,
+    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, config_dir_for,
+    configure_warm_cargo, env_path, exe_dir, find_rust_tool, find_tool, find_tool_with, fnv1a_64,
+    format_cmd_failure, is_executable_file, materialize_builtin_config_dir, os_env, prepend_path,
+    resolve_cargo_incremental, resolve_jobs, resolve_lean_threads, run_cmd_capture,
+    strip_rust_comments_and_strings, warm_target_dir, write_file_atomic_if_missing,
 };
 use crate::proofs::{
     EnvFn, LEAN_ENV, LEAN_ENV_SCRUB, LeanCheckJson, TIER2_HINT, check_lake_symlinks,
-    format_invalid_lean_check_msg, parse_lean_check_json, reject_extract_only_in_ci_with,
-    reject_lake_only_in_ci_with, reject_no_nanoda_in_ci_with, resolve_pinned_lake_and_sysroot,
-    resolve_tool_with, run_nanoda_pipe, should_emit_run_banner, validate_lean_check_ok_json,
+    format_invalid_lean_check_msg, has_lakefile, parse_lean_check_json, project_dir,
+    prune_orphan_lake_artifacts, reject_extract_only_in_ci_with, reject_lake_only_in_ci_with,
+    reject_no_nanoda_in_ci_with, resolve_pinned_lake_and_sysroot, resolve_tool_with,
+    run_nanoda_pipe, should_emit_run_banner, validate_lean_check_ok_json,
 };
 use crate::registry::{Registry, WorkspaceProfile};
 
@@ -190,7 +191,8 @@ fn resolve_deny_config_with(repo: &Path, pol: DenyPolicy, cfg: Option<&Path>) ->
 }
 
 fn resolve_deny_config(repo: &Path, pol: DenyPolicy) -> Result<PathBuf, CliError> {
-    if let Some(p) = resolve_deny_config_with(repo, pol, resolve_config_dir()?.as_deref()) {
+    if let Some(p) = resolve_deny_config_with(repo, pol, config_dir_for(deny_file(pol))?.as_deref())
+    {
         return Ok(p);
     }
     Ok(materialize_builtin_config_dir()?.join(deny_file(pol)))
@@ -325,6 +327,65 @@ struct StageOut {
     deny_configs: BTreeMap<String, String>,
     qemu_executed: Option<bool>,
     elf_partial_hint: Option<String>,
+    san_stats: BTreeMap<SanitizerKind, TestStats>,
+    test_stats: BTreeMap<&'static str, TestStats>,
+}
+
+fn merge_stage_out(dst: &mut StageOut, src: StageOut) {
+    dst.checks.extend(src.checks);
+    for failure in src.failures {
+        if !dst.failures.contains(&failure) {
+            dst.failures.push(failure);
+        }
+    }
+    dst.stage_meta.extend(src.stage_meta);
+    dst.deny_configs.extend(src.deny_configs);
+    dst.qemu_executed = src.qemu_executed.or(dst.qemu_executed);
+    dst.elf_partial_hint = src.elf_partial_hint.or(dst.elf_partial_hint.take());
+    for (kind, stats) in src.san_stats {
+        dst.san_stats.entry(kind).or_default().merge(stats);
+    }
+    for (stage, stats) in src.test_stats {
+        dst.test_stats.entry(stage).or_default().merge(stats);
+    }
+}
+
+fn finalize_sanitizer_totals(out: &mut StageOut) {
+    for (&kind, stats) in &out.san_stats {
+        if stats.runs > 0 && !stats.failed && stats.passed == 0 {
+            let name = kind.name();
+            let msg = format!(
+                "{name}: 0 tests executed across {} workspace(s) under {name}",
+                stats.runs
+            );
+            out.checks.push(CheckResult::fail(name, 0, &msg));
+            out.failures.push(
+                Failure::new(
+                    format!("{}_NO_TESTS_EXECUTED", name.to_ascii_uppercase()),
+                    msg,
+                )
+                .with_next(format!("up verify --stage {name}")),
+            );
+        }
+    }
+}
+
+fn finalize_test_totals(out: &mut StageOut) {
+    for (&stage, stats) in &out.test_stats {
+        if stats.runs > 0 && !stats.failed && stats.passed == 0 {
+            let unit = if stage == "diagnostics" {
+                "diagnostic lane(s)"
+            } else {
+                "workspace(s)"
+            };
+            let msg = format!("{stage}: 0 tests executed across {} {unit}", stats.runs);
+            out.checks.push(CheckResult::fail(stage, 0, &msg));
+            out.failures.push(
+                Failure::new("ZERO_TESTS_EXECUTED", msg)
+                    .with_next(format!("up verify --stage {stage}")),
+            );
+        }
+    }
 }
 
 enum Job<'a> {
@@ -339,6 +400,21 @@ enum Job<'a> {
 }
 
 impl Job<'_> {
+    fn fail_id(&self) -> String {
+        match self {
+            Job::InProc(stage) => (*stage).into(),
+            Job::Core(ws, stages) => match stages.as_slice() {
+                [stage] => format!("{stage}.{}", ws.label),
+                _ => format!("verify.{}", ws.label),
+            },
+            Job::Cargo(stage, ws) | Job::Kani(ws, stage, _) => format!("{stage}.{}", ws.label),
+            Job::Deny(_, _, _, id) => id.clone(),
+            Job::Diag(name, _) => format!("diagnostics.{name}"),
+            Job::Miri(ws, tb) => format!("{}.{}", miri_lane(*tb), ws.label),
+            Job::San(ws, kind) => format!("{}.{}", kind.name(), ws.label),
+        }
+    }
+
     fn schedule_key(&self) -> (u8, bool, bool) {
         let prio = match self {
             Job::InProc("elf") => 0,
@@ -368,6 +444,7 @@ struct Runner<'a> {
     fast: bool,
     explicit: bool,
     multi_ws: bool,
+    multi_diag: bool,
     elf_targets: Option<String>,
     elf_targets_from_cli: bool,
     extra: &'a [String],
@@ -406,6 +483,9 @@ pub fn run(args: &VerifyArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     let repo = ctx.canonical_repo();
     let (wss, lanes) = (discover_workspaces(&repo), discover_diagnostic_lanes(&repo));
     let stages = plan_stages(args, &repo, &wss)?;
+    if let [stage] = stages.as_slice() {
+        reject_noop_extra(stage, &args.extra)?;
+    }
     let env_elf = env::var("UP_ELF_TARGETS").ok();
     let (elf_targets, elf_targets_from_cli) =
         if args.elf_targets.is_some() || stages.contains(&"elf") {
@@ -414,16 +494,16 @@ pub fn run(args: &VerifyArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
             (None, false)
         };
     let (explicit, jobs) = (!args.stage.is_empty(), resolve_jobs(args.jobs));
-    let extra: &[String] = if explicit { &args.extra } else { &[] };
     let r = Runner {
         repo: &repo,
         ctx,
         fast: args.fast,
         explicit,
         multi_ws: wss.len() > 1,
+        multi_diag: lanes.len() > 1,
         elf_targets: elf_targets.clone(),
         elf_targets_from_cli,
-        extra,
+        extra: &args.extra,
         single: stages.len() == 1,
         cli_jobs: args.jobs,
         nightly_vv: OnceLock::new(),
@@ -431,20 +511,12 @@ pub fn run(args: &VerifyArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     };
     let mut acc = StageOut::default();
     let mut items = r.expand_jobs(&wss, &lanes, &stages, jobs, &mut acc)?;
-    let merge = |dst: &mut StageOut, src: StageOut| {
-        dst.checks.extend(src.checks);
-        dst.failures.extend(src.failures);
-        dst.stage_meta.extend(src.stage_meta);
-        dst.deny_configs.extend(src.deny_configs);
-        dst.qemu_executed = src.qemu_executed.or(dst.qemu_executed);
-        dst.elf_partial_hint = src.elf_partial_hint.or(dst.elf_partial_hint.take());
-    };
     if args.fast
         && let Some(i) = items
             .iter()
             .position(|it| matches!(it, Job::InProc("boundary")))
     {
-        merge(&mut acc, r.exec_job(items.remove(i), jobs));
+        merge_stage_out(&mut acc, r.exec_job(items.remove(i), jobs));
     }
     let scheduled = items
         .into_iter()
@@ -454,8 +526,10 @@ pub fn run(args: &VerifyArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
         })
         .collect();
     for part in run_parallel_budget(jobs, scheduled, |it, share| r.exec_job(it, share)) {
-        merge(&mut acc, part);
+        merge_stage_out(&mut acc, part);
     }
+    finalize_sanitizer_totals(&mut acc);
+    finalize_test_totals(&mut acc);
 
     let mut out =
         RunOutcome::from_checks("verify", &repo, acc.checks, acc.failures, started.elapsed())
@@ -679,7 +753,7 @@ fn plan_stages(
         return Ok(vec!["boundary", "fmt", "clippy", "nextest", "machete"]);
     }
     let mut list = Vec::new();
-    if has_lakefile(&repo.join("proofs")) {
+    if has_lakefile(&project_dir(repo)) {
         list.push("proofs");
     }
     list.push("boundary");
@@ -737,6 +811,7 @@ fn apply_elf_partial_failure_hint(
         else {
             continue;
         };
+        let triple = triple.rsplit('/').next().unwrap_or(triple);
         if !order.contains(&triple) {
             order.push(triple);
         }
@@ -769,9 +844,8 @@ fn apply_elf_partial_failure_hint(
     Some(hint)
 }
 
-/// Full `up verify` defaults to `--qemu`; explicit `--stage elf` is static-only unless `--qemu`.
+/// All verify plans that include ELF default to QEMU unless fast or explicitly disabled.
 fn plan_elf_audit_args(
-    explicit: bool,
     fast: bool,
     elf_targets: Option<&str>,
     elf_targets_from_cli: bool,
@@ -809,7 +883,7 @@ fn plan_elf_audit_args(
         }
         let _ = crate::elf::targets::resolve_targets(&a.target)?;
         a.jobs.get_or_insert(jobs);
-        a.qemu = !no && (a.qemu || (!explicit && !fast));
+        a.qemu = !no && (a.qemu || !fast);
     }
     Ok(args)
 }
@@ -842,7 +916,6 @@ impl Runner<'_> {
                         let _ = parse_lean_extra(self.extra)?;
                     } else if s == "elf" && self.explicit {
                         let _ = plan_elf_audit_args(
-                            true,
                             self.fast,
                             self.elf_targets.as_deref(),
                             self.elf_targets_from_cli,
@@ -851,7 +924,7 @@ impl Runner<'_> {
                         )?;
                     }
                     let ready = match s {
-                        "proofs" => has_lakefile(&self.repo.join("proofs")),
+                        "proofs" => has_lakefile(&project_dir(self.repo)),
                         "lean" => has_lakefile(self.repo),
                         "elf" => has_elf,
                         _ => true,
@@ -964,12 +1037,25 @@ impl Runner<'_> {
                 }
                 "kani" => {
                     let safety: Vec<_> = wss.iter().filter(|w| w.is_safety()).collect();
+                    let explicit_harness = has_kani_harness_arg(self.extra);
                     if safety.is_empty() {
-                        out.checks
-                            .push(CheckResult::skip("kani", 0, "no safety workspace"));
+                        if explicit_harness {
+                            let msg = "kani: --harness requested but no safety workspace found";
+                            out.checks.push(CheckResult::fail("kani", 0, msg));
+                            out.failures.push(
+                                Failure::new("KANI_NO_HARNESSES_VERIFIED", msg)
+                                    .with_next("up verify --stage kani"),
+                            );
+                        } else {
+                            out.checks
+                                .push(CheckResult::skip("kani", 0, "no safety workspace"));
+                        }
                     } else {
-                        for w in safety {
-                            if workspace_has_kani(&w.dir) {
+                        let detected: Vec<bool> =
+                            safety.iter().map(|w| workspace_has_kani(w)).collect();
+                        let force_all = explicit_harness && !detected.iter().any(|&has| has);
+                        for (w, has) in safety.into_iter().zip(detected) {
+                            if has || force_all {
                                 items.push(Job::Kani(w, "kani-uninit", "uninit-checks"));
                                 items.push(Job::Kani(w, "kani-valid", "valid-value-checks"));
                             } else {
@@ -1040,27 +1126,26 @@ impl Runner<'_> {
 
     fn nightly_vv(&self) -> Result<String, CliError> {
         self.nightly_vv
-            .get_or_init(|| {
-                let mut c = base_cmd(rust_tool_bin("rustc"), &[("RUSTUP_AUTO_INSTALL", "0")]);
-                c.args([TC_NIGHTLY, "-vV"]).env_remove("RUSTUP_TOOLCHAIN");
-                let cap = run_cmd_capture(&mut c)?;
-                if cap.success() {
-                    return Ok(cap.stdout);
-                }
-                let (_, diag) = format_cmd_failure(&cap.stderr, &cap.stdout, "non-zero exit");
-                Err(CliError::config("NIGHTLY_TOOLCHAIN_MISSING", diag).with_next(TIER0_FULL_HINT))
-            })
+            .get_or_init(|| nightly_rustc(&["-vV"]))
             .clone()
     }
 
     fn exec(&self, out: &mut StageOut, id: &str, code: &str, cmd: &mut Command) -> bool {
         let stage = match id.split('.').next().unwrap_or("verify") {
             "doctest" => "nextest",
-            "miri-tb" | "miri-sb" => "miri",
-            "kani-uninit" | "kani-valid" => "kani",
             other => other,
         };
         self.exec_with_next(out, id, code, cmd, format!("up verify --stage {stage}"))
+    }
+
+    fn test_stage_for(&self, id: &str) -> Option<(&'static str, bool)> {
+        if id.starts_with("nextest.") {
+            Some(("nextest", self.multi_ws && !self.extra.is_empty()))
+        } else if id.starts_with("diagnostics.") && id.ends_with(".test") {
+            Some(("diagnostics", self.multi_diag && !self.extra.is_empty()))
+        } else {
+            None
+        }
     }
 
     fn exec_with_next(
@@ -1071,17 +1156,53 @@ impl Runner<'_> {
         cmd: &mut Command,
         next: String,
     ) -> bool {
-        match run_cmd_capture(cmd) {
-            Ok(cap) if cap.success() => {
-                let detail = if is_test_check_id(id) {
-                    summarize_test_pass(&cap.stdout, &cap.stderr)
-                } else {
-                    "ok".to_string()
-                };
-                out.checks
-                    .push(CheckResult::pass(id, cap.duration_ms, detail));
-                true
+        let test_stage = self.test_stage_for(id);
+        let mut passed_count = 0u64;
+        let ok = self.exec_checked(out, id, code, cmd, next, |stdout, stderr| {
+            if id.starts_with("doctest.") {
+                Ok(summarize_test_pass(stdout, stderr))
+            } else if let Some((_, allow_filtered)) = test_stage {
+                let (summary, passed) =
+                    check_executed_tests_counts(id, stdout, stderr, allow_filtered)?;
+                passed_count = passed;
+                Ok(summary)
+            } else {
+                Ok("ok".into())
             }
+        });
+        if let Some((stage, _)) = test_stage {
+            out.test_stats
+                .entry(stage)
+                .or_default()
+                .record(passed_count, ok);
+        }
+        ok
+    }
+
+    fn exec_checked(
+        &self,
+        out: &mut StageOut,
+        id: &str,
+        code: &str,
+        cmd: &mut Command,
+        next: String,
+        check: impl FnOnce(&str, &str) -> Result<String, Failure>,
+    ) -> bool {
+        match run_cmd_capture(cmd) {
+            Ok(cap) if cap.success() => match check(&cap.stdout, &cap.stderr) {
+                Ok(detail) => {
+                    out.checks
+                        .push(CheckResult::pass(id, cap.duration_ms, detail));
+                    true
+                }
+                Err(mut failure) => {
+                    failure.next_cmd.get_or_insert(next);
+                    out.checks
+                        .push(CheckResult::fail(id, cap.duration_ms, &failure.message));
+                    out.failures.push(failure);
+                    false
+                }
+            },
             Ok(cap) => {
                 let (first, diag) = format_cmd_failure(&cap.stderr, &cap.stdout, "non-zero exit");
                 let detail = format!("{id}: {first}");
@@ -1107,6 +1228,16 @@ impl Runner<'_> {
 
     fn exec_job(&self, item: Job<'_>, jobs: usize) -> StageOut {
         let (t0, mut out) = (Instant::now(), StageOut::default());
+        let fail_id = item.fail_id();
+        let san_kind = match item {
+            Job::San(_, kind) => Some(kind),
+            _ => None,
+        };
+        let test_stage = match &item {
+            Job::Core(_, list) if list.contains(&"nextest") => Some("nextest"),
+            Job::Diag(..) => Some("diagnostics"),
+            _ => None,
+        };
         let res = match item {
             Job::InProc("lean") => self.run_lean(jobs, &mut out),
             Job::InProc(s) => self.run_inproc(s, jobs, &mut out),
@@ -1139,6 +1270,12 @@ impl Runner<'_> {
             Job::San(ws, kind) => self.run_san(ws, kind, jobs, &mut out),
         };
         if let Err(err) = res {
+            if let Some(kind) = san_kind {
+                out.san_stats.entry(kind).or_default().failed = true;
+            }
+            if let Some(stage) = test_stage {
+                out.test_stats.entry(stage).or_default().failed = true;
+            }
             let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
             let detail = err
                 .failure
@@ -1146,7 +1283,7 @@ impl Runner<'_> {
                 .lines()
                 .next()
                 .unwrap_or(&err.failure.message);
-            out.checks.push(CheckResult::fail("verify", ms, detail));
+            out.checks.push(CheckResult::fail(fail_id, ms, detail));
             out.failures.push(err.into_failure());
         }
         out
@@ -1175,7 +1312,6 @@ impl Runner<'_> {
             }
             "elf" => {
                 let a = plan_elf_audit_args(
-                    self.explicit,
                     self.fast,
                     self.elf_targets.as_deref(),
                     self.elf_targets_from_cli,
@@ -1190,6 +1326,19 @@ impl Runner<'_> {
                     .and_then(Value::as_bool)
                     .unwrap_or(want);
                 out.qemu_executed = Some(q);
+                if !q
+                    && !r
+                        .checks
+                        .iter()
+                        .any(|c| c.id == "qemu" || c.id.starts_with("qemu/"))
+                {
+                    let reason = if self.fast {
+                        "skipped (--fast)"
+                    } else {
+                        "skipped (--no-qemu)"
+                    };
+                    r.checks.push(CheckResult::skip("qemu", 0, reason));
+                }
                 out.elf_partial_hint =
                     apply_elf_partial_failure_hint(&r.checks, &mut r.errors, self.explicit);
                 r
@@ -1234,8 +1383,11 @@ impl Runner<'_> {
                 return Ok(());
             }
             "clippy" => {
-                let conf =
-                    resolve_clippy_conf_dir_with(self.repo, ws, resolve_config_dir()?.as_deref())?;
+                let conf = resolve_clippy_conf_dir_with(
+                    self.repo,
+                    ws,
+                    config_dir_for("clippy-safety.toml")?.as_deref(),
+                )?;
                 let audited = is_audited_qm(ws);
                 let mut cmd =
                     build_clippy_command(ws, &tc, td.as_deref(), conf.as_deref(), fi, audited, ex);
@@ -1472,23 +1624,14 @@ impl Runner<'_> {
                 .join("miri-sysroot")
                 .join(miri_sysroot_key(&self.nightly_vv()?)),
         };
-        let hint_dir = dir.clone();
         ensure_miri_sysroot_at(dir, |staging| {
-            let mut s = base_cmd(
-                rust_tool_bin("cargo"),
-                &[("RUSTUP_AUTO_INSTALL", "0"), ("CARGO_NET_OFFLINE", "true")],
-            );
-            s.args([TC_NIGHTLY, "miri", "setup"])
-                .env_remove("RUSTUP_TOOLCHAIN")
-                .env("MIRI_SYSROOT", staging);
-            let cap = run_cmd_capture(&mut s)?;
+            let sysroot = nightly_rustc(&["--print", "sysroot"])?;
+            let vendor = nightly_vendor_dir(Path::new(sysroot.trim()));
+            let (mut cmd, _home) = build_miri_setup_command(staging, &vendor)?;
+            let cap = run_cmd_capture(&mut cmd)?;
             if !cap.success() {
-                let next = format!(
-                    "RUSTUP_AUTO_INSTALL=0 CARGO_NET_OFFLINE=true MIRI_SYSROOT=\"{}\" cargo {TC_NIGHTLY} miri setup",
-                    hint_dir.display()
-                );
                 let (_, diag) = format_cmd_failure(&cap.stderr, &cap.stdout, "miri setup failed");
-                return Err(CliError::config("MIRI_SETUP_FAILED", diag).with_next(next));
+                return Err(CliError::config("MIRI_SETUP_FAILED", diag).with_next(TIER0_FULL_HINT));
             }
             Ok(())
         })
@@ -1505,7 +1648,7 @@ impl Runner<'_> {
             .miri_sysroot
             .get_or_init(|| self.ensure_miri_sysroot())
             .clone()?;
-        let lane = if tb { "miri-tb" } else { "miri-sb" };
+        let lane = miri_lane(tb);
         let td = warm_target_dir(self.repo, ws.label, lane)?;
         let flags = if tb {
             format!("{MIRI_FLAGS} -Zmiri-tree-borrows")
@@ -1523,8 +1666,17 @@ impl Runner<'_> {
         c.env("RUST_TEST_THREADS", "1")
             .env("MIRI_SYSROOT", &sr)
             .env("MIRIFLAGS", &flags)
+            .args(workspace_flag(self.extra))
             .args(self.extra);
-        self.exec(out, &format!("{lane}.{}", ws.label), "MIRI_FAILED", &mut c);
+        let id = format!("{lane}.{}", ws.label);
+        self.exec_checked(
+            out,
+            &id,
+            "MIRI_FAILED",
+            &mut c,
+            "up verify --stage miri".into(),
+            |stdout, _| check_libtest_summary(&id, "Miri", stdout, false),
+        );
         Ok(())
     }
 
@@ -1552,6 +1704,7 @@ impl Runner<'_> {
             ],
         );
         c.args(["--lib", "--output-format=terse", "-Z", "unstable-options"])
+            .args(workspace_flag(self.extra))
             .current_dir(&ws.dir);
         #[cfg(unix)]
         c.arg0("cargo-kani");
@@ -1593,7 +1746,15 @@ impl Runner<'_> {
             .arg(&td)
             .args(["-j", &jobs, "-Z", flag])
             .args(kani_extra_and_cbmc_args(self.extra));
-        self.exec(out, &format!("{lane}.{}", ws.label), "KANI_FAILED", &mut c);
+        let id = format!("{lane}.{}", ws.label);
+        self.exec_checked(
+            out,
+            &id,
+            "KANI_FAILED",
+            &mut c,
+            "up verify --stage kani".into(),
+            |stdout, stderr| check_kani_summary(&id, stdout, stderr),
+        );
         Ok(())
     }
 
@@ -1616,20 +1777,38 @@ impl Runner<'_> {
                     .with_next(TIER0_FULL_HINT),
             );
         }
-        let (name, code) = if kind == SanitizerKind::Asan {
-            ("asan", "ASAN_FAILED")
-        } else {
-            ("tsan", "TSAN_FAILED")
-        };
+        let name = kind.name();
         let td = warm_target_dir(self.repo, ws.label, &format!("san-{name}"))?;
-        let mut c = build_sanitizer_command(ws, kind, host, &td, j, self.extra);
-        self.exec(out, &format!("{name}.{}", ws.label), code, &mut c);
+        let sysroot = nightly_rustc(&["--print", "sysroot"])?;
+        let (vendor, _scratch) = sanitizer_vendor(ws, Path::new(sysroot.trim()), j)?;
+        let mut c = build_sanitizer_command(ws, kind, host, &vendor, &td, j, self.extra);
+        let id = format!("{name}.{}", ws.label);
+        let allow_filtered = self.multi_ws && !self.extra.is_empty();
+        let mut passed_count = 0u64;
+        let ok = self.exec_checked(
+            out,
+            &id,
+            &format!("{}_FAILED", name.to_ascii_uppercase()),
+            &mut c,
+            format!("up verify --stage {name}"),
+            |stdout, _| {
+                let (detail, passed) =
+                    check_libtest_summary_counts(&id, name, stdout, allow_filtered)?;
+                passed_count = passed;
+                Ok(detail)
+            },
+        );
+        out.san_stats
+            .entry(kind)
+            .or_default()
+            .record(passed_count, ok);
         Ok(())
     }
 
     fn run_lean(&self, jobs: usize, out: &mut StageOut) -> Result<(), CliError> {
         let (root, lake_args) = parse_lean_extra(self.extra)?;
         check_lake_symlinks(self.repo, "", "up verify --stage lean")?;
+        prune_orphan_lake_artifacts(self.repo)?;
         let (lake, sr) = resolve_pinned_lake_and_sysroot()?;
         let (ulc, eb, nb) = resolve_lean_stage_tools_with(&os_env, exe_dir().as_deref())?;
         let lean_thr = if self.cli_jobs.is_some() {
@@ -1816,6 +1995,40 @@ fn diag_fmt_fix_hint(repo: &Path, dir: &Path, name: &str) -> String {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| format!("verification/diagnostics/{name}"));
     format!("cargo {TC_HOST} fmt --manifest-path {rel}/Cargo.toml --all")
+}
+
+fn miri_lane(tree_borrows: bool) -> &'static str {
+    if tree_borrows { "miri-tb" } else { "miri-sb" }
+}
+
+fn nightly_vendor_dir(sysroot: &Path) -> PathBuf {
+    sysroot.join("lib/rustlib/src/rust/library/vendor")
+}
+
+fn build_miri_setup_command(
+    staging: &Path,
+    vendor: &Path,
+) -> Result<(Command, Option<tempfile::TempDir>), CliError> {
+    let mut cmd = base_cmd(
+        rust_tool_bin("cargo"),
+        &[("RUSTUP_AUTO_INSTALL", "0"), ("CARGO_NET_OFFLINE", "true")],
+    );
+    cmd.args([TC_NIGHTLY, "miri", "setup"])
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("MIRI_SYSROOT", std::path::absolute(staging)?);
+    if !vendor.is_dir() {
+        return Ok((cmd, None));
+    }
+    // Miri starts a nested Cargo build that does not inherit outer --config arguments.
+    let home = tempfile::tempdir()?;
+    let config = format!(
+        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+         [source.vendored-sources]\ndirectory = {}\n",
+        json!(vendor)
+    );
+    fs::write(home.path().join("config.toml"), config)?;
+    cmd.current_dir(home.path()).env("CARGO_HOME", home.path());
+    Ok((cmd, Some(home)))
 }
 
 fn ensure_miri_sysroot_at<F: FnOnce(&Path) -> Result<(), CliError>>(
@@ -2096,7 +2309,8 @@ fn miri_skip_reason(repo: &Path, ws: &Workspace, wss: &[Workspace]) -> Option<&'
             "SKIP: harness_profile_unsupported_by_miri (host CLI tests spawn git/flock/POSIX signals)",
         );
     }
-    workspace_forbids_unsafe(&ws.dir).then_some("SKIP: forbid_unsafe_zero_external_deps")
+    (ws.is_safety() && workspace_forbids_unsafe(&ws.dir))
+        .then_some("SKIP: forbid_unsafe_zero_external_deps")
 }
 
 /// Fail-closed Miri smart-skip: `true` iff every crate forbids `unsafe` and has zero external deps.
@@ -2213,28 +2427,84 @@ fn miri_sysroot_key(rustc_vv: &str) -> String {
     }
 }
 
-fn workspace_has_kani(ws_dir: &Path) -> bool {
-    walk_files(ws_dir, |p| {
-        p.extension() == Some(OsStr::new("rs"))
-            && p.strip_prefix(ws_dir)
-                .ok()
-                .is_some_and(|rel| rel.components().any(|c| c.as_os_str() == OsStr::new("src")))
-    })
-    .into_iter()
-    .any(|p| {
-        fs::read_to_string(p).is_ok_and(|raw| {
-            let clean = strip_rust_comments_and_strings(&raw);
-            clean
-                .lines()
-                .any(|l| l.contains("kani::proof") || (l.contains("cfg(") && l.contains("kani")))
-        })
-    })
+fn nightly_rustc(args: &[&str]) -> Result<String, CliError> {
+    let mut c = base_cmd(rust_tool_bin("rustc"), &[("RUSTUP_AUTO_INSTALL", "0")]);
+    c.arg(TC_NIGHTLY).args(args).env_remove("RUSTUP_TOOLCHAIN");
+    let cap = run_cmd_capture(&mut c)?;
+    if cap.success() {
+        return Ok(cap.stdout);
+    }
+    let (_, diag) = format_cmd_failure(&cap.stderr, &cap.stdout, "non-zero exit");
+    Err(CliError::config("NIGHTLY_TOOLCHAIN_MISSING", diag).with_next(TIER0_FULL_HINT))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn workspace_flag(extra: &[String]) -> Option<&'static str> {
+    let selected = extra
+        .iter()
+        .take_while(|a| !matches!(a.as_str(), "--" | "--cbmc-args"))
+        .any(|a| {
+            matches!(a.as_str(), "--workspace" | "--all" | "--package")
+                || a.starts_with("--package=")
+                || a.starts_with("-p")
+        });
+    (!selected).then_some("--workspace")
+}
+
+fn has_kani_harness_arg(extra: &[String]) -> bool {
+    extra
+        .iter()
+        .any(|a| a == "--harness" || a.starts_with("--harness="))
+}
+
+fn workspace_has_kani(ws: &Workspace) -> bool {
+    if ws.label == "safety-bindings" {
+        return true;
+    }
+    walk_files(&ws.dir, |p| p.extension() == Some(OsStr::new("rs")))
+        .into_iter()
+        .any(|p| {
+            fs::read_to_string(p).is_ok_and(|raw| {
+                let clean = strip_rust_comments_and_strings(&raw);
+                clean.contains("kani::proof")
+                    || ((clean.contains("cfg(") || clean.contains("cfg_attr("))
+                        && clean.contains("kani"))
+            })
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SanitizerKind {
     Asan,
     Tsan,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TestStats {
+    runs: usize,
+    passed: u64,
+    failed: bool,
+}
+
+impl TestStats {
+    fn record(&mut self, passed: u64, ok: bool) {
+        self.runs += 1;
+        self.passed += passed;
+        self.failed |= !ok;
+    }
+    fn merge(&mut self, other: Self) {
+        self.runs += other.runs;
+        self.passed += other.passed;
+        self.failed |= other.failed;
+    }
+}
+
+impl SanitizerKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Asan => "asan",
+            Self::Tsan => "tsan",
+        }
+    }
 }
 
 fn validate_sanitizer_extra(stage: &str, extra: &[String]) -> Result<(), CliError> {
@@ -2250,10 +2520,72 @@ fn validate_sanitizer_extra(stage: &str, extra: &[String]) -> Result<(), CliErro
     Ok(())
 }
 
+// Source replacement applies to the whole dependency graph. Keep cached application crates
+// available alongside rust-src, without writing a .cargo/config.toml in the workspace.
+fn sanitizer_vendor(
+    ws: &Workspace,
+    sysroot: &Path,
+    jobs: usize,
+) -> Result<(PathBuf, Option<tempfile::TempDir>), CliError> {
+    let vendor = nightly_vendor_dir(sysroot);
+    if !vendor.is_dir() || !needs_workspace_vendor(&ws.dir, &vendor) {
+        return Ok((vendor, None));
+    }
+    let scratch = tempfile::tempdir()?;
+    let merged = scratch.path().join("vendor");
+    let mut cmd = cargo_cmd(
+        &ws.dir,
+        TC_NIGHTLY,
+        None,
+        jobs,
+        false,
+        &["vendor", "--locked", "--offline", "--versioned-dirs"],
+    );
+    let result = run_cmd_capture(cmd.arg(&merged))?;
+    if !result.success() {
+        let (_, diag) = format_cmd_failure(&result.stderr, &result.stdout, "cargo vendor failed");
+        return Err(CliError::config("SANITIZER_VENDOR_FAILED", diag));
+    }
+    for entry in fs::read_dir(vendor)? {
+        let entry = entry?;
+        let dest = merged.join(entry.file_name());
+        if !dest.exists() && entry.path().is_dir() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(entry.path(), dest)?;
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_dir(entry.path(), dest)?;
+        }
+    }
+    Ok((merged, Some(scratch)))
+}
+
+fn needs_workspace_vendor(dir: &Path, vendor: &Path) -> bool {
+    let Some(lock) = parse_toml(&dir.join("Cargo.lock")) else {
+        return false;
+    };
+    lock.get("package")
+        .and_then(TomlValue::as_array)
+        .is_some_and(|packages| {
+            packages.iter().any(|package| {
+                let field = |k: &str| {
+                    package
+                        .get(k)
+                        .and_then(TomlValue::as_str)
+                        .unwrap_or_default()
+                };
+                field("source").starts_with("registry+")
+                    && !vendor
+                        .join(format!("{}-{}", field("name"), field("version")))
+                        .is_dir()
+            })
+        })
+}
+
 fn build_sanitizer_command(
     ws: &Workspace,
     kind: SanitizerKind,
     host: &str,
+    vendor: &Path,
     td: &Path,
     jobs: usize,
     extra: &[String],
@@ -2305,34 +2637,61 @@ fn build_sanitizer_command(
              report_atomic_races=1:history_size=4:exitcode=66",
         );
     }
-    c.args([TC_NIGHTLY, "test"])
-        .args(CARGO_BASE)
-        .args([
-            "--target",
-            host,
-            "--lib",
-            "--tests",
-            "--all-features",
-            "-Zbuild-std=std",
+    c.args([TC_NIGHTLY, "test"]).args(CARGO_BASE).args([
+        "--target",
+        host,
+        "--lib",
+        "--tests",
+        "--all-features",
+        "-Zbuild-std=std",
+    ]);
+    if vendor.is_dir() {
+        c.args([
+            "--config",
+            "source.crates-io.replace-with=\"vendored-sources\"",
         ])
-        .args(extra);
+        .arg("--config")
+        .arg(format!(
+            "source.vendored-sources.directory={}",
+            json!(vendor)
+        ));
+    }
+    c.args(extra);
     c
 }
 
+fn reject_noop_extra(stage: &str, extra: &[String]) -> Result<(), CliError> {
+    let flag = extra
+        .iter()
+        .map(String::as_str)
+        .find(|arg| match (stage, *arg) {
+            (_, "-h" | "--help" | "-V" | "--version" | "--print") => true,
+            (_, s) if s.starts_with("--help=") || s.starts_with("--print=") => true,
+            ("kani", "--only-codegen" | "--no-codegen" | "--only-instrument") => true,
+            ("nextest" | "asan" | "tsan" | "diagnostics" | "miri", "--no-run" | "--list") => true,
+            _ => false,
+        });
+    let Some(flag) = flag else {
+        return Ok(());
+    };
+    let next = match stage {
+        "boundary" => "up boundary --help",
+        "proofs" => "up proofs --help",
+        "elf" => "up elf audit --help",
+        "lean" => "up verify --stage lean -- --root <MOD>",
+        _ => "up verify --help",
+    };
+    Err(CliError::usage(
+        format!("stage `{stage}` rejects non-verifying arg `{flag}` after `--`"),
+        next,
+    ))
+}
+
 fn parse_lean_extra(extra: &[String]) -> Result<(Option<String>, Vec<String>), CliError> {
+    const ALLOWED: [&str; 5] = ["-R", "--reconfigure", "-H", "--rehash", "--fail-fast"];
     let (mut root, mut out) = (None, Vec::new());
     let mut it = extra.iter();
     while let Some(a) = it.next() {
-        if matches!(a.as_str(), "--no-nanoda" | "update" | "--jobs")
-            || ["--no-nanoda=", "-j", "-D", "--jobs="]
-                .iter()
-                .any(|p| a.starts_with(p))
-        {
-            return Err(CliError::usage(
-                format!("forbidden lean arg `{a}`"),
-                "up verify --stage lean",
-            ));
-        }
         let val = if a == "--root" {
             Some(
                 it.next()
@@ -2351,14 +2710,28 @@ fn parse_lean_extra(extra: &[String]) -> Result<(Option<String>, Vec<String>), C
                     "up verify --stage lean",
                 ));
             }
+            if let Some(prev) = &root {
+                return Err(CliError::config(
+                    "INVALID_STAGE_ARG",
+                    format!(
+                        "duplicate `--root` `{v}` (already set to `{prev}`); `up verify --stage lean` accepts at most one `--root`"
+                    ),
+                )
+                .with_next("up verify --stage lean -- --root <MOD>"));
+            }
             root = Some(v.to_string());
-        } else if !a.starts_with('-') {
+        } else if ALLOWED.contains(&a.as_str()) {
+            out.push(a.clone());
+        } else if !a.starts_with('-') && a != "update" {
             return Err(CliError::usage(
                 format!("bare positional lean module `{a}` is not allowed (use -- --root {a})"),
                 format!("up verify --stage lean -- --root {a}"),
             ));
         } else {
-            out.push(a.clone());
+            return Err(CliError::usage(
+                format!("forbidden lean arg `{a}`"),
+                "up verify --stage lean -- --root <MOD>",
+            ));
         }
     }
     Ok((root, out))
@@ -2410,25 +2783,36 @@ fn kani_extra_and_cbmc_args(extra: &[String]) -> Vec<&str> {
     }
 }
 
-fn is_test_check_id(id: &str) -> bool {
-    id.starts_with("nextest.")
-        || id.starts_with("doctest.")
-        || (id.starts_with("diagnostics.") && id.ends_with(".test"))
-        || id.starts_with("miri-tb.")
-        || id.starts_with("miri-sb.")
-        || id.starts_with("asan.")
-        || id.starts_with("tsan.")
+fn check_kani_summary(id: &str, stdout: &str, stderr: &str) -> Result<String, Failure> {
+    static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^Complete - ([0-9]+) successfully verified (?:harnesses|functions), ",
+            r"([0-9]+) failures?, ([0-9]+) total\.$"
+        ))
+        .expect("Kani summary pattern")
+    });
+    let mut verified = 0u64;
+    for line in stdout.lines().chain(stderr.lines()) {
+        let Some(counts) = SUMMARY.captures(line.trim()) else {
+            continue;
+        };
+        let (_, [passed, failed, total]) = counts.extract();
+        if failed != "0" || passed != total {
+            return Err(Failure::new("KANI_FAILED", format!("{id}: {line}")));
+        }
+        verified += passed.parse::<u64>().unwrap_or_default();
+    }
+    match verified {
+        0 => Err(Failure::new(
+            "KANI_NO_HARNESSES_VERIFIED",
+            format!("{id}: no proof harnesses verified"),
+        )),
+        1 => Ok("1 harness".into()),
+        n => Ok(format!("{n} harnesses")),
+    }
 }
 
-fn summarize_test_pass(stdout: &str, stderr: &str) -> String {
-    if let Some(line) = stderr.lines().rev().find(|l| l.contains("Summary ["))
-        && let Some((_, tail)) = line.split_once(": ")
-    {
-        let clean = tail.trim().trim_end_matches(", 0 skipped").trim();
-        if !clean.is_empty() {
-            return clean.to_string();
-        }
-    }
+fn parse_libtest_summary(stdout: &str) -> Option<(u64, u64, u64)> {
     let mut seen = false;
     let mut passed = 0u64;
     let mut ignored = 0u64;
@@ -2451,15 +2835,107 @@ fn summarize_test_pass(stdout: &str, stderr: &str) -> String {
             }
         }
     }
-    if seen {
-        let mut out = format!("{passed} passed");
-        if ignored > 0 {
-            out.push_str(&format!(", {ignored} ignored"));
+    seen.then_some((passed, ignored, filtered))
+}
+
+fn check_libtest_summary_counts(
+    id: &str,
+    tool: &str,
+    stdout: &str,
+    allow_filtered: bool,
+) -> Result<(String, u64), Failure> {
+    let (passed, ignored, filtered) = parse_libtest_summary(stdout).unwrap_or_default();
+    if ignored > 0 {
+        return Err(Failure::new(
+            format!("{}_TESTS_IGNORED", tool.to_ascii_uppercase()),
+            format!("{id}: {ignored} test(s) ignored under {tool} ({passed} passed)"),
+        )
+        .with_next(format!(
+            "remove ignore attributes so {tool} executes every test"
+        )));
+    }
+    if passed == 0 && !(allow_filtered && filtered > 0) {
+        return Err(Failure::new(
+            format!("{}_NO_TESTS_EXECUTED", tool.to_ascii_uppercase()),
+            format!("{id}: 0 tests executed under {tool}"),
+        )
+        .with_next(format!(
+            "add {tool}-executed tests or verify workspace test selection"
+        )));
+    }
+    Ok((format_libtest_summary(passed, ignored, filtered), passed))
+}
+
+fn check_libtest_summary(
+    id: &str,
+    tool: &str,
+    stdout: &str,
+    allow_filtered: bool,
+) -> Result<String, Failure> {
+    check_libtest_summary_counts(id, tool, stdout, allow_filtered).map(|(detail, _)| detail)
+}
+
+fn format_libtest_summary(passed: u64, ignored: u64, filtered: u64) -> String {
+    let mut out = format!("{passed} passed");
+    if ignored > 0 {
+        out.push_str(&format!(", {ignored} ignored"));
+    }
+    if passed == 0 && filtered > 0 {
+        out.push_str(&format!(" ({filtered} filtered)"));
+    }
+    out
+}
+
+fn parse_nextest_summary(stderr: &str) -> Option<(String, u64)> {
+    let line = stderr.lines().rev().find(|l| l.contains("Summary ["))?;
+    let (_, tail) = line.split_once(": ")?;
+    let clean = tail.trim().trim_end_matches(", 0 skipped").trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let passed = clean
+        .split(',')
+        .find_map(|part| {
+            let mut toks = part.split_whitespace();
+            let n = toks.next()?.parse::<u64>().ok()?;
+            (toks.next() == Some("passed")).then_some(n)
+        })
+        .unwrap_or(0);
+    Some((clean.to_string(), passed))
+}
+
+fn check_executed_tests_counts(
+    id: &str,
+    stdout: &str,
+    stderr: &str,
+    allow_filtered: bool,
+) -> Result<(String, u64), Failure> {
+    if let Some((summary, passed)) = parse_nextest_summary(stderr) {
+        if passed == 0 && !allow_filtered {
+            return Err(Failure::new(
+                "ZERO_TESTS_EXECUTED",
+                format!("{id}: 0 tests executed"),
+            ));
         }
-        if passed == 0 && filtered > 0 {
-            out.push_str(&format!(" ({filtered} filtered)"));
-        }
-        return out;
+        return Ok((summary, passed));
+    }
+    if let Some((passed, ignored, filtered)) = parse_libtest_summary(stdout)
+        && (passed > 0 || (allow_filtered && filtered > 0))
+    {
+        return Ok((format_libtest_summary(passed, ignored, filtered), passed));
+    }
+    Err(Failure::new(
+        "ZERO_TESTS_EXECUTED",
+        format!("{id}: 0 tests executed"),
+    ))
+}
+
+fn summarize_test_pass(stdout: &str, stderr: &str) -> String {
+    if let Some((clean, _)) = parse_nextest_summary(stderr) {
+        return clean;
+    }
+    if let Some((passed, ignored, filtered)) = parse_libtest_summary(stdout) {
+        return format_libtest_summary(passed, ignored, filtered);
     }
     "ok".to_string()
 }
@@ -2476,16 +2952,15 @@ fn resolve_kani_driver_with<F: Fn(&str) -> Option<OsString>>(
     let up_bin = env_path(&env_lookup, "XDG_DATA_HOME")
         .or_else(|| home.as_ref().map(|h| h.join(".local/share")))
         .map(|d| d.join("up/bin/kani-driver"));
-    if let Some(p) = up_bin.filter(|p| is_executable_file(p)) {
-        return Some(p);
-    }
     let kani_home = env_path(&env_lookup, "KANI_HOME")
         .or_else(|| home.as_ref().map(|h| h.join(".kani")))
         .map(|b| b.join("kani-0.69.0/bin/kani-driver"));
-    if let Some(p) = kani_home.filter(|p| is_executable_file(p)) {
-        return Some(p);
-    }
-    find_tool_with("kani-driver", env_lookup, exe)
+    up_bin
+        .into_iter()
+        .chain(kani_home)
+        .find(|p| is_executable_file(p))
+        .or_else(|| find_tool_with("kani-driver", env_lookup, exe))
+        .map(|p| canonical_or(&p))
 }
 
 fn resolve_lean_stage_tools_with(
@@ -2506,6 +2981,8 @@ fn resolve_lean_stage_tools_with(
 fn base_cmd(bin: impl AsRef<OsStr>, pairs: &[(&str, &str)]) -> Command {
     let mut c = Command::new(bin);
     c.env_remove("MIMALLOC_PURGE_DELAY")
+        .env("CARGO_TERM_COLOR", "never")
+        .env("NO_COLOR", "1")
         .envs(pairs.iter().copied());
     c
 }
@@ -2526,10 +3003,6 @@ fn cache_root() -> PathBuf {
 
 fn parse_toml(p: &Path) -> Option<TomlValue> {
     toml::from_str(&fs::read_to_string(p).ok()?).ok()
-}
-
-fn has_lakefile(dir: &Path) -> bool {
-    dir.join("lakefile.toml").is_file() || dir.join("lakefile.lean").is_file()
 }
 
 fn walk_files(root: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
@@ -2648,9 +3121,66 @@ mod tests {
                 .get_args()
                 .any(|a| a == OsStr::new("UPProtocol.Spec.Basics.Status"))
         );
-        for bad in ["-j", "-Dfoo=bar", "--no-nanoda", "update"] {
+        for bad in [
+            "-j",
+            "-Dfoo=bar",
+            "--no-nanoda",
+            "update",
+            "--old",
+            "--update",
+            "--try-cache",
+            "--allow-empty",
+            "--no-build",
+            "--fail-level=error",
+            "--packages=p.json",
+            "-Kfoo=bar",
+            "--dir=elsewhere",
+            "--file=alt.toml",
+            "--unknown",
+            "--root",
+            "--root=-h",
+        ] {
             assert_eq!(parse_lean_extra(&[bad.into()]).unwrap_err().exit_code, 2);
         }
+        for flag in ["-R", "--reconfigure", "-H", "--rehash", "--fail-fast"] {
+            let (root, flags) = parse_lean_extra(&[flag.into(), "--root=Foo.Bar".into()]).unwrap();
+            assert_eq!(root.as_deref(), Some("Foo.Bar"));
+            assert_eq!(flags, [flag]);
+        }
+    }
+
+    #[test]
+    fn forwarded_noops_are_usage_errors_even_before_stage_skips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().into(), false);
+        let reject = |stage: &str, flags: &[&str]| {
+            let mut args = empty_args();
+            args.stage.push(stage.into());
+            args.extra = flags.iter().map(|s| s.to_string()).collect();
+            let err = run(&args, &ctx).unwrap_err();
+            assert_eq!(err.exit_code, 2, "{stage} {flags:?}");
+            assert_eq!(err.failure.code, "CLI_USAGE");
+            assert!(err.failure.message.contains(stage));
+        };
+        for stage in STAGES {
+            for flag in ["-h", "--help", "--help=config", "-V", "--version"] {
+                reject(stage, &[flag]);
+            }
+            reject(stage, &["--", "--help"]);
+        }
+        for stage in ["nextest", "miri", "asan", "tsan", "diagnostics"] {
+            reject(stage, &["--no-run"]);
+            reject(stage, &["--", "--list"]);
+        }
+        reject("clippy", &["--", "--print", "cfg"]);
+        reject("clippy", &["--", "--print=cfg"]);
+        for flag in ["--only-codegen", "--no-codegen", "--only-instrument"] {
+            reject("kani", &[flag]);
+        }
+        reject("kani", &["--cbmc-args", "--help"]);
+        assert!(reject_noop_extra("nextest", &["help".into()]).is_ok());
+        assert!(reject_noop_extra("kani", &["--harness".into(), "foo".into()]).is_ok());
+        assert!(reject_noop_extra("machete", &["./help".into()]).is_ok());
     }
 
     #[test]
@@ -2784,18 +3314,16 @@ mod tests {
             2
         );
 
-        assert!(
-            matches!(plan_elf_audit_args(false, false, None, false, &[], 2).unwrap().command, ElfCommand::Audit(a) if a.qemu)
-        );
-        assert!(
-            matches!(plan_elf_audit_args(true, false, None, false, &[], 2).unwrap().command, ElfCommand::Audit(a) if !a.qemu)
-        );
-        assert!(
-            matches!(plan_elf_audit_args(true, false, None, false, &["--qemu".into()], 2).unwrap().command, ElfCommand::Audit(a) if a.qemu)
-        );
+        let qemu = |fast, extra: &[String]| {
+            let plan = plan_elf_audit_args(fast, None, false, extra, 2).unwrap();
+            matches!(plan.command, ElfCommand::Audit(a) if a.qemu)
+        };
+        assert!(qemu(false, &[]));
+        assert!(!qemu(false, &["--no-qemu".into()]));
+        assert!(!qemu(true, &[]));
+        assert!(qemu(true, &["--qemu".into()]));
         assert_eq!(
             plan_elf_audit_args(
-                true,
                 false,
                 None,
                 false,
@@ -2808,7 +3336,6 @@ mod tests {
         );
         assert_eq!(
             plan_elf_audit_args(
-                true,
                 false,
                 Some("thumbv7em-none-eabihf"),
                 true,
@@ -2820,7 +3347,6 @@ mod tests {
             2
         );
         let ElfCommand::Audit(env_a) = plan_elf_audit_args(
-            true,
             false,
             Some("thumbv7em-none-eabihf"),
             false,
@@ -2866,6 +3392,15 @@ mod tests {
             "up verify --elf-targets thumbv7em-none-eabihf,riscv32imac-unknown-none-elf"
         );
         assert_eq!(errs[0].next_cmd.as_deref(), Some(hint.as_str()));
+        let multi = [
+            CheckResult::pass("elf/core/thumbv7em-none-eabihf", 1, "ok"),
+            CheckResult::fail("qemu/bind/thumbv7em-none-eabihf", 1, "failed"),
+            CheckResult::pass("elf/core/riscv32imac-unknown-none-elf", 1, "ok"),
+        ];
+        assert_eq!(
+            apply_elf_partial_failure_hint(&multi, &mut errs, true).unwrap(),
+            "up verify --stage elf --elf-targets riscv32imac-unknown-none-elf"
+        );
         assert!(
             apply_elf_partial_failure_hint(
                 &[checks[3].clone()],
@@ -2877,11 +3412,112 @@ mod tests {
     }
 
     #[test]
+    fn miri_setup_uses_an_ephemeral_cargo_home_only_with_nightly_vendor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let vendor = nightly_vendor_dir(tmp.path());
+        let (cmd, home) = build_miri_setup_command(&staging, &vendor).unwrap();
+        assert!(home.is_none());
+        assert!(cmd.get_current_dir().is_none());
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [TC_NIGHTLY, "miri", "setup"]
+        );
+        let env = cmd.get_envs().collect();
+        assert_eq!(env_str(&env, "CARGO_NET_OFFLINE"), Some("true"));
+        assert_eq!(env_str(&env, "RUSTUP_AUTO_INSTALL"), Some("0"));
+        assert_eq!(env_str(&env, "MIRI_SYSROOT"), staging.to_str());
+        assert_eq!(env.get(OsStr::new("RUSTUP_TOOLCHAIN")), Some(&None));
+        assert!(!env.contains_key(OsStr::new("CARGO_HOME")));
+
+        fs::create_dir_all(&vendor).unwrap();
+        let (cmd, home) = build_miri_setup_command(&staging, &vendor).unwrap();
+        let path = home.as_ref().unwrap().path().to_owned();
+        assert_eq!(cmd.get_current_dir(), Some(path.as_path()));
+        assert_eq!(
+            env_str(&cmd.get_envs().collect(), "CARGO_HOME"),
+            path.to_str()
+        );
+        let cfg = parse_toml(&path.join("config.toml")).unwrap();
+        assert_eq!(
+            cfg["source"]["crates-io"]["replace-with"].as_str(),
+            Some("vendored-sources")
+        );
+        assert_eq!(
+            cfg["source"]["vendored-sources"]["directory"].as_str(),
+            vendor.to_str()
+        );
+        drop(home);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn sanitizers_use_only_existing_nightly_vendor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let vendor = root.join("lib/rustlib/src/rust/library/vendor");
+        let ws = ws("safety-core", root.to_owned());
+        for exists in [false, true] {
+            if exists {
+                fs::create_dir_all(&vendor).unwrap();
+            }
+            for kind in [SanitizerKind::Asan, SanitizerKind::Tsan] {
+                let (source, scratch) = sanitizer_vendor(&ws, root, 2).unwrap();
+                assert!(scratch.is_none());
+                let cmd = build_sanitizer_command(&ws, kind, "host", &source, root, 2, &[]);
+                let args: Vec<_> = cmd.get_args().collect();
+                assert_eq!(
+                    args.iter().filter(|a| **a == "--config").count(),
+                    if exists { 2 } else { 0 }
+                );
+                if exists {
+                    assert!(args.contains(&OsStr::new(
+                        "source.crates-io.replace-with=\"vendored-sources\""
+                    )));
+                    assert!(args.contains(&OsStr::new(&format!(
+                        "source.vendored-sources.directory=\"{}\"",
+                        vendor.display()
+                    ))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rust_src_alone_cannot_replace_cached_application_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let vendor = dir.join("vendor");
+        wr(
+            dir,
+            "Cargo.lock",
+            "[[package]]\nname='host'\nversion='1.0.0'\n",
+        );
+        assert!(!needs_workspace_vendor(dir, &vendor));
+        wr(
+            dir,
+            "Cargo.lock",
+            "[[package]]\nname='itoa'\nversion='1.0.19'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n",
+        );
+        assert!(needs_workspace_vendor(dir, &vendor));
+        fs::create_dir_all(vendor.join("itoa-1.0.19")).unwrap();
+        assert!(!needs_workspace_vendor(dir, &vendor));
+    }
+
+    #[test]
     fn sanitizers_miri_smart_skip_ro_sysroot_and_budget() {
         let tmp = tempfile::tempdir().unwrap();
         let qm = ws("qm", tmp.path().to_path_buf());
         let host = "x86_64-unknown-linux-gnu";
-        let asan = build_sanitizer_command(&qm, SanitizerKind::Asan, host, tmp.path(), 2, &[]);
+        let asan = build_sanitizer_command(
+            &qm,
+            SanitizerKind::Asan,
+            host,
+            tmp.path(),
+            tmp.path(),
+            2,
+            &[],
+        );
         let ae: BTreeMap<_, _> = asan.get_envs().collect();
         assert!(
             env_str(&ae, "RUSTFLAGS")
@@ -2891,7 +3527,15 @@ mod tests {
                     .unwrap()
                     .contains("abort_on_error=1")
         );
-        let tsan = build_sanitizer_command(&qm, SanitizerKind::Tsan, host, tmp.path(), 2, &[]);
+        let tsan = build_sanitizer_command(
+            &qm,
+            SanitizerKind::Tsan,
+            host,
+            tmp.path(),
+            tmp.path(),
+            2,
+            &[],
+        );
         let te: BTreeMap<_, _> = tsan.get_envs().collect();
         assert!(
             env_str(&te, "RUSTFLAGS")
@@ -2918,7 +3562,15 @@ mod tests {
             "src/lib.rs",
             "#![forbid(unsafe_code)]\npub fn ok() {}\n",
         );
-        assert!(workspace_forbids_unsafe(safe.path()) && !workspace_has_kani(safe.path()));
+        assert!(
+            workspace_forbids_unsafe(safe.path())
+                && !workspace_has_kani(&ws("safety-core", safe.path().into()))
+        );
+        for label in ["safety-core", "safety-bindings", "qm"] {
+            let single = [ws(label, safe.path().into())];
+            let reason = miri_skip_reason(safe.path(), &single[0], &single);
+            assert_eq!(reason.is_some(), label != "qm", "{label}");
+        }
         wr(
             ext.path(),
             "Cargo.toml",
@@ -3124,6 +3776,7 @@ mod tests {
             fast: false,
             explicit: true,
             multi_ws: false,
+            multi_diag: false,
             elf_targets: None,
             elf_targets_from_cli: false,
             extra: &[],
@@ -3187,6 +3840,7 @@ mod tests {
             fast: false,
             explicit: true,
             multi_ws: false,
+            multi_diag: false,
             elf_targets: None,
             elf_targets_from_cli: false,
             extra: &[],
@@ -3212,6 +3866,48 @@ mod tests {
     }
 
     #[test]
+    fn shared_miri_setup_failure_preserves_lane_checks_and_one_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().into(), false);
+        let qm = ws("qm", tmp.path().into());
+        let err = CliError::config("MIRI_SETUP_FAILED", "missing rust-src\ndetail")
+            .with_next(TIER0_FULL_HINT);
+        let runner = Runner {
+            repo: tmp.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: true,
+            multi_ws: false,
+            multi_diag: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &[],
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::from(Err(err.clone())),
+        };
+        let mut out = StageOut::default();
+        for tb in [true, false] {
+            merge_stage_out(&mut out, runner.exec_job(Job::Miri(&qm, tb), 1));
+        }
+        assert_eq!(out.failures, [err.into_failure()]);
+        assert_eq!(out.checks.len(), 2);
+        assert_eq!(out.checks[0].id, "miri-tb.qm");
+        assert_eq!(out.checks[1].id, "miri-sb.qm");
+        for check in out.checks {
+            assert_eq!(check.status, "FAIL");
+            assert_eq!(check.detail, "missing rust-src");
+        }
+        assert_eq!(Job::San(&qm, SanitizerKind::Asan).fail_id(), "asan.qm");
+        assert_eq!(Job::Cargo("check32", &qm).fail_id(), "check32.qm");
+        assert_eq!(
+            Job::Kani(&qm, "kani-valid", "valid-value-checks").fail_id(),
+            "kani-valid.qm"
+        );
+    }
+
+    #[test]
     fn verify_run_preserves_worker_cli_error_2_and_qemu_timeout_124() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = Ctx::new(tmp.path().to_path_buf(), false);
@@ -3222,6 +3918,7 @@ mod tests {
             fast: false,
             explicit: true,
             multi_ws: false,
+            multi_diag: false,
             elf_targets: None,
             elf_targets_from_cli: false,
             extra: &bad_extra,
@@ -3231,6 +3928,7 @@ mod tests {
             miri_sysroot: OnceLock::new(),
         };
         let worker_out = runner.exec_job(Job::InProc("boundary"), 1);
+        assert_eq!(worker_out.checks[0].id, "boundary");
         assert_eq!(worker_out.failures.len(), 1);
         assert_eq!(worker_out.failures[0].code, "CLI_USAGE");
         assert_eq!(worker_out.failures[0].exit_code, Some(2));
@@ -3369,6 +4067,7 @@ mod tests {
                 fast: false,
                 explicit: true,
                 multi_ws: false,
+                multi_diag: false,
                 elf_targets: None,
                 elf_targets_from_cli: false,
                 extra: &extra,
@@ -3418,6 +4117,7 @@ mod tests {
                 fast: false,
                 explicit: true,
                 multi_ws: false,
+                multi_diag: false,
                 elf_targets: None,
                 elf_targets_from_cli: false,
                 extra: &[],
@@ -3464,6 +4164,157 @@ mod tests {
         let zero = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out\n";
         assert_eq!(summarize_test_pass(zero, ""), "0 passed (12 filtered)");
         assert_eq!(summarize_test_pass("done\n", ""), "ok");
+    }
+
+    #[test]
+    fn cargo_test_and_nextest_reject_zero_executed_tests() {
+        let check_executed_tests = |id, stdout, stderr, allow| {
+            check_executed_tests_counts(id, stdout, stderr, allow).map(|(s, _)| s)
+        };
+        let zero = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let one = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let filtered =
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out\n";
+        let nextest_zero = "     Summary [   0.001s] 0 tests run: 0 passed, 0 skipped\n";
+        let nextest_one = "     Summary [   0.012s] 1 test run: 1 passed, 0 skipped\n";
+
+        for id in ["nextest.safety-core", "diagnostics.smoke.test"] {
+            assert_eq!(
+                check_executed_tests(id, zero, "", false).unwrap_err().code,
+                "ZERO_TESTS_EXECUTED"
+            );
+            assert_eq!(
+                check_executed_tests(id, "", nextest_zero, false)
+                    .unwrap_err()
+                    .code,
+                "ZERO_TESTS_EXECUTED"
+            );
+            assert_eq!(
+                check_executed_tests(id, "", "", false).unwrap_err().code,
+                "ZERO_TESTS_EXECUTED"
+            );
+            assert_eq!(
+                check_executed_tests(id, one, "", false).unwrap(),
+                "1 passed"
+            );
+            assert_eq!(
+                check_executed_tests(id, "", nextest_one, false).unwrap(),
+                "1 passed"
+            );
+        }
+        assert_eq!(
+            check_executed_tests("nextest.qm", filtered, "", true).unwrap(),
+            "0 passed (5 filtered)"
+        );
+        assert_eq!(
+            check_executed_tests("nextest.qm", zero, "", true)
+                .unwrap_err()
+                .code,
+            "ZERO_TESTS_EXECUTED"
+        );
+        assert_eq!(
+            check_executed_tests(
+                "nextest.safety-core",
+                "",
+                "     Summary [   0.012s] 2 tests run: 0 passed, 2 skipped\n",
+                false
+            )
+            .unwrap_err()
+            .code,
+            "ZERO_TESTS_EXECUTED"
+        );
+    }
+
+    #[test]
+    fn miri_and_sanitizers_require_executed_tests_and_reject_ignored_tests() {
+        let ok = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\
+            test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let ign = "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n";
+        let empty = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let filtered =
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out\n";
+        for (id, tool) in [
+            ("miri-tb.qm", "Miri"),
+            ("asan.qm", "asan"),
+            ("tsan.qm", "tsan"),
+        ] {
+            let check = |output, allow| check_libtest_summary(id, tool, output, allow);
+            assert_eq!(check(ok, false).unwrap(), "4 passed");
+            let err = check(ign, true).unwrap_err();
+            let prefix = tool.to_ascii_uppercase();
+            assert_eq!(err.code, format!("{prefix}_TESTS_IGNORED"));
+            assert!(err.message.contains("1 test(s) ignored"));
+            for output in [empty, filtered, ""] {
+                assert_eq!(
+                    check(output, false).unwrap_err().code,
+                    format!("{prefix}_NO_TESTS_EXECUTED")
+                );
+            }
+            assert!(check(empty, true).is_err());
+            if tool != "Miri" {
+                assert_eq!(check(filtered, true).unwrap(), "0 passed (12 filtered)");
+            }
+        }
+    }
+
+    #[test]
+    fn kani_requires_a_positive_complete_harness_summary() {
+        let check =
+            |out: &str, err: &str| check_kani_summary("kani-valid.safety-bindings", out, err);
+        let one = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.";
+        assert_eq!(check("", one).unwrap(), "1 harness");
+        assert_eq!(check(&format!("{one}\n{one}"), "").unwrap(), "2 harnesses");
+        for output in [
+            "No proof harnesses (functions with #[kani::proof]) were found to verify.",
+            "Complete - 0 successfully verified harnesses, 0 failures, 0 total.",
+            "",
+        ] {
+            assert_eq!(
+                check(output, "").unwrap_err().code,
+                "KANI_NO_HARNESSES_VERIFIED"
+            );
+        }
+        let failed = "Complete - 2 successfully verified harnesses, 1 failures, 3 total.";
+        assert_eq!(check(failed, "").unwrap_err().code, "KANI_FAILED");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn kani_symlink_resolves_sibling_tools_and_toolchain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bin = root.join("kani-0.69.0/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(root.join("up/bin")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let driver = bin.join("kani-driver");
+        fs::write(&driver, "").unwrap();
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(bin.join("goto-cc"), "").unwrap();
+        wr(root, "kani-0.69.0/rust-toolchain-version", "pinned");
+        std::os::unix::fs::symlink(bin.join("kani-driver"), root.join("up/bin/kani-driver"))
+            .unwrap();
+        let driver =
+            resolve_kani_driver_with(|key| (key == "XDG_DATA_HOME").then(|| root.into()), None)
+                .unwrap();
+        let tools = driver.parent().unwrap();
+        assert!(tools.join("goto-cc").is_file());
+        assert_eq!(
+            fs::read_to_string(tools.parent().unwrap().join("rust-toolchain-version")).unwrap(),
+            "pinned"
+        );
+    }
+
+    #[test]
+    fn kani_and_miri_include_non_default_members_unless_filtered() {
+        assert_eq!(workspace_flag(&[]), Some("--workspace"));
+        assert_eq!(
+            workspace_flag(&["--".into(), "-p".into()]),
+            Some("--workspace")
+        );
+        for arg in ["-p", "-pone", "--package", "--package=one", "--workspace"] {
+            assert_eq!(workspace_flag(&[arg.into()]), None);
+        }
     }
 
     #[test]
@@ -3586,20 +4437,41 @@ mod tests {
         wr(
             kani_dir.path(),
             "src/lib.rs",
-            "//! let _ = \"#[kani::proof]\";\nconst S: &str = \"#[cfg(kani)]\";\npub fn ok() {}\n",
+            "//! let _ = \"#[kani::proof]\";\nconst S: &str = \"#[kani::proof]\";\npub fn ok() {}\n",
         );
-        wr(
-            kani_dir.path(),
-            "tests/only_test.rs",
-            "#[kani::proof]\nfn ignored_in_tests() {}\n",
-        );
-        assert!(!workspace_has_kani(kani_dir.path()));
+        assert!(!workspace_has_kani(&ws(
+            "safety-core",
+            kani_dir.path().into()
+        )));
+        assert!(workspace_has_kani(&ws(
+            "safety-bindings",
+            kani_dir.path().into()
+        )));
         wr(
             kani_dir.path(),
             "src/proofs.rs",
             "#[cfg(kani)]\n#[kani::proof]\nfn real_harness() {}\n",
         );
-        assert!(workspace_has_kani(kani_dir.path()));
+        assert!(workspace_has_kani(&ws(
+            "safety-core",
+            kani_dir.path().into()
+        )));
+    }
+
+    #[test]
+    fn integration_proofs_are_scheduled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("up-tck");
+        wr(
+            &repo,
+            "proofs/integration/lakefile.toml",
+            "name = \"integration\"",
+        );
+        assert!(
+            plan_stages(&empty_args(), &repo, &[])
+                .unwrap()
+                .contains(&"proofs")
+        );
     }
 
     #[test]
@@ -3640,6 +4512,7 @@ mod tests {
             fast: false,
             explicit: false,
             multi_ws: false,
+            multi_diag: false,
             elf_targets: None,
             elf_targets_from_cli: false,
             extra: &[],
@@ -3668,6 +4541,7 @@ mod tests {
                 fast: false,
                 explicit: true,
                 multi_ws: false,
+                multi_diag: false,
                 elf_targets: None,
                 elf_targets_from_cli: false,
                 extra: &[],
@@ -3728,6 +4602,7 @@ mod tests {
             fast: false,
             explicit: false,
             multi_ws: false,
+            multi_diag: false,
             elf_targets: None,
             elf_targets_from_cli: false,
             extra: &[],
@@ -3759,6 +4634,7 @@ mod tests {
                 fast: false,
                 explicit: true,
                 multi_ws: false,
+                multi_diag: false,
                 elf_targets: None,
                 elf_targets_from_cli: false,
                 extra: &[],
@@ -3790,6 +4666,7 @@ mod tests {
             fast: false,
             explicit: true,
             multi_ws: false,
+            multi_diag: false,
             elf_targets: None,
             elf_targets_from_cli: false,
             extra: &[],
@@ -3812,6 +4689,7 @@ mod tests {
             fast: false,
             explicit: true,
             multi_ws: false,
+            multi_diag: false,
             elf_targets: None,
             elf_targets_from_cli: false,
             extra: &crate_extra,
@@ -3918,5 +4796,412 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn kani_discovery_triggers_on_safety_bindings_cfg_kani_and_explicit_harness() {
+        let bindings = tempfile::tempdir().unwrap();
+        wr(
+            bindings.path(),
+            "safety-bindings/Cargo.toml",
+            "[workspace]\n",
+        );
+        wr(
+            bindings.path(),
+            "safety-bindings/src/lib.rs",
+            "pub fn no_inline_kani() {}\n",
+        );
+        let bwss = discover_workspaces(bindings.path());
+        assert!(workspace_has_kani(&bwss[0]));
+
+        let grouped = tempfile::tempdir().unwrap();
+        wr(
+            grouped.path(),
+            "src/lib.rs",
+            "#[cfg(kani)]\nmod harnesses {\n    use kani::{any, proof};\n    #[proof]\n    fn inc() { let _: u8 = any(); }\n}\n",
+        );
+        assert!(workspace_has_kani(&ws(
+            "safety-core",
+            grouped.path().into()
+        )));
+
+        let cfg_attr = tempfile::tempdir().unwrap();
+        wr(
+            cfg_attr.path(),
+            "src/lib.rs",
+            "#[cfg_attr(kani, proof)]\nfn inc() {}\n",
+        );
+        assert!(workspace_has_kani(&ws(
+            "safety-core",
+            cfg_attr.path().into()
+        )));
+
+        let clean = tempfile::tempdir().unwrap();
+        wr(clean.path(), "safety-core/Cargo.toml", "[workspace]\n");
+        wr(clean.path(), "safety-core/src/lib.rs", "pub fn ok() {}\n");
+        let wss = discover_workspaces(clean.path());
+        assert!(!workspace_has_kani(&wss[0]));
+
+        let ctx = Ctx::new(clean.path().to_path_buf(), false);
+        let no_extra: Vec<String> = vec![];
+        let skip_runner = Runner {
+            repo: clean.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: true,
+            multi_ws: false,
+            multi_diag: false,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &no_extra,
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let mut skip_out = StageOut::default();
+        let skip_jobs = skip_runner
+            .expand_jobs(&wss, &[], &["kani"], 1, &mut skip_out)
+            .unwrap();
+        assert!(skip_jobs.is_empty());
+        assert_eq!(skip_out.checks[0].status, "SKIP");
+
+        for extra in [
+            vec!["--harness".into(), "harnesses::inc".into()],
+            vec!["--harness=harnesses::inc".into()],
+        ] {
+            let runner = Runner {
+                repo: clean.path(),
+                ctx: &ctx,
+                fast: false,
+                explicit: true,
+                multi_ws: false,
+                multi_diag: false,
+                elf_targets: None,
+                elf_targets_from_cli: false,
+                extra: &extra,
+                single: true,
+                cli_jobs: Some(1),
+                nightly_vv: OnceLock::new(),
+                miri_sysroot: OnceLock::new(),
+            };
+            let mut out = StageOut::default();
+            let jobs = runner
+                .expand_jobs(&wss, &[], &["kani"], 1, &mut out)
+                .unwrap();
+            assert_eq!(jobs.len(), 2);
+            assert!(out.checks.is_empty());
+        }
+    }
+
+    #[test]
+    fn multi_workspace_sanitizer_aggregate_requires_positive_executions() {
+        let one_pass =
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let one_filtered =
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n";
+        let one_ignored =
+            "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n";
+
+        let run_pair = |kind: SanitizerKind, ws1_out: &str, ws2_out: &str| {
+            let mut acc = StageOut::default();
+            for (label, stdout) in [("safety-core", ws1_out), ("qm", ws2_out)] {
+                let mut part = StageOut::default();
+                let name = kind.name();
+                let id = format!("{name}.{label}");
+                let entry = part.san_stats.entry(kind).or_default();
+                entry.runs += 1;
+                match check_libtest_summary_counts(&id, name, stdout, true) {
+                    Ok((detail, passed)) => {
+                        entry.passed += passed;
+                        part.checks.push(CheckResult::pass(id, 1, detail));
+                    }
+                    Err(failure) => {
+                        entry.failed = true;
+                        part.checks.push(CheckResult::fail(id, 1, &failure.message));
+                        part.failures.push(failure);
+                    }
+                }
+                merge_stage_out(&mut acc, part);
+            }
+            finalize_sanitizer_totals(&mut acc);
+            acc
+        };
+
+        for kind in [SanitizerKind::Asan, SanitizerKind::Tsan] {
+            let prefix = kind.name().to_ascii_uppercase();
+
+            // (a) 2-workspace single match: 1 passed + 0 passed (1 filtered) -> PASS.
+            let matched = run_pair(kind, one_pass, one_filtered);
+            assert!(matched.failures.is_empty());
+            assert_eq!(matched.checks.len(), 2);
+            assert!(matched.checks.iter().all(|c| c.status == "PASS"));
+
+            // (b) 2-workspace all-miss: 0 passed (1 filtered) in both -> FAIL (<SAN>_NO_TESTS_EXECUTED).
+            let missed = run_pair(kind, one_filtered, one_filtered);
+            assert_eq!(missed.failures.len(), 1);
+            assert_eq!(
+                missed.failures[0].code,
+                format!("{prefix}_NO_TESTS_EXECUTED")
+            );
+            let agg_chk = missed
+                .checks
+                .iter()
+                .find(|c| c.id == kind.name())
+                .expect("expected aggregate sanitizer failure check");
+            assert_eq!(agg_chk.status, "FAIL");
+
+            // (c) ignored > 0 -> FAIL (<SAN>_TESTS_IGNORED) without duplicate NO_TESTS_EXECUTED.
+            let ignored = run_pair(kind, one_ignored, one_filtered);
+            assert_eq!(ignored.failures.len(), 1);
+            assert_eq!(ignored.failures[0].code, format!("{prefix}_TESTS_IGNORED"));
+        }
+    }
+
+    #[test]
+    fn parse_lean_extra_rejects_duplicate_root_flags() {
+        for args in [
+            vec!["--root".into(), "A".into(), "--root".into(), "B".into()],
+            vec!["--root=A".into(), "--root".into(), "B".into()],
+            vec!["--root".into(), "A".into(), "--root=B".into()],
+            vec!["--root=A".into(), "--root=B".into()],
+        ] {
+            let err = parse_lean_extra(&args).unwrap_err();
+            assert_eq!(err.exit_code, 2, "{args:?}");
+            assert_eq!(err.failure.code, "INVALID_STAGE_ARG", "{args:?}");
+        }
+        let ok = parse_lean_extra(&["--root=A".into(), "--fail-fast".into()]).unwrap();
+        assert_eq!(ok.0.as_deref(), Some("A"));
+        assert_eq!(ok.1, vec!["--fail-fast"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stage_wide_test_totals_gate_nextest_and_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(tmp.path().to_path_buf(), false);
+        let filter = vec!["only_one".to_string()];
+        let mk_runner = |multi_ws, multi_diag| Runner {
+            repo: tmp.path(),
+            ctx: &ctx,
+            fast: false,
+            explicit: true,
+            multi_ws,
+            multi_diag,
+            elf_targets: None,
+            elf_targets_from_cli: false,
+            extra: &filter,
+            single: true,
+            cli_jobs: Some(1),
+            nightly_vv: OnceLock::new(),
+            miri_sysroot: OnceLock::new(),
+        };
+        let run_checks = |runner: &Runner<'_>, runs: &[(&str, &str, &str, &str)]| {
+            let mut acc = StageOut::default();
+            for &(id, code, out_s, err_s) in runs {
+                let mut part = StageOut::default();
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "printf '%s' \"$1\"; printf '%s' \"$2\" >&2", "--"])
+                    .args([out_s, err_s]);
+                runner.exec(&mut part, id, code, &mut cmd);
+                merge_stage_out(&mut acc, part);
+            }
+            finalize_test_totals(&mut acc);
+            acc
+        };
+
+        let nxt_one = "     Summary [   0.012s] 1 test run: 1 passed, 0 skipped\n";
+        let nxt_zero = "     Summary [   0.001s] 0 tests run: 0 passed, 5 skipped\n";
+        let nxt_empty = "     Summary [   0.001s] 0 tests run: 0 passed, 0 skipped\n";
+        let lib_one =
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let lib_filt =
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out\n";
+
+        // (a) Dual-workspace filter matching 1 workspace (nextest + cargo test fallback) -> PASS.
+        let dual_ws = mk_runner(true, false);
+        for (a_out, a_err, b_out, b_err) in
+            [("", nxt_one, "", nxt_zero), (lib_one, "", lib_filt, "")]
+        {
+            let res = run_checks(
+                &dual_ws,
+                &[
+                    ("nextest.safety-core", "NEXTEST_FAILED", a_out, a_err),
+                    ("nextest.qm", "NEXTEST_FAILED", b_out, b_err),
+                ],
+            );
+            assert!(res.failures.is_empty(), "{:?}", res.failures);
+            assert_eq!(res.checks.len(), 2);
+            assert!(res.checks.iter().all(|c| c.status == "PASS"));
+        }
+
+        // (b) Dual-workspace filter matching 0 workspaces (nextest + cargo test) -> FAIL.
+        for (a_out, a_err, b_out, b_err) in [
+            ("", nxt_zero, "", nxt_zero),
+            ("", nxt_empty, "", nxt_empty),
+            (lib_filt, "", lib_filt, ""),
+        ] {
+            let res = run_checks(
+                &dual_ws,
+                &[
+                    ("nextest.safety-core", "NEXTEST_FAILED", a_out, a_err),
+                    ("nextest.qm", "NEXTEST_FAILED", b_out, b_err),
+                ],
+            );
+            assert_eq!(res.failures.len(), 1);
+            assert_eq!(res.failures[0].code, "ZERO_TESTS_EXECUTED");
+            assert!(
+                res.checks
+                    .iter()
+                    .any(|c| c.id == "nextest" && c.status == "FAIL")
+            );
+        }
+
+        // Real failure in one workspace suppresses duplicate aggregate ZERO_TESTS_EXECUTED.
+        let mut fail_acc = StageOut::default();
+        let mut bad_cmd = Command::new("/bin/sh");
+        bad_cmd.args(["-c", "echo 'test boom FAILED' >&2; exit 1"]);
+        dual_ws.exec(
+            &mut fail_acc,
+            "nextest.safety-core",
+            "NEXTEST_FAILED",
+            &mut bad_cmd,
+        );
+        let mut filt_part = StageOut::default();
+        let mut filt_cmd = Command::new("/bin/sh");
+        filt_cmd.args(["-c", "printf '%s' \"$1\" >&2", "--", nxt_zero]);
+        dual_ws.exec(
+            &mut filt_part,
+            "nextest.qm",
+            "NEXTEST_FAILED",
+            &mut filt_cmd,
+        );
+        merge_stage_out(&mut fail_acc, filt_part);
+        finalize_test_totals(&mut fail_acc);
+        assert_eq!(fail_acc.failures.len(), 1);
+        assert_eq!(fail_acc.failures[0].code, "NEXTEST_FAILED");
+
+        // (c) 1-lane dual-workspace diagnostics filter miss -> FAIL immediately (not allowed).
+        let diag_one_lane = run_checks(
+            &dual_ws,
+            &[("diagnostics.smoke.test", "DIAGNOSTICS_FAILED", lib_filt, "")],
+        );
+        assert_eq!(diag_one_lane.failures.len(), 1);
+        assert_eq!(diag_one_lane.failures[0].code, "ZERO_TESTS_EXECUTED");
+        assert_eq!(diag_one_lane.checks.len(), 1);
+        assert_eq!(diag_one_lane.checks[0].id, "diagnostics.smoke.test");
+        assert_eq!(diag_one_lane.checks[0].status, "FAIL");
+
+        // (d) 2-lane qm-only diagnostics filter matching 1 lane -> PASS; matching 0 -> FAIL.
+        let qm_two_lanes = mk_runner(false, true);
+        let diag_hit = run_checks(
+            &qm_two_lanes,
+            &[
+                ("diagnostics.lane_a.test", "DIAGNOSTICS_FAILED", lib_one, ""),
+                (
+                    "diagnostics.lane_b.test",
+                    "DIAGNOSTICS_FAILED",
+                    lib_filt,
+                    "",
+                ),
+            ],
+        );
+        assert!(diag_hit.failures.is_empty(), "{:?}", diag_hit.failures);
+        assert!(diag_hit.checks.iter().all(|c| c.status == "PASS"));
+
+        let diag_miss = run_checks(
+            &qm_two_lanes,
+            &[
+                (
+                    "diagnostics.lane_a.test",
+                    "DIAGNOSTICS_FAILED",
+                    lib_filt,
+                    "",
+                ),
+                (
+                    "diagnostics.lane_b.test",
+                    "DIAGNOSTICS_FAILED",
+                    lib_filt,
+                    "",
+                ),
+            ],
+        );
+        assert_eq!(diag_miss.failures.len(), 1);
+        assert_eq!(diag_miss.failures[0].code, "ZERO_TESTS_EXECUTED");
+        assert!(
+            diag_miss
+                .checks
+                .iter()
+                .any(|c| c.id == "diagnostics" && c.status == "FAIL")
+        );
+    }
+
+    #[test]
+    fn captured_test_runners_force_no_color_over_parent_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let cc = cargo_cmd(dir, TC_HOST, None, 1, false, &["test"]);
+        let ce: BTreeMap<_, _> = cc.get_envs().collect();
+        assert_eq!(env_str(&ce, "CARGO_TERM_COLOR"), Some("never"));
+        assert_eq!(env_str(&ce, "NO_COLOR"), Some("1"));
+
+        let san = build_sanitizer_command(
+            &ws("qm", dir.to_path_buf()),
+            SanitizerKind::Asan,
+            "x86_64-unknown-linux-gnu",
+            dir,
+            dir,
+            1,
+            &[],
+        );
+        let se: BTreeMap<_, _> = san.get_envs().collect();
+        assert_eq!(env_str(&se, "CARGO_TERM_COLOR"), Some("never"));
+        assert_eq!(env_str(&se, "NO_COLOR"), Some("1"));
+
+        #[cfg(unix)]
+        {
+            wr(
+                dir,
+                "Cargo.toml",
+                "[package]\nname = \"color_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            wr(
+                dir,
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"color_probe\"\nversion = \"0.1.0\"\n",
+            );
+            wr(dir, "src/lib.rs", "#[test]\nfn color_safe() {}\n");
+            let td = dir.join("target");
+            let ctx = Ctx::new(dir.to_path_buf(), false);
+            let runner = Runner {
+                repo: dir,
+                ctx: &ctx,
+                fast: false,
+                explicit: true,
+                multi_ws: false,
+                multi_diag: false,
+                elf_targets: None,
+                elf_targets_from_cli: false,
+                extra: &[],
+                single: true,
+                cli_jobs: Some(1),
+                nightly_vv: OnceLock::new(),
+                miri_sysroot: OnceLock::new(),
+            };
+            let mut cargo_test = cargo_cmd(dir, TC_HOST, Some(&td), 1, false, &["test"]);
+            cargo_test.args(CARGO_BASE);
+            let mut out = StageOut::default();
+            assert!(runner.exec(&mut out, "nextest.root", "NEXTEST_FAILED", &mut cargo_test));
+            assert_eq!(out.checks[0].detail, "1 passed");
+
+            if let Some(bin) = find_tool("cargo-nextest") {
+                let mut nxt = cargo_cmd(dir, TC_HOST, Some(&td), 1, false, &["nextest", "run"]);
+                nxt.args(CARGO_BASE);
+                prepend_path(&mut nxt, bin.parent());
+                let mut nxt_out = StageOut::default();
+                assert!(runner.exec(&mut nxt_out, "nextest.root", "NEXTEST_FAILED", &mut nxt));
+                assert_eq!(nxt_out.checks[0].detail, "1 passed");
+            }
+        }
     }
 }

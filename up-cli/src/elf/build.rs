@@ -325,42 +325,102 @@ fn read_pkg_name(manifest: &Path) -> Result<String, CliError> {
         .ok_or_else(|| CliError::config("MISSING_PACKAGE_SECTION", m).at(&loc))
 }
 
-fn resolve_crate(repo: &Path, override_dir: Option<&Path>) -> Result<(PathBuf, String), CliError> {
+// In a mixed repository, the unprefixed shared hooks belong to safety-core.
+fn shared_hooks(repo: &Path, binding: bool, kind: &str) -> impl Iterator<Item = PathBuf> {
+    let hooks = repo.join("verification/elf");
+    let specific = binding.then(|| hooks.join(format!("binding_{kind}.rs")));
+    let generic =
+        (!binding || !repo.join("safety-core").is_dir()).then(|| hooks.join(format!("{kind}.rs")));
+    specific.into_iter().chain(generic)
+}
+
+fn workspace_members(repo: &Path, ws: &str) -> Vec<PathBuf> {
+    let root = repo.join(ws);
+    let mut members: Vec<_> = fs::read_dir(root.join("crates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| dir.join("Cargo.toml").is_file())
+        .collect();
+    members.sort_by_key(|dir| (!dir.ends_with("up-core"), dir.clone()));
+    if read_pkg_name(&root.join("Cargo.toml")).is_ok() {
+        members.push(root);
+    }
+    members
+}
+
+fn primary_ws_member(repo: &Path, ws: &str) -> Option<PathBuf> {
+    workspace_members(repo, ws)
+        .into_iter()
+        .next()
+        .map(|dir| canonical_or(&dir))
+}
+
+fn allows_shared_hooks(canon: &Path, crate_dir: &Path) -> bool {
+    let dir = canonical_or(crate_dir);
+    if dir.starts_with(canon.join("safety-core")) {
+        return primary_ws_member(canon, "safety-core").as_deref() == Some(dir.as_path());
+    }
+    if dir.starts_with(canon.join("safety-bindings")) {
+        return primary_ws_member(canon, "safety-bindings").as_deref() == Some(dir.as_path());
+    }
+    !canon.join("safety-core").is_dir() && !canon.join("safety-bindings").is_dir()
+}
+
+fn subject_dirs(
+    repo: &Path,
+    override_dir: Option<&Path>,
+) -> Result<(Vec<PathBuf>, Vec<String>), CliError> {
     let hint = "up elf audit --crate-dir safety-core/crates/<crate>";
-    let canon = |p: PathBuf| fs::canonicalize(&p).unwrap_or(p);
     if let Some(d) = override_dir {
-        let c = if d.is_absolute() || d.join("Cargo.toml").is_file() {
-            d.into()
-        } else {
+        let dir = if repo.join(d).join("Cargo.toml").is_file() {
             repo.join(d)
+        } else {
+            d.into()
         };
-        let m = c.join("Cargo.toml");
-        if m.is_file() {
-            return Ok((canon(c), read_pkg_name(&m)?));
+        if dir.join("Cargo.toml").is_file() {
+            return Ok((vec![canonical_or(&dir)], Vec::new()));
         }
-        let msg = format!("`{}` lacks Cargo.toml", c.display());
+        let msg = format!("{} lacks Cargo.toml", dir.display());
         return Err(CliError::config("CRATE_DIR_NOT_FOUND", msg).with_next(hint));
     }
-    let mut cands = vec![repo.join("safety-core/crates/up-core")];
+
+    let mut dirs = Vec::new();
+    let mut skipped = Vec::new();
     for ws in ["safety-core", "safety-bindings"] {
-        if let Ok(rd) = fs::read_dir(repo.join(ws).join("crates")) {
-            let start = cands.len();
-            cands.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
-            cands[start..].sort();
+        let members = workspace_members(repo, ws);
+        // A shared probe belongs to the primary crate only. Other crates opt in locally.
+        let local = |dir: &PathBuf| {
+            dir.join("verification/elf/probe.rs").is_file() || dir.join("elf_probe.rs").is_file()
+        };
+        let shared = shared_hooks(repo, ws == "safety-bindings", "probe").any(|p| p.is_file())
+            || (dirs.is_empty() && !members.iter().any(local));
+        for (i, dir) in members.into_iter().enumerate() {
+            if (i == 0 && shared) || local(&dir) {
+                dirs.push(dir);
+            } else {
+                let name = read_pkg_name(&dir.join("Cargo.toml")).unwrap_or_else(|_| {
+                    dir.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                skipped.push(name);
+            }
         }
-        cands.push(repo.join(ws));
     }
-    cands.push(repo.to_path_buf());
-    for c in cands {
-        if let Ok(pkg) = read_pkg_name(&c.join("Cargo.toml")) {
-            return Ok((canon(c), pkg));
-        }
+    if dirs.is_empty() && read_pkg_name(&repo.join("Cargo.toml")).is_ok() {
+        dirs.push(repo.to_owned());
     }
-    let m = format!(
-        "no safety-core or safety-bindings crate in {}",
-        repo.display()
-    );
-    Err(CliError::config("NO_SAFETY_CRATE", m).with_next(hint))
+    if dirs.is_empty() {
+        let msg = format!(
+            "no safety-core or safety-bindings crate in {}",
+            repo.display()
+        );
+        return Err(CliError::config("NO_SAFETY_CRATE", msg).with_next(hint));
+    }
+    Ok((dirs, skipped))
 }
 
 fn toml_quote(s: &str) -> String {
@@ -568,35 +628,84 @@ pub fn extract_forwarded_deps(
     Ok(out)
 }
 
+pub fn discover_subjects(
+    repo: &Path,
+    override_dir: Option<&Path>,
+    want_smoke: bool,
+) -> Result<Vec<SubjectSpec>, CliError> {
+    discover_subjects_with_skips(repo, override_dir, want_smoke).map(|(subjects, _)| subjects)
+}
+
+pub(super) fn discover_subjects_with_skips(
+    repo: &Path,
+    override_dir: Option<&Path>,
+    want_smoke: bool,
+) -> Result<(Vec<SubjectSpec>, Vec<String>), CliError> {
+    let repo = canonical_or(repo);
+    let (dirs, skipped) = subject_dirs(&repo, override_dir)?;
+    let subjects = dirs
+        .into_iter()
+        .map(|dir| load_subject(&repo, dir, want_smoke))
+        .collect::<Result<_, _>>()?;
+    Ok((subjects, skipped))
+}
+
 pub fn discover_subject(
     repo: &Path,
     override_dir: Option<&Path>,
     want_smoke: bool,
 ) -> Result<SubjectSpec, CliError> {
-    let canon = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
-    let (crate_dir, package_name) = resolve_crate(&canon, override_dir)?;
+    let canon = canonical_or(repo);
+    let (mut dirs, _) = subject_dirs(&canon, override_dir)?;
+    load_subject(&canon, dirs.remove(0), want_smoke)
+}
+
+fn load_subject(
+    canon: &Path,
+    crate_dir: PathBuf,
+    want_smoke: bool,
+) -> Result<SubjectSpec, CliError> {
+    let package_name = read_pkg_name(&crate_dir.join("Cargo.toml"))?;
     let forwarded_deps = extract_forwarded_deps(&crate_dir, &package_name)?;
-    let hook = |k: &str, entries: &[&str]| -> Result<(String, String, PathBuf), CliError> {
-        let rel = format!("verification/elf/{k}.rs");
-        let ps = [
-            canon.join(&rel),
-            crate_dir.join(&rel),
+    let binding = crate_dir.starts_with(canon.join("safety-bindings"));
+    let hook = |k: &str,
+                entries: &[&str],
+                allow_shared: bool|
+     -> Result<(String, String, PathBuf), CliError> {
+        let local = [
+            crate_dir.join(format!("verification/elf/{k}.rs")),
             crate_dir.join(format!("elf_{k}.rs")),
         ];
-        if let Some(p) = ps.into_iter().find(|p| p.is_file()) {
+        let shared = || shared_hooks(canon, binding, k).filter(|_| allow_shared);
+        if let Some(p) = local.iter().cloned().chain(shared()).find(|p| p.is_file()) {
             let src = fs::read_to_string(&p)?;
             let f = detect_entry_fn(&src, entries, &p.display().to_string())?;
             return Ok((src, f, p));
         }
+        let expected = shared().next().unwrap_or_else(|| local[0].clone());
+        let rel = expected
+            .strip_prefix(canon)
+            .unwrap_or(&expected)
+            .display()
+            .to_string();
         let msg = format!("missing required bare-metal harness `{rel}` for `{package_name}`");
         let next = format!("create `{rel}` exporting `pub fn {}`", entries[0]);
         Err(CliError::config("ELF_HARNESS_MISSING", msg)
             .at(rel)
             .with_next(next))
     };
-    let (probe_src, probe_fn, probe_path) = hook("probe", &["up_audit_entry", "uvh_audit_entry"])?;
+    let allow_shared = allows_shared_hooks(canon, &crate_dir);
+    let (probe_src, probe_fn, probe_path) = hook(
+        "probe",
+        &["up_audit_entry", "uvh_audit_entry"],
+        allow_shared,
+    )?;
     let (smoke, smoke_path) = if want_smoke {
-        let (s_src, s_fn, s_path) = hook("smoke", &["up_smoke", "uvh_smoke"])?;
+        let (s_src, s_fn, s_path) = hook(
+            "smoke",
+            &["up_smoke", "uvh_smoke"],
+            allow_shared && !probe_path.starts_with(&crate_dir),
+        )?;
         (Some((s_src, s_fn)), Some(s_path))
     } else {
         (None, None)
@@ -608,7 +717,7 @@ pub fn discover_subject(
     lock_dirs.extend([
         canon.join("safety-core"),
         canon.join("safety-bindings"),
-        canon,
+        canon.to_owned(),
     ]);
     let lockfile = lock_dirs
         .into_iter()
@@ -890,7 +999,98 @@ mod tests {
     }
 
     #[test]
-    fn discover_subject_fails_closed_when_harness_missing_and_supports_safety_bindings() {
+    fn discovers_each_declared_subject_without_reusing_the_core_probe_for_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let hooks = repo.join("verification/elf");
+        let probe = "pub fn up_audit_entry() {}";
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(hooks.join("probe.rs"), probe).unwrap();
+        for name in ["safety-core/crates/up-core", "safety-bindings/crates/bind"] {
+            let dir = repo.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let pkg = dir.file_name().unwrap().to_str().unwrap();
+            fs::write(dir.join("Cargo.toml"), format!("[package]\nname='{pkg}'")).unwrap();
+        }
+        let (subjects, skipped) = discover_subjects_with_skips(repo, None, false).unwrap();
+        assert_eq!(subjects.len(), 1);
+        assert_eq!(subjects[0].package_name, "up-core");
+        assert_eq!(skipped, ["bind"]);
+        fs::write(hooks.join("binding_probe.rs"), probe).unwrap();
+        assert_eq!(discover_subjects(repo, None, false).unwrap().len(), 2);
+        let other = repo.join("safety-core/crates/another");
+        fs::create_dir_all(other.join("verification/elf")).unwrap();
+        fs::write(other.join("Cargo.toml"), "[package]\nname='helper'").unwrap();
+        let (_, skipped) = discover_subjects_with_skips(repo, None, false).unwrap();
+        assert_eq!(skipped, ["helper"]);
+        fs::write(other.join("verification/elf/probe.rs"), probe).unwrap();
+        let all = discover_subjects(repo, None, false).unwrap();
+        let names: Vec<_> = all.iter().map(|s| s.package_name.as_str()).collect();
+        assert_eq!(names, ["up-core", "helper", "bind"]);
+        fs::remove_file(hooks.join("probe.rs")).unwrap();
+        let (single, skipped) = discover_subjects_with_skips(repo, Some(&other), false).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(skipped.is_empty());
+        let (local, skipped) = discover_subjects_with_skips(repo, None, false).unwrap();
+        assert_eq!(skipped, ["up-core"]);
+        assert_eq!(local.len(), 2);
+        assert_eq!(local[0].package_name, "helper");
+        assert_eq!(local[1].package_name, "bind");
+    }
+
+    #[test]
+    fn mixed_bindings_cannot_use_core_probe_or_smoke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let dir = repo.join("safety-bindings/crates/bind");
+        let hooks = repo.join("verification/elf");
+        fs::create_dir(repo.join("safety-core")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = 'bind'").unwrap();
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(hooks.join("probe.rs"), "pub fn up_audit_entry() {}").unwrap();
+        fs::write(hooks.join("smoke.rs"), "pub fn up_smoke() {}").unwrap();
+
+        let err = discover_subject(repo, Some(&dir), false).unwrap_err();
+        assert_eq!(err.failure.code, "ELF_HARNESS_MISSING");
+        assert!(err.failure.message.contains("binding_probe.rs"));
+        fs::write(hooks.join("binding_probe.rs"), "pub fn up_audit_entry() {}").unwrap();
+        let err = discover_subjects(repo, None, true).unwrap_err();
+        assert_eq!(err.failure.code, "ELF_HARNESS_MISSING");
+        assert!(err.failure.message.contains("binding_smoke.rs"));
+        fs::write(hooks.join("binding_smoke.rs"), "pub fn up_smoke() {}").unwrap();
+        let subject = discover_subject(repo, None, true).unwrap();
+        assert_eq!(subject.probe_path, hooks.join("binding_probe.rs"));
+        assert_eq!(subject.smoke_path, Some(hooks.join("binding_smoke.rs")));
+    }
+
+    #[test]
+    fn local_probe_wins_and_requires_a_local_smoke_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let dir = repo.join("safety-core/crates/up-core");
+        let hooks = repo.join("verification/elf");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname='up-core'").unwrap();
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(hooks.join("probe.rs"), "pub fn up_audit_entry() {}").unwrap();
+        fs::write(hooks.join("smoke.rs"), "pub fn up_smoke() {}").unwrap();
+        fs::write(dir.join("elf_probe.rs"), "pub fn up_audit_entry() {}").unwrap();
+        let err = discover_subject(repo, None, true).unwrap_err();
+        assert_eq!(err.failure.code, "ELF_HARNESS_MISSING");
+        assert!(
+            err.failure
+                .message
+                .contains("up-core/verification/elf/smoke.rs")
+        );
+        fs::write(dir.join("elf_smoke.rs"), "pub fn up_smoke() {}").unwrap();
+        let subject = discover_subject(repo, None, true).unwrap();
+        assert_eq!(subject.probe_path, dir.join("elf_probe.rs"));
+        assert_eq!(subject.smoke_path, Some(dir.join("elf_smoke.rs")));
+    }
+
+    #[test]
+    fn standalone_bindings_can_use_shared_hooks_but_require_missing_hooks() {
         let tmp = tempfile::tempdir().unwrap();
         let crate_dir = tmp.path().join("safety-bindings/crates/up-bind");
         fs::create_dir_all(&crate_dir).unwrap();
@@ -921,6 +1121,10 @@ mod tests {
             (missing_smoke.exit_code, missing_smoke.failure.code.as_str()),
             (2, "ELF_HARNESS_MISSING")
         );
+        let smoke = tmp.path().join("verification/elf/smoke.rs");
+        fs::write(&smoke, "pub fn up_smoke() {}").unwrap();
+        let subject = discover_subject(tmp.path(), None, true).unwrap();
+        assert_eq!(subject.smoke_path, Some(smoke));
     }
 
     #[test]
@@ -1016,5 +1220,111 @@ mod tests {
             pub fn uvh_audit_entry() {}\n";
         let got = detect_entry_fn(src, &["up_audit_entry", "uvh_audit_entry"], "probe.rs").unwrap();
         assert_eq!(got, "uvh_audit_entry");
+    }
+
+    #[test]
+    fn explicit_crate_dir_enforces_primary_ownership_for_secondary_crates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let core_primary = repo.join("safety-core/crates/up-streamer-core");
+        let core_secondary = repo.join("safety-core/crates/up-streamer-static");
+        let bind_primary = repo.join("safety-bindings/crates/bind-a");
+        let bind_secondary = repo.join("safety-bindings/crates/bind-b");
+        for (dir, pkg) in [
+            (&core_primary, "up-streamer-core"),
+            (&core_secondary, "up-streamer-static"),
+            (&bind_primary, "bind-a"),
+            (&bind_secondary, "bind-b"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("Cargo.toml"), format!("[package]\nname='{pkg}'\n")).unwrap();
+        }
+        let hooks = repo.join("verification/elf");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(hooks.join("probe.rs"), "pub fn up_audit_entry() {}\n").unwrap();
+        fs::write(hooks.join("smoke.rs"), "pub fn up_smoke() {}\n").unwrap();
+        fs::write(
+            hooks.join("binding_probe.rs"),
+            "pub fn up_audit_entry() {}\n",
+        )
+        .unwrap();
+        fs::write(hooks.join("binding_smoke.rs"), "pub fn up_smoke() {}\n").unwrap();
+
+        // Primary members may still use repo-level shared hooks under explicit --crate-dir.
+        let p_core = discover_subject(
+            repo,
+            Some(Path::new("safety-core/crates/up-streamer-core")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(p_core.probe_path, canonical_or(&hooks.join("probe.rs")));
+        assert_eq!(
+            p_core.smoke_path,
+            Some(canonical_or(&hooks.join("smoke.rs")))
+        );
+
+        let p_bind =
+            discover_subject(repo, Some(Path::new("safety-bindings/crates/bind-a")), true).unwrap();
+        assert_eq!(
+            p_bind.probe_path,
+            canonical_or(&hooks.join("binding_probe.rs"))
+        );
+
+        // Secondary safety-core crate without local hooks MUST fail closed.
+        let err_core = discover_subject(
+            repo,
+            Some(Path::new("safety-core/crates/up-streamer-static")),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err_core.exit_code, 2);
+        assert_eq!(err_core.failure.code, "ELF_HARNESS_MISSING");
+        assert!(
+            err_core
+                .failure
+                .message
+                .contains("up-streamer-static/verification/elf/probe.rs")
+        );
+
+        // Secondary safety-bindings crate without local hooks MUST fail closed.
+        let err_bind = discover_subject(
+            repo,
+            Some(Path::new("safety-bindings/crates/bind-b")),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_bind.exit_code, 2);
+        assert_eq!(err_bind.failure.code, "ELF_HARNESS_MISSING");
+        assert!(
+            err_bind
+                .failure
+                .message
+                .contains("bind-b/verification/elf/probe.rs")
+        );
+
+        // Secondary safety-core crate with local probe + smoke hooks succeeds.
+        let local_hooks = core_secondary.join("verification/elf");
+        fs::create_dir_all(&local_hooks).unwrap();
+        fs::write(local_hooks.join("probe.rs"), "pub fn up_audit_entry() {}\n").unwrap();
+        let err_smoke = discover_subject(
+            repo,
+            Some(Path::new("safety-core/crates/up-streamer-static")),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err_smoke.failure.code, "ELF_HARNESS_MISSING");
+        fs::write(local_hooks.join("smoke.rs"), "pub fn up_smoke() {}\n").unwrap();
+        let sec = discover_subject(
+            repo,
+            Some(Path::new("safety-core/crates/up-streamer-static")),
+            true,
+        )
+        .unwrap();
+        assert_eq!(sec.package_name, "up-streamer-static");
+        assert_eq!(sec.probe_path, canonical_or(&local_hooks.join("probe.rs")));
+        assert_eq!(
+            sec.smoke_path,
+            Some(canonical_or(&local_hooks.join("smoke.rs")))
+        );
     }
 }

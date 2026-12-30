@@ -9,6 +9,7 @@ use crate::common::{
     resolve_lean_threads_with, resolve_slot_cap, run_cmd_capture, spawn_io_err,
     strip_rust_comments_and_strings, warm_target_dir,
 };
+use crate::registry::{Registry, WorkspaceProfile};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -43,7 +44,8 @@ pub(crate) const LEAN_ENV: [(&str, &str); 6] = [
     ("ELAN_AUTO_INSTALL", "0"),
     ("UV_USE_IO_URING", "0"),
 ];
-pub(crate) const LEAN_ENV_SCRUB: [&str; 5] = [
+pub(crate) const LEAN_ENV_SCRUB: [&str; 6] = [
+    "CI",
     "MIMALLOC_PURGE_DELAY",
     "LEAN_CC",
     "LEAN_AR",
@@ -78,19 +80,47 @@ static RO_STORE_REBUILD_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("re")
 });
 
-struct Plan {
-    repo: PathBuf,
+struct Extraction {
     crate_dir: PathBuf,
     crate_name: String,
     gen_dir: String,
-    root: String,
     namespace: String,
+}
+
+struct ProofTarget {
+    extraction: Option<Extraction>,
+    root: String,
+    non_neutral: bool,
+}
+
+struct Plan {
+    repo: PathBuf,
+    proofs_dir: PathBuf,
+    targets: Vec<ProofTarget>,
+    multi_crate: bool,
     spec_dir: Option<PathBuf>,
     ro_pkgs: bool,
-    non_neutral: bool,
     jobs: usize,
     cli_jobs: Option<usize>,
     lakefile: toml::Value,
+}
+
+impl Plan {
+    fn extractions(&self) -> impl Iterator<Item = &Extraction> {
+        self.targets
+            .iter()
+            .filter_map(|target| target.extraction.as_ref())
+    }
+
+    fn roots(&self) -> Vec<&str> {
+        let mut roots = Vec::new();
+        for target in &self.targets {
+            if !roots.contains(&target.root.as_str()) {
+                roots.push(target.root.as_str());
+            }
+        }
+        roots
+    }
 }
 
 struct Tools {
@@ -114,7 +144,7 @@ pub fn run(args: &ProofsArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     reject_extract_only_in_ci_with(args.extract_only, &os_env, "up proofs")?;
     reject_lake_only_in_ci_with(args.lake_only, &os_env, "up proofs")?;
     let (plan, spec_ext) = build_plan(args, ctx)?;
-    let tools = resolve_tools(args.no_nanoda, args.extract_only, args.lake_only)?;
+    let tools = resolve_tools(args, plan.extractions().next().is_some())?;
     let banner = should_emit_run_banner(ctx);
     run_with_tools(args, plan, spec_ext, &tools, started, banner)
 }
@@ -127,44 +157,62 @@ fn run_with_tools(
     started: Instant,
     banner: bool,
 ) -> Result<RunOutcome, CliError> {
-    let (proofs_dir, ws_root) = (plan.repo.join("proofs"), plan.repo.join("safety-core"));
-    check_lake_symlinks(&proofs_dir, "proofs/", "up proofs")?;
+    let proofs_dir = plan.proofs_dir.clone();
+    let ws_root = plan.repo.join("safety-core");
+    let prefix = format!(
+        "{}/",
+        proofs_dir
+            .strip_prefix(&plan.repo)
+            .unwrap_or(&proofs_dir)
+            .display()
+    );
+    check_lake_symlinks(&proofs_dir, &prefix, "up proofs")?;
+    let generated = plan
+        .extractions()
+        .map(|e| e.gen_dir.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let roots = plan.roots().join(" ");
+    let integration = plan.extractions().next().is_none();
     let (mut checks, mut errors) = (Vec::new(), Vec::new());
 
-    // 1. Preflight: toolchain pin, Cargo.lock, A03 parity, UPProtocol/ ban, cfg(charon), A02.
+    // 1. Preflight: toolchain pin, Cargo.lock, Cargo/Lake parity, UPProtocol/ ban, cfg(charon), spec pin.
     let t = Instant::now();
     let tc = fs::read_to_string(proofs_dir.join("lean-toolchain")).unwrap_or_default();
     if tc.trim() != PINNED_LEAN_TOOLCHAIN {
         let m = format!(
-            "proofs/lean-toolchain={:?}, want {PINNED_LEAN_TOOLCHAIN}",
+            "{prefix}lean-toolchain={:?}, want {PINNED_LEAN_TOOLCHAIN}",
             tc.trim()
         );
         errors.push(fail("LEAN_TOOLCHAIN_MISMATCH", m).with_next(format!(
-            "printf '%s\\n' '{PINNED_LEAN_TOOLCHAIN}' > proofs/lean-toolchain"
+            "printf '%s\\n' '{PINNED_LEAN_TOOLCHAIN}' > {prefix}lean-toolchain"
         )));
     }
-    if !ws_root.join("Cargo.lock").is_file() {
+    if !integration && !ws_root.join("Cargo.lock").is_file() {
         errors.push(
             fail("CARGO_LOCK_MISSING", "missing safety-core/Cargo.lock").with_next(LOCK_HINT),
         );
     }
-    check_a03(
-        &ws_root,
-        &proofs_dir,
-        &plan.crate_name,
-        &plan.lakefile,
-        &mut errors,
-    );
     check_local_upprotocol_shadow(&proofs_dir, &plan.lakefile, &mut errors);
-    let src_dir = plan.crate_dir.join("src");
-    for e in WalkDir::new(&src_dir).into_iter().flatten() {
-        if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "rs") {
-            let rel = e
-                .path()
-                .strip_prefix(&src_dir)
-                .unwrap_or(e.path())
-                .to_string_lossy();
-            check_cfg_charon_source(&rel, &fs::read_to_string(e.path())?, &mut errors);
+    for subject in plan.extractions() {
+        check_a03(
+            &ws_root,
+            &proofs_dir,
+            &subject.crate_name,
+            &plan.lakefile,
+            plan.multi_crate.then_some(subject.gen_dir.as_str()),
+            &mut errors,
+        );
+        let src_dir = subject.crate_dir.join("src");
+        for e in WalkDir::new(&src_dir).into_iter().flatten() {
+            if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "rs") {
+                let rel = e
+                    .path()
+                    .strip_prefix(&plan.repo)
+                    .unwrap_or(e.path())
+                    .to_string_lossy();
+                check_cfg_charon_source(&rel, &fs::read_to_string(e.path())?, &mut errors);
+            }
         }
     }
     let mut spec_rev = None;
@@ -184,7 +232,7 @@ fn run_with_tools(
     if args.extract_only {
         let t = Instant::now();
         let ee = run_extract(&plan, tools, tmp.path(), args, plan.jobs)?;
-        checks.push(stage_check("extract", t.elapsed(), &ee, &plan.gen_dir));
+        checks.push(stage_check("extract", t.elapsed(), &ee, &generated));
         checks.push(CheckResult::skip("lake", 0, "SKIP (--extract-only)"));
         checks.push(CheckResult::skip("kernel", 0, "SKIP (--extract-only)"));
         errors.extend(ee);
@@ -205,14 +253,20 @@ fn run_with_tools(
             proofs_dir.clone()
         };
 
-        if args.lake_only {
-            checks.push(CheckResult::skip("extract", 0, "SKIP (--lake-only)"));
+        let lake_ok = if args.lake_only || integration {
+            let why = if args.lake_only {
+                "SKIP (--lake-only)"
+            } else {
+                "Lean-only integration proofs"
+            };
+            checks.push(CheckResult::skip("extract", 0, why));
             let tl = Instant::now();
             let le = run_lake(&plan, tools, &lake_dir, &pkg_json, plan.jobs, banner)?;
             let lake_dur = tl.elapsed();
-            checks.push(stage_check("lake", lake_dur, &le, &plan.root));
+            checks.push(stage_check("lake", lake_dur, &le, &roots));
+            let ok = le.is_empty();
             errors.extend(le);
-            checks.push(CheckResult::skip("kernel", 0, "SKIP (--lake-only)"));
+            ok
         } else {
             // 3. Extract + Lake: serialize for --update or jobs<=1; partition budget when overlapping.
             let ((ee, extract_dur), (le, lake_dur)) = if args.update || plan.jobs <= 1 {
@@ -246,26 +300,41 @@ fn run_with_tools(
                 ((er?, extract_dur), (Some(lr?), lake_dur))
             };
             let lake_ok = le.as_ref().is_some_and(Vec::is_empty);
-            checks.push(stage_check("extract", extract_dur, &ee, &plan.gen_dir));
+            checks.push(stage_check("extract", extract_dur, &ee, &generated));
             checks.push(match &le {
-                Some(e) => stage_check("lake", lake_dur, e, &plan.root),
+                Some(e) => stage_check("lake", lake_dur, e, &roots),
                 None => CheckResult::skip("lake", 0, "SKIP"),
             });
             errors.extend(ee.into_iter().chain(le.into_iter().flatten()));
 
-            // 4. Thin up-lean-check proofs + zero-copy leanexport | nanoda_bin.
-            if lake_ok {
-                let (kc, ke) = run_kernel(&plan, tools, &lake_dir, &pkgs, tmp.path())?;
+            lake_ok
+        };
+        // Audit each generation prefix independently, even with a shared Lake build.
+        if args.lake_only {
+            checks.push(CheckResult::skip("kernel", 0, "SKIP (--lake-only)"));
+        } else if lake_ok {
+            for target in &plan.targets {
+                let (mut kc, mut ke) =
+                    run_kernel(&plan, target, tools, &lake_dir, &pkgs, tmp.path())?;
+                if plan.targets.len() > 1
+                    && let Some(subject) = &target.extraction
+                {
+                    for check in &mut kc {
+                        check.id = format!("{}/{}", check.id, subject.crate_name);
+                    }
+                    for error in &mut ke {
+                        error.message = format!("{}: {}", subject.crate_name, error.message);
+                    }
+                }
                 checks.extend(kc);
                 errors.extend(ke);
-            } else {
-                checks.push(CheckResult::skip("kernel", 0, "SKIP (lake failed)"));
             }
+        } else {
+            checks.push(CheckResult::skip("kernel", 0, "SKIP (lake failed)"));
         }
     }
     let mut out = RunOutcome::from_checks("proofs", &plan.repo, checks, errors, started.elapsed())
-        .with_meta("crate", json!(plan.crate_name))
-        .with_meta("root", json!(plan.root))
+        .with_meta("root", json!(roots))
         .with_meta("clean", json!(args.clean))
         .with_meta("extract_only", json!(args.extract_only))
         .with_meta("lake_only", json!(args.lake_only))
@@ -273,6 +342,12 @@ fn run_with_tools(
             "nanoda",
             json!(!args.no_nanoda && !args.extract_only && !args.lake_only),
         );
+    let names: Vec<_> = plan.extractions().map(|s| &s.crate_name).collect();
+    match names.as_slice() {
+        [] => out = out.with_meta("integration", json!(true)),
+        [name] => out = out.with_meta("crate", json!(name)),
+        _ => out = out.with_meta("crates", json!(names)),
+    }
     if let Some(sd) = &plan.spec_dir {
         out = out.with_meta("spec_dir", json!(sd.to_string_lossy()));
     }
@@ -282,9 +357,49 @@ fn run_with_tools(
     Ok(out)
 }
 
+pub(crate) fn project_dir(repo: &Path) -> PathBuf {
+    let dir = repo.join("proofs");
+    let integration = dir.join("integration");
+    if !repo.join("safety-core").exists() && !has_lakefile(&dir) && has_lakefile(&integration) {
+        integration
+    } else {
+        dir
+    }
+}
+
+pub(crate) fn has_lakefile(dir: &Path) -> bool {
+    dir.join("lakefile.toml").is_file() || dir.join("lakefile.lean").is_file()
+}
+
+#[derive(Default, Deserialize)]
+struct ProofSettings {
+    #[serde(alias = "name")]
+    crate_name: Option<String>,
+    gen_dir: Option<String>,
+    namespace: Option<String>,
+    root: Option<String>,
+    non_neutral: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ProofConfig {
+    #[serde(flatten)]
+    defaults: ProofSettings,
+    #[serde(default)]
+    crates: Vec<ProofSettings>,
+}
+
 fn build_plan(args: &ProofsArgs, ctx: &Ctx) -> Result<(Plan, bool), CliError> {
+    build_plan_with(args, ctx, &os_env)
+}
+
+fn build_plan_with(
+    args: &ProofsArgs,
+    ctx: &Ctx,
+    env_lookup: EnvFn<'_>,
+) -> Result<(Plan, bool), CliError> {
     let repo = ctx.canonical_repo();
-    let (ws_root, proofs_dir) = (repo.join("safety-core"), repo.join("proofs"));
+    let (ws_root, proofs_dir) = (repo.join("safety-core"), project_dir(&repo));
     if !proofs_dir.is_dir() {
         return Err(CliError::config(
             "PROOFS_DIR_MISSING",
@@ -292,13 +407,30 @@ fn build_plan(args: &ProofsArgs, ctx: &Ctx) -> Result<(Plan, bool), CliError> {
         )
         .with_next("up -C \"<repo>\" proofs"));
     }
-    let cfg: toml::Value =
+    if proofs_dir.join("lakefile.lean").symlink_metadata().is_ok() {
+        return Err(CliError::config(
+            "FORBIDDEN_LAKEFILE_LEAN",
+            format!(
+                "legacy `lakefile.lean` is forbidden in `{}`; use `lakefile.toml`",
+                proofs_dir.display()
+            ),
+        )
+        .with_next("migrate lakefile.lean to lakefile.toml and remove lakefile.lean"));
+    }
+    let lakefile_path = proofs_dir.join("lakefile.toml");
+    if !lakefile_path.is_file() {
+        return Err(CliError::config(
+            "LEAN_MISSING_LAKEFILE",
+            format!("missing `{}`", lakefile_path.display()),
+        )
+        .with_next("add proofs/lakefile.toml"));
+    }
+    let cfg: ProofConfig =
         toml::from_str(&fs::read_to_string(proofs_dir.join("proofs.toml")).unwrap_or_default())
             .map_err(|e| CliError::config("PROOFS_TOML", e.to_string()).with_next("up proofs"))?;
-    let ps = |k: &str| cfg.get(k).and_then(toml::Value::as_str).map(str::to_string);
     let lk: toml::Value =
-        toml::from_str(&fs::read_to_string(proofs_dir.join("lakefile.toml")).unwrap_or_default())
-            .unwrap_or(toml::Value::Boolean(false));
+        toml::from_str(&fs::read_to_string(&lakefile_path).unwrap_or_default())
+            .map_err(|e| CliError::config("LAKEFILE_TOML", e.to_string()).with_next("up proofs"))?;
     let spec_ext = args.spec.is_some()
         || lk
             .get("require")
@@ -309,7 +441,8 @@ fn build_plan(args: &ProofsArgs, ctx: &Ctx) -> Result<(Plan, bool), CliError> {
                 r.get("name")
                     .and_then(toml::Value::as_str)
                     .is_some_and(|n| n.trim_matches(['«', '»']) == "up-spec-lean4")
-            });
+            })
+        || proofs_dir.join(".lake/packages/up-spec-lean4").is_dir();
     let mut found: Vec<(PathBuf, String)> = fs::read_dir(ws_root.join("crates"))
         .into_iter()
         .flatten()
@@ -324,34 +457,202 @@ fn build_plan(args: &ProofsArgs, ctx: &Ctx) -> Result<(Plan, bool), CliError> {
         })
         .collect();
     found.sort_by(|a, b| a.1.cmp(&b.1));
-    let names: Vec<_> = found.iter().map(|(_, n)| n.clone()).collect();
-    let norm = |s: &str| s.replace('_', "-");
-    let want = args.crate_name.clone().or_else(|| ps("crate_name"));
-    let hit = match want.as_deref() {
-        Some(r) => found.into_iter().find(|(_, n)| norm(n) == norm(r)),
-        None if found.len() == 1 => found.into_iter().next(),
-        None => None,
+    let multi_crate = found.len() > 1;
+    let default_roots = lk
+        .get("defaultTargets")
+        .and_then(toml::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    // With multiple crates, each target needs its own Lean root module (checked below);
+    // a single Lake defaultTarget still applies when auditing a single crate via --crate-dir.
+    let default_root = default_roots
+        .first()
+        .and_then(toml::Value::as_str)
+        .filter(|_| !multi_crate || default_roots.len() == 1);
+    let repo_role = env_lookup("UP_REPO_ROLE")
+        .and_then(|v| v.into_string().ok())
+        .filter(|v| !v.trim().is_empty());
+    let mut targets = Vec::new();
+    if !ws_root.try_exists()?
+        && Registry::discover_with(None, &repo, env_lookup, exe_dir().as_deref())?
+            .resolve_repo(repo_role.as_deref(), &repo)
+            .is_some_and(|r| r.profile() == WorkspaceProfile::QmOnly)
+    {
+        if args.extract_only
+            || args.update
+            || args.crate_dir.is_some()
+            || args.crate_name.is_some()
+            || args.gen_dir.is_some()
+            || cfg.defaults.crate_name.is_some()
+            || !cfg.crates.is_empty()
+        {
+            return Err(CliError::usage(
+                "integration proofs have no Rust extraction target",
+                "up proofs --help",
+            ));
+        }
+        let root = match args.root.clone().or(cfg.defaults.root) {
+            Some(explicit) => explicit,
+            None if default_roots.len() > 1 => {
+                let listed: Vec<&str> = default_roots
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .collect();
+                return Err(CliError::config(
+                    "AMBIGUOUS_INTEGRATION_ROOT",
+                    format!(
+                        "lakefile.toml declares multiple defaultTargets ({}); declare a single aggregate defaultTargets root or pass --root <MODULE>",
+                        listed.join(", ")
+                    ),
+                )
+                .with_next("up proofs --root <MODULE>"));
+            }
+            None => default_roots
+                .first()
+                .and_then(toml::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    CliError::config(
+                        "PROOFS_ROOT_MISSING",
+                        "set a Lake default target or pass --root",
+                    )
+                })?,
+        };
+        targets.push(ProofTarget {
+            extraction: None,
+            root,
+            non_neutral: cfg.defaults.non_neutral.unwrap_or(false),
+        });
+    } else {
+        let selected = select_crates(&found, args, &cfg, &repo)?;
+        for (dir, name, settings) in selected {
+            let extraction = plan_extraction(&proofs_dir, dir, name, settings, args, multi_crate);
+            if targets
+                .iter()
+                .filter_map(|t| t.extraction.as_ref())
+                .any(|t| t.gen_dir == extraction.gen_dir)
+            {
+                return Err(CliError::config(
+                    "PROOFS_TOML",
+                    "each crate needs a distinct generated directory",
+                ));
+            }
+            let root = args
+                .root
+                .as_ref()
+                .or(settings.root.as_ref())
+                .or(cfg.defaults.root.as_ref())
+                .cloned()
+                .or_else(|| default_root.map(str::to_owned))
+                .unwrap_or_else(|| format!("{}AllProofs", extraction.gen_dir));
+            if targets.iter().any(|t| t.root == root) {
+                return Err(CliError::config(
+                    "PROOFS_TOML",
+                    format!(
+                        "each crate in [[crates]] requires a distinct Lean root module (shared root `{root}` is unsupported)"
+                    ),
+                )
+                .with_next("set a distinct `root` per [[crates]] entry in proofs/proofs.toml or pass --crate-dir"));
+            }
+            targets.push(ProofTarget {
+                root,
+                non_neutral: settings
+                    .non_neutral
+                    .or(cfg.defaults.non_neutral)
+                    .unwrap_or(name.contains("wire")),
+                extraction: Some(extraction),
+            });
+        }
+    }
+    let plan = Plan {
+        targets,
+        proofs_dir,
+        multi_crate,
+        spec_dir: None,
+        ro_pkgs: false,
+        jobs: resolve_jobs(args.jobs).max(1),
+        cli_jobs: args.jobs,
+        repo,
+        lakefile: lk,
     };
-    let (crate_dir, crate_name) = hit.ok_or_else(|| {
-        let ex = names.first().map_or("<crate>", String::as_str);
-        let m = if names.is_empty() {
+    Ok((plan, spec_ext))
+}
+
+fn select_crates<'a>(
+    found: &'a [(PathBuf, String)],
+    args: &ProofsArgs,
+    cfg: &'a ProofConfig,
+    repo: &Path,
+) -> Result<Vec<(&'a Path, &'a str, &'a ProofSettings)>, CliError> {
+    let norm = |s: &str| s.replace('_', "-");
+    let error = || {
+        let names = found.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>();
+        let msg = if names.is_empty() {
             "no crates under safety-core/crates/".into()
         } else {
-            format!("select safety crate (found: {})", names.join(", "))
+            format!(
+                "select a safety crate with --crate-dir or [[crates]] in proofs/proofs.toml (found: {})",
+                names.join(", ")
+            )
         };
-        CliError::config("CRATE_NOT_FOUND", m).with_next(format!("up proofs --crate-name {ex}"))
-    })?;
-    let camel: String = crate_name
+        CliError::config("CRATE_NOT_FOUND", msg).with_next("up proofs --help")
+    };
+    let mut configured = Vec::new();
+    for settings in &cfg.crates {
+        let want = settings
+            .crate_name
+            .as_deref()
+            .ok_or_else(|| CliError::config("PROOFS_TOML", "[[crates]] requires name"))?;
+        let (dir, name) = found
+            .iter()
+            .find(|(_, n)| norm(n) == norm(want))
+            .ok_or_else(error)?;
+        configured.push((dir.as_path(), name.as_str(), settings));
+    }
+    let selected = if let Some(d) = &args.crate_dir {
+        let path = canonical_or(&repo.join(d));
+        found.iter().find(|(dir, _)| dir == &path)
+    } else if let Some(want) = &args.crate_name {
+        found.iter().find(|(_, n)| norm(n) == norm(want))
+    } else if !configured.is_empty() {
+        return Ok(configured);
+    } else if let Some(want) = &cfg.defaults.crate_name {
+        found.iter().find(|(_, n)| norm(n) == norm(want))
+    } else if found.len() == 1 {
+        found.first()
+    } else {
+        None
+    };
+    let (dir, name) = selected.ok_or_else(error)?;
+    let settings = configured
+        .iter()
+        .find(|(d, _, _)| *d == dir)
+        .map_or(&cfg.defaults, |s| s.2);
+    Ok(vec![(dir, name, settings)])
+}
+
+fn plan_extraction(
+    proofs_dir: &Path,
+    dir: &Path,
+    name: &str,
+    settings: &ProofSettings,
+    args: &ProofsArgs,
+    multi_crate: bool,
+) -> Extraction {
+    let camel: String = name
         .split(['-', '_'])
         .filter_map(|s| {
-            let mut cs = s.chars();
-            cs.next()
-                .map(|c| once(c.to_ascii_uppercase()).chain(cs).collect::<String>())
+            let mut chars = s.chars();
+            chars.next().map(|c| {
+                once(c.to_ascii_uppercase())
+                    .chain(chars)
+                    .collect::<String>()
+            })
         })
         .collect();
-    let mut gen_dir = args.gen_dir.clone().or_else(|| ps("gen_dir"));
-    if gen_dir.is_none() && !proofs_dir.join(&camel).is_dir() {
-        let mut ds: Vec<_> = fs::read_dir(&proofs_dir)
+    let mut gen_dir = args.gen_dir.clone().or_else(|| settings.gen_dir.clone());
+    if !multi_crate && gen_dir.is_none() && !proofs_dir.join(&camel).is_dir() {
+        let mut ds: Vec<_> = fs::read_dir(proofs_dir)
             .into_iter()
             .flatten()
             .flatten()
@@ -362,39 +663,19 @@ fn build_plan(args: &ProofsArgs, ctx: &Ctx) -> Result<(Plan, bool), CliError> {
     }
     let gen_dir = gen_dir.unwrap_or(camel);
     let funs = fs::read_to_string(proofs_dir.join(&gen_dir).join("Funs.lean")).unwrap_or_default();
-    let ns = ps("namespace").or_else(|| {
+    let ns = settings.namespace.clone().or_else(|| {
         funs.lines()
             .find_map(|l| l.trim().strip_prefix("namespace "))?
             .split_whitespace()
             .next()
             .map(str::to_string)
     });
-    let def_tgt = lk
-        .get("defaultTargets")
-        .and_then(|a| a.as_array()?.first()?.as_str());
-    let root = args
-        .root
-        .clone()
-        .or_else(|| ps("root"))
-        .or_else(|| def_tgt.map(str::to_string));
-    let plan = Plan {
-        root: root.unwrap_or_else(|| format!("{gen_dir}AllProofs")),
+    Extraction {
+        crate_dir: dir.to_owned(),
+        crate_name: name.to_owned(),
         namespace: ns.unwrap_or_else(|| gen_dir.clone()),
-        spec_dir: None,
-        ro_pkgs: false,
-        jobs: resolve_jobs(args.jobs).max(1),
-        cli_jobs: args.jobs,
-        non_neutral: cfg
-            .get("non_neutral")
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(crate_name.contains("wire")),
-        repo,
-        crate_dir,
-        crate_name,
         gen_dir,
-        lakefile: lk,
-    };
-    Ok((plan, spec_ext))
+    }
 }
 
 pub(crate) fn resolve_pinned_lake_and_sysroot() -> Result<(PathBuf, Option<PathBuf>), CliError> {
@@ -416,13 +697,13 @@ pub(crate) fn resolve_pinned_lake_and_sysroot() -> Result<(PathBuf, Option<PathB
     Ok((lake, sysroot))
 }
 
-fn resolve_tools(no_nanoda: bool, extract_only: bool, lake_only: bool) -> Result<Tools, CliError> {
+fn resolve_tools(args: &ProofsArgs, extract: bool) -> Result<Tools, CliError> {
     let exe = exe_dir();
     let req = |n, lean| {
         resolve_tool_with(n, lean, &os_env, exe.as_deref())
             .ok_or_else(|| CliError::missing_tool(n, TIER2_HINT))
     };
-    if lake_only {
+    if args.lake_only {
         let (lake, sysroot) = resolve_pinned_lake_and_sysroot()?;
         let _ = req("lean", true)?;
         let aeneas =
@@ -436,9 +717,12 @@ fn resolve_tools(no_nanoda: bool, extract_only: bool, lake_only: bool) -> Result
             sysroot,
         });
     }
-    let charon = req("charon", false)?;
-    let aeneas = req("aeneas", false)?;
-    if extract_only {
+    let (charon, aeneas) = if extract {
+        (req("charon", false)?, req("aeneas", false)?)
+    } else {
+        (PathBuf::new(), PathBuf::new())
+    };
+    if args.extract_only {
         return Ok(Tools {
             charon,
             aeneas,
@@ -450,7 +734,7 @@ fn resolve_tools(no_nanoda: bool, extract_only: bool, lake_only: bool) -> Result
     }
     let (lake, sysroot) = resolve_pinned_lake_and_sysroot()?;
     let _ = req("lean", true)?;
-    let nanoda = if no_nanoda {
+    let nanoda = if args.no_nanoda {
         None
     } else {
         Some((req("leanexport", true)?, req("nanoda_bin", true)?))
@@ -567,7 +851,10 @@ fn read_spec_pin(repo: &Path, env: EnvFn<'_>) -> Result<String, CliError> {
     if let Some(explicit) = env_path(env, "UP_SPEC_PIN") {
         return load_spec_pin_file(&explicit, "env -u UP_SPEC_PIN up proofs");
     }
-    let mut candidates = vec![repo.join("proofs/SPEC_PIN.json")];
+    let mut candidates = vec![project_dir(repo).join("SPEC_PIN.json")];
+    if candidates[0] != repo.join("proofs/SPEC_PIN.json") {
+        candidates.push(repo.join("proofs/SPEC_PIN.json"));
+    }
     if let Some(xdg) = xdg_up(env, "XDG_DATA_HOME", ".local/share") {
         candidates.push(xdg.join("registry/SPEC_PIN.json"));
     }
@@ -614,6 +901,7 @@ fn resolve_spec_dir_with(
     }
     cs.extend(xd.map(|d| d.join("current/spec")));
     cs.extend(repo.parent().map(|p| p.join("up-spec-lean4")));
+    cs.push(project_dir(repo).join(".lake/packages/up-spec-lean4"));
     cs.into_iter()
         .find(|p| p.is_dir())
         .map(|p| canonical_or(&p))
@@ -699,7 +987,7 @@ fn build_lake_packages_json(
     (json!({ "schemaVersion": "1.3.0", "packages": pkgs }), ro)
 }
 
-// CI, Symlink, A02, A03, and Soundness Guards.
+// CI, symlink, spec-pin, Cargo/Lake parity, and soundness guards.
 fn reject_ci_dev_flag_with(
     enabled: bool,
     code: &str,
@@ -813,7 +1101,7 @@ fn verify_spec_pin_a02(
         errors.push(
             fail(
                 "A02_SPEC_PIN_MISSING",
-                "missing or invalid A02 spec pin commit (refusing to skip A02 check)",
+                "missing or invalid spec pin commit (refusing to skip spec pin check)",
             )
             .with_next(SPEC_HINT),
         );
@@ -857,7 +1145,14 @@ fn verify_spec_pin_a02(
     actual
 }
 
-fn check_a03(ws: &Path, proofs: &Path, krate: &str, lk: &toml::Value, errors: &mut Vec<Failure>) {
+fn check_a03(
+    ws: &Path,
+    proofs: &Path,
+    krate: &str,
+    lk: &toml::Value,
+    shared_gen: Option<&str>,
+    errors: &mut Vec<Failure>,
+) {
     let norm = |s: &str| {
         s.trim_matches(['«', '»'])
             .replace('_', "-")
@@ -866,7 +1161,15 @@ fn check_a03(ws: &Path, proofs: &Path, krate: &str, lk: &toml::Value, errors: &m
     let (cn, lname) = (norm(krate), lk.get("name").and_then(toml::Value::as_str));
     if let Some(raw) = lname {
         let ln = norm(raw);
-        if ln != cn && !ln.starts_with(&format!("{cn}-")) {
+        let shared = shared_gen.is_some_and(|gen_dir| {
+            lk.get("lean_lib")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|libs| {
+                    libs.iter()
+                        .any(|lib| lib.get("name").and_then(toml::Value::as_str) == Some(gen_dir))
+                })
+        });
+        if ln != cn && !ln.starts_with(&format!("{cn}-")) && !shared {
             errors.push(fail(
                 "A03_CARGO_LAKE_PARITY",
                 format!("lakefile `{raw}` != Cargo crate `{krate}`"),
@@ -1432,7 +1735,7 @@ fn normalize_aeneas_sources(src: &str, chome: Option<&Path>, ws: &Path, repo: &P
     out
 }
 
-fn prune_orphan_lake_artifacts(proofs_dir: &Path) -> Result<usize, CliError> {
+pub(crate) fn prune_orphan_lake_artifacts(proofs_dir: &Path) -> Result<usize, CliError> {
     const EXTS: &str =
         " olean ilean olean.hash ilean.hash trace c c.hash ir ir.sig setup.json ir.setup.json ";
     let mut n = 0;
@@ -1476,8 +1779,30 @@ fn detect_ro_store_rebuild(out: &str, err: &str, spec_ro: bool, pkgs_ro: bool) -
 
 // Charon/Aeneas extraction, Lake build & kernel/nanoda zero-copy pipe.
 fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> FailRes {
-    let (ws, proofs) = (p.repo.join("safety-core"), p.repo.join("proofs"));
-    let llbc = tmp.join(format!("{}.llbc", p.crate_name.replace('-', "_")));
+    let mut errors = Vec::new();
+    for subject in p.extractions() {
+        let scratch = tempfile::tempdir_in(tmp)?;
+        let mut failures = extract_crate(p, subject, t, scratch.path(), a, jobs)?;
+        if p.multi_crate {
+            for failure in &mut failures {
+                failure.message = format!("{}: {}", subject.crate_name, failure.message);
+            }
+        }
+        errors.extend(failures);
+    }
+    Ok(errors)
+}
+
+fn extract_crate(
+    p: &Plan,
+    subject: &Extraction,
+    t: &Tools,
+    tmp: &Path,
+    a: &ProofsArgs,
+    jobs: usize,
+) -> FailRes {
+    let ws = p.repo.join("safety-core");
+    let llbc = tmp.join(format!("{}.llbc", subject.crate_name.replace('-', "_")));
     let ch_tgt = if a.clean {
         let d = tmp.join("charon-target");
         fs::create_dir_all(&d)?;
@@ -1487,7 +1812,7 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
     };
     let mut ch = Command::new(&t.charon);
     let jobs_str = jobs.max(1).to_string();
-    ch.current_dir(&p.crate_dir)
+    ch.current_dir(&subject.crate_dir)
         .args(["cargo", "--preset=aeneas", "--dest-file"])
         .arg(&llbc)
         .args(["--", "--locked", "--offline"])
@@ -1517,7 +1842,7 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
         "-split-files",
         "-no-progress-bar",
         "-namespace",
-        &p.namespace,
+        &subject.namespace,
     ])
     .arg("-dest")
     .arg(&ae_dir)
@@ -1537,7 +1862,7 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
     let chome = env_path(&os_env, "CARGO_HOME")
         .or_else(|| env_path(&os_env, "HOME").map(|h| h.join(".cargo")))
         .map(|d| canonical_or(&d));
-    let committed = proofs.join(&p.gen_dir);
+    let committed = p.proofs_dir.join(&subject.gen_dir);
     if a.update && errors.is_empty() {
         fs::create_dir_all(&committed)?;
     }
@@ -1568,7 +1893,7 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
             errors.push(
                 fail(
                     "AENEAS_GENERATED_DRIFT",
-                    format!("proofs/{}/{f} drifted", p.gen_dir),
+                    format!("proofs/{}/{f} drifted", subject.gen_dir),
                 )
                 .with_next(retry_cmd(p, true)),
             );
@@ -1579,7 +1904,7 @@ fn run_extract(p: &Plan, t: &Tools, tmp: &Path, a: &ProofsArgs, jobs: usize) -> 
     } else {
         reconcile_aeneas_stale_split_files(
             &committed,
-            &p.gen_dir,
+            &subject.gen_dir,
             &emitted,
             a.update,
             &mut errors,
@@ -1617,11 +1942,11 @@ fn reconcile_aeneas_stale_split_files(
 }
 
 fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize, banner: bool) -> FailRes {
-    let src = p.repo.join("proofs");
+    let src = &p.proofs_dir;
     if dir != src {
         let ok = |e: &walkdir::DirEntry| !matches!(e.file_name().to_str(), Some(".lake" | ".git"));
-        for e in WalkDir::new(&src).into_iter().filter_entry(ok).flatten() {
-            let tgt = dir.join(e.path().strip_prefix(&src).unwrap_or(e.path()));
+        for e in WalkDir::new(src).into_iter().filter_entry(ok).flatten() {
+            let tgt = dir.join(e.path().strip_prefix(src).unwrap_or(e.path()));
             if e.file_type().is_dir() {
                 fs::create_dir_all(&tgt)?;
             } else if e.file_type().is_file() {
@@ -1634,9 +1959,10 @@ fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize, banner: bo
         .args(["--no-cache", "--wfail"])
         .arg("--packages")
         .arg(pkg)
-        .args(["build", &p.root]);
+        .arg("build")
+        .args(p.roots());
     if banner {
-        eprintln!("[RUN] lake build {}", p.root);
+        eprintln!("[RUN] lake build {}", p.roots().join(" "));
     }
     let out = run_cmd_capture(&mut cmd)?;
     let mut errs = Vec::new();
@@ -1658,7 +1984,14 @@ fn run_lake(p: &Plan, t: &Tools, dir: &Path, pkg: &Path, jobs: usize, banner: bo
     Ok(errs)
 }
 
-fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> KernelOut {
+fn run_kernel(
+    p: &Plan,
+    target: &ProofTarget,
+    t: &Tools,
+    dir: &Path,
+    pkgs: &Value,
+    tmp: &Path,
+) -> KernelOut {
     let (t0, no_nan) = (Instant::now(), t.nanoda.is_none());
     let overlap = !no_nan && p.jobs >= 2;
     let (ulc_j, nan_j) = if overlap {
@@ -1668,9 +2001,12 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
     };
     let ulc_thr = lean_threads(p.cli_jobs, ulc_j);
     let mut cmd = lean_cmd(&t.up_lean_check, t, ulc_thr);
-    cmd.args(["proofs", &p.root, "--json", "--project"])
-        .arg(dir)
-        .args(["--gen-prefix", &p.gen_dir, "--jobs", &ulc_thr.to_string()])
+    cmd.args(["proofs", &target.root, "--json", "--project"])
+        .arg(dir);
+    if let Some(subject) = &target.extraction {
+        cmd.args(["--gen-prefix", &subject.gen_dir]);
+    }
+    cmd.args(["--jobs", &ulc_thr.to_string()])
         .arg("--packages")
         .arg(tmp.join("lake-packages.json"));
     if let Some(s) = &p.spec_dir {
@@ -1678,7 +2014,7 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
     }
     cmd.args(
         [
-            p.non_neutral.then_some("--non-neutral"),
+            target.non_neutral.then_some("--non-neutral"),
             (!no_nan).then_some("--emit-nanoda-roots"),
         ]
         .into_iter()
@@ -1705,7 +2041,10 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
                 if !no_nan && nh.is_none() && ready.is_none() {
                     let rs: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
                     if overlap {
-                        nh = Some(s.spawn(move || run_nanoda_plan(p, t, lp_ref, tmp, &rs, nan_j)));
+                        nh =
+                            Some(s.spawn(move || {
+                                run_nanoda_plan(p, target, t, lp_ref, tmp, &rs, nan_j)
+                            }));
                     } else {
                         ready = Some(rs);
                     }
@@ -1733,7 +2072,7 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
         checks.push(CheckResult::skip("nanoda", 0, "SKIP (--no-nanoda)"));
     } else if nan_res.is_none() && ulc_ok {
         nan_res = Some(match ready {
-            Some(r) => run_nanoda_plan(p, t, lp_ref, tmp, &r, p.jobs),
+            Some(r) => run_nanoda_plan(p, target, t, lp_ref, tmp, &r, p.jobs),
             None => Err(fail("NANODA_NO_ROOTS", "zero nanoda roots").with_next(DOC_HINT)),
         });
     }
@@ -1751,6 +2090,7 @@ fn run_kernel(p: &Plan, t: &Tools, dir: &Path, pkgs: &Value, tmp: &Path) -> Kern
 
 fn run_nanoda_plan(
     p: &Plan,
+    target: &ProofTarget,
     t: &Tools,
     lean_path: &OsStr,
     tmp: &Path,
@@ -1759,7 +2099,7 @@ fn run_nanoda_plan(
 ) -> Result<CheckResult, Failure> {
     match &t.nanoda {
         Some((eb, nb)) => run_nanoda_pipe(
-            std::slice::from_ref(&p.root),
+            std::slice::from_ref(&target.root),
             rs,
             lean_path,
             eb,
@@ -2142,11 +2482,12 @@ fn lean_cmd(bin: &Path, tools: &Tools, threads: usize) -> Command {
 }
 
 fn retry_cmd(p: &Plan, update: bool) -> String {
-    let mut cmd = format!(
-        "up -C \"{}\" proofs --crate-name {}",
-        p.repo.display(),
-        p.crate_name
-    );
+    let mut cmd = format!("up -C \"{}\" proofs", p.repo.display());
+    if p.targets.len() == 1
+        && let Some(subject) = p.extractions().next()
+    {
+        cmd.push_str(&format!(" --crate-name {}", subject.crate_name));
+    }
     if let Some(sp) = &p.spec_dir {
         cmd.push_str(&format!(" --spec \"{}\"", sp.display()));
     }
@@ -2163,6 +2504,248 @@ mod tests {
     fn wr(path: &Path, body: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, body).unwrap();
+    }
+
+    fn proof_args(extra: &[&str]) -> ProofsArgs {
+        let args = crate::cli::Cli::try_parse_styled(
+            ["up", "proofs"].into_iter().chain(extra.iter().copied()),
+        )
+        .unwrap();
+        let crate::cli::Command::Proofs(args) = args.command else {
+            unreachable!()
+        };
+        args
+    }
+
+    #[test]
+    fn proof_directory_selection_and_multi_crate_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        for name in ["up-streamer-core", "up-streamer-static"] {
+            wr(
+                &repo.join(format!("safety-core/crates/{name}/Cargo.toml")),
+                &format!("[package]\nname='{name}'"),
+            );
+        }
+        wr(
+            &repo.join("proofs/lakefile.toml"),
+            "name='up-streamer-proofs'\ndefaultTargets=['UpStreamerCoreAllProofs','UpStreamerStaticAllProofs']\n\
+            [[lean_lib]]\nname='UpStreamerCore'\n[[lean_lib]]\nname='UpStreamerStatic'\n",
+        );
+        let ctx = Ctx::new(repo.to_owned(), false);
+        let args = proof_args(&[]);
+        let err = build_plan(&args, &ctx).err().unwrap();
+        assert!(err.failure.message.contains("--crate-dir"));
+        let one = proof_args(&["--crate-dir", "safety-core/crates/up-streamer-static"]);
+        let (plan, _) = build_plan(&one, &ctx).unwrap();
+        assert_eq!(plan.roots(), ["UpStreamerStaticAllProofs"]);
+        assert_eq!(
+            plan.extractions().next().unwrap().crate_name,
+            "up-streamer-static"
+        );
+        let bad = proof_args(&["--crate-dir", "qm/crates/up-streamer"]);
+        assert!(build_plan(&bad, &ctx).is_err());
+        wr(
+            &repo.join("proofs/proofs.toml"),
+            "[[crates]]\nname='up-streamer-core'\nroot='CoreProofs'\n[[crates]]\nname='up-streamer-static'\nroot='StaticProofs'\n",
+        );
+        let (plan, _) = build_plan(&args, &ctx).unwrap();
+        assert_eq!(plan.roots(), ["CoreProofs", "StaticProofs"]);
+        let gens: Vec<_> = plan.extractions().map(|s| s.gen_dir.as_str()).collect();
+        assert_eq!(gens, ["UpStreamerCore", "UpStreamerStatic"]);
+        assert_eq!(build_plan(&one, &ctx).unwrap().0.roots(), ["StaticProofs"]);
+        let ws = repo.join("safety-core");
+        wr(
+            &ws.join("Cargo.lock"),
+            "[[package]]\nname='up-streamer-core'\n",
+        );
+        let mut errors = vec![];
+        for subject in plan.extractions() {
+            check_a03(
+                &ws,
+                &plan.proofs_dir,
+                &subject.crate_name,
+                &plan.lakefile,
+                Some(&subject.gen_dir),
+                &mut errors,
+            );
+        }
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("Cargo.lock missing"));
+        wr(
+            &repo.join("proofs/proofs.toml"),
+            "[[crates]]\nname='missing'\n",
+        );
+        assert!(build_plan(&args, &ctx).is_err());
+        wr(
+            &repo.join("proofs/proofs.toml"),
+            "[[crates]]\nname='up-streamer-core'\n[[crates]]\nname='up-streamer-core'\n",
+        );
+        assert!(build_plan(&args, &ctx).is_err());
+
+        // Multi-crate [[crates]] sharing a single root must fail at plan time;
+        // selecting one crate via --crate-dir with --root remains supported.
+        wr(
+            &repo.join("proofs/proofs.toml"),
+            "[[crates]]\nname='up-streamer-core'\nroot='SharedProofs'\n[[crates]]\nname='up-streamer-static'\nroot='SharedProofs'\n",
+        );
+        assert_eq!(
+            build_plan(&args, &ctx).err().unwrap().failure.code,
+            "PROOFS_TOML"
+        );
+        let shared_one = proof_args(&[
+            "--crate-dir",
+            "safety-core/crates/up-streamer-static",
+            "--root",
+            "SharedProofs",
+        ]);
+        assert_eq!(
+            build_plan(&shared_one, &ctx).unwrap().0.roots(),
+            ["SharedProofs"]
+        );
+        wr(
+            &repo.join("proofs/proofs.toml"),
+            "[[crates]]\nname='up-streamer-core'\n[[crates]]\nname='up-streamer-static'\n",
+        );
+        assert_eq!(
+            build_plan(&proof_args(&["--root", "SharedProofs"]), &ctx)
+                .err()
+                .unwrap()
+                .failure
+                .code,
+            "PROOFS_TOML"
+        );
+        wr(
+            &repo.join("proofs/lakefile.toml"),
+            "name='up-streamer-proofs'\ndefaultTargets=['SharedProofs']\n",
+        );
+        assert_eq!(
+            build_plan(&args, &ctx).err().unwrap().failure.code,
+            "PROOFS_TOML"
+        );
+    }
+
+    #[test]
+    fn integration_only_requires_a_registered_qm_profile_and_absent_safety_core() {
+        let no_env = |_: &str| None;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("up-tck");
+        wr(
+            &repo.join("proofs/integration/lakefile.toml"),
+            "name='integration'\ndefaultTargets=['Integration']",
+        );
+        let ctx = Ctx::new(repo.clone(), false);
+        let args = proof_args(&[]);
+        let (plan, _) = build_plan_with(&args, &ctx, &no_env).unwrap();
+        assert_eq!(plan.proofs_dir, repo.join("proofs/integration"));
+        assert!(plan.extractions().next().is_none());
+        assert!(build_plan_with(&proof_args(&["--extract-only"]), &ctx, &no_env).is_err());
+        wr(
+            &repo.join("proofs/lakefile.toml"),
+            "name='integration'\ndefaultTargets=['Main']",
+        );
+        assert_eq!(
+            build_plan_with(&args, &ctx, &no_env).unwrap().0.roots(),
+            ["Main"]
+        );
+        fs::create_dir(repo.join("safety-core")).unwrap();
+        assert!(build_plan_with(&args, &ctx, &no_env).is_err());
+        let other = tmp.path().join("up-rust");
+        wr(
+            &other.join("proofs/lakefile.toml"),
+            "defaultTargets=['Main']",
+        );
+        let other_ctx = Ctx::new(other.clone(), false);
+        assert!(build_plan_with(&args, &other_ctx, &no_env).is_err());
+        wr(
+            &other.join("registry/repo-profiles.json"),
+            r#"{"repositories":[{"name":"up-rust","profile":"integration-proofs"}]}"#,
+        );
+        assert!(
+            build_plan_with(&args, &other_ctx, &no_env)
+                .unwrap()
+                .0
+                .extractions()
+                .next()
+                .is_none()
+        );
+
+        // Legacy lakefile.lean (alone or alongside lakefile.toml) is rejected.
+        let lean_repo = tmp.path().join("up-tck-lean");
+        wr(
+            &lean_repo.join("proofs/integration/proofs.toml"),
+            "root = 'Integration'\n",
+        );
+        wr(
+            &lean_repo.join("proofs/integration/lakefile.lean"),
+            "import Lake\nopen Lake DSL\nlean_lib UPProtocol where srcDir := \"src\"\n",
+        );
+        let lean_ctx = Ctx::new(lean_repo.clone(), false);
+        let role_env = |k: &str| (k == "UP_REPO_ROLE").then(|| OsString::from("up-tck"));
+        let err_alone = build_plan_with(&args, &lean_ctx, &role_env).err().unwrap();
+        assert_eq!(err_alone.failure.code, "FORBIDDEN_LAKEFILE_LEAN");
+        wr(
+            &lean_repo.join("proofs/integration/lakefile.toml"),
+            "name = \"integration\"\ndefaultTargets = [\"Integration\"]\n[[require]]\nname = \"up-spec-lean4\"\n",
+        );
+        let err_both = build_plan_with(&args, &lean_ctx, &role_env).err().unwrap();
+        assert_eq!(err_both.failure.code, "FORBIDDEN_LAKEFILE_LEAN");
+        fs::remove_file(lean_repo.join("proofs/integration/lakefile.lean")).unwrap();
+        let (_, spec_ext) = build_plan_with(&args, &lean_ctx, &role_env).unwrap();
+        assert!(spec_ext);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn integration_executes_lake_checker_and_replay_without_extraction() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("up-tck");
+        let project = repo.join("proofs/integration");
+        wr(
+            &project.join("lakefile.toml"),
+            "defaultTargets=['Integration']",
+        );
+        wr(&project.join("lean-toolchain"), PINNED_LEAN_TOOLCHAIN);
+        let script = |name: &str, body: &str| {
+            let path = tmp.path().join(name);
+            wr(&path, &format!("#!/bin/sh\nset -eu\n{body}\n"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let tools = Tools {
+            charon: PathBuf::new(),
+            aeneas: PathBuf::new(),
+            lake: script("lake", "test -f lakefile.toml"),
+            up_lean_check: script(
+                "check",
+                "case \"$*\" in *--gen-prefix*) exit 1 ;; esac\nprintf '%s\\n' 'ROOTS_READY Integration.ok' '{\"ok\":true,\"errors\":[]}'",
+            ),
+            nanoda: Some((
+                script("export", "echo \"$1\""),
+                script("replay", "grep -qx Integration"),
+            )),
+            sysroot: None,
+        };
+        let args = proof_args(&["--clean"]);
+        let (plan, spec) = build_plan_with(&args, &Ctx::new(repo, false), &|_| None).unwrap();
+        let out = run_with_tools(&args, plan, spec, &tools, Instant::now(), false).unwrap();
+        assert!(out.ok, "{:?}", out.errors);
+        let statuses: Vec<_> = out
+            .checks
+            .iter()
+            .map(|c| (c.id.as_str(), c.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                ("preflight", "PASS"),
+                ("extract", "SKIP"),
+                ("lake", "PASS"),
+                ("up-lean-check", "PASS"),
+                ("nanoda", "PASS")
+            ]
+        );
     }
 
     #[test]
@@ -2519,6 +3102,7 @@ mod tests {
             &proofs,
             "up-core",
             &toml::from_str("name = \"up-core-status-hex-proofs\"\n").unwrap(),
+            None,
             &mut ok_a03,
         );
         check_a03(
@@ -2526,6 +3110,7 @@ mod tests {
             &proofs,
             "up-core",
             &toml::from_str("name = \"other-crate-proofs\"\n").unwrap(),
+            None,
             &mut bad_a03,
         );
         assert!(ok_a03.is_empty() && bad_a03[0].code == "A03_CARGO_LAKE_PARITY");
@@ -2772,6 +3357,7 @@ mod tests {
             sysroot: Some(PathBuf::from("/opt/lean")),
         };
         let cmd = lean_cmd(Path::new("/opt/lean/bin/lake"), &dummy_tools, 2);
+        assert!(LEAN_ENV_SCRUB.contains(&"CI"));
         for key in LEAN_ENV_SCRUB {
             let removed = cmd
                 .get_envs()
@@ -2821,6 +3407,7 @@ mod tests {
             fs::set_permissions(&mock_aeneas, fs::Permissions::from_mode(0o755)).unwrap();
 
             let args = ProofsArgs {
+                crate_dir: None,
                 crate_name: None,
                 gen_dir: None,
                 root: None,
@@ -3110,6 +3697,7 @@ mod tests {
         let mock_ulc = make_exec("mock-ulc", "#!/bin/sh\nprintf 'not-json\\n'\nexit 0\n");
 
         let args = ProofsArgs {
+            crate_dir: None,
             crate_name: None,
             gen_dir: None,
             root: None,
@@ -3226,6 +3814,7 @@ mod tests {
             let mock_ulc = make_exec("mock-ulc", &forbidden_script);
 
             let args = ProofsArgs {
+                crate_dir: None,
                 crate_name: None,
                 gen_dir: None,
                 root: Some("UpDemo.SingleMod".into()),
@@ -3448,5 +4037,78 @@ mod tests {
             &mut ok_errs,
         );
         assert!(ok_errs.is_empty(), "unexpected errors: {ok_errs:?}");
+    }
+
+    #[test]
+    fn integration_rejects_ambiguous_multi_default_targets_without_explicit_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("up-tck");
+        wr(
+            &repo.join("proofs/integration/lakefile.toml"),
+            "name = \"integration\"\ndefaultTargets = [\"First\", \"Second\"]\n",
+        );
+        let ctx = Ctx::new(repo.clone(), false);
+        let err = build_plan_with(&proof_args(&[]), &ctx, &|_| None)
+            .err()
+            .unwrap();
+        assert_eq!(err.exit_code, 2);
+        assert_eq!(err.failure.code, "AMBIGUOUS_INTEGRATION_ROOT");
+
+        let (explicit, _) =
+            build_plan_with(&proof_args(&["--root", "Second"]), &ctx, &|_| None).unwrap();
+        assert_eq!(explicit.roots(), ["Second"]);
+
+        wr(
+            &repo.join("proofs/integration/lakefile.toml"),
+            "name = \"integration\"\ndefaultTargets = [\"First\"]\n",
+        );
+        let (single, _) = build_plan_with(&proof_args(&[]), &ctx, &|_| None).unwrap();
+        assert_eq!(single.roots(), ["First"]);
+    }
+
+    #[test]
+    fn empty_repo_role_preserves_automatic_up_tck_integration_and_nested_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        wr(
+            &repo.join("qm/crates/up-tck/Cargo.toml"),
+            "[package]\nname = \"up-tck\"\nversion = \"0.1.0\"\n",
+        );
+        wr(
+            &repo.join("proofs/integration/lakefile.toml"),
+            "name = \"integration\"\ndefaultTargets = [\"Integration\"]\n",
+        );
+        let ctx = Ctx::new(repo.clone(), false);
+        for blank in ["", "   "] {
+            let env = |k: &str| (k == "UP_REPO_ROLE").then(|| OsString::from(blank));
+            let (plan, _) = build_plan_with(&proof_args(&[]), &ctx, &env).unwrap();
+            assert_eq!(
+                plan.proofs_dir,
+                canonical_or(&repo.join("proofs/integration"))
+            );
+            assert_eq!(plan.roots(), ["Integration"]);
+            assert!(plan.extractions().next().is_none());
+        }
+        let explicit_role = |k: &str| (k == "UP_REPO_ROLE").then(|| OsString::from("up-tck"));
+        let (plan, _) = build_plan_with(&proof_args(&[]), &ctx, &explicit_role).unwrap();
+        assert_eq!(plan.roots(), ["Integration"]);
+
+        // Nested integration SPEC_PIN.json wins over outer/registry pins unless UP_SPEC_PIN is set.
+        let nested_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let outer_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let env_sha = "cccccccccccccccccccccccccccccccccccccccc";
+        wr(
+            &repo.join("proofs/SPEC_PIN.json"),
+            &json!({"commit": outer_sha}).to_string(),
+        );
+        wr(
+            &repo.join("proofs/integration/SPEC_PIN.json"),
+            &json!({"commit": nested_sha}).to_string(),
+        );
+        assert_eq!(read_spec_pin(&repo, &|_| None).unwrap(), nested_sha);
+        let custom_pin = tmp.path().join("override-pin.json");
+        wr(&custom_pin, &json!({"commit": env_sha}).to_string());
+        let env_pin = |k: &str| (k == "UP_SPEC_PIN").then(|| custom_pin.as_os_str().to_os_string());
+        assert_eq!(read_spec_pin(&repo, &env_pin).unwrap(), env_sha);
     }
 }

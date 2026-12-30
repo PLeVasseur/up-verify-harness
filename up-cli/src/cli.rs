@@ -20,7 +20,7 @@ const COMPACT_HELP: &str = "{about}\nUsage: {usage}\n\n{all-args}{after-help}";
 const HELP_EXAMPLES: &[(&str, &str)] = &[
     (
         "",
-        "  up verify --fast\n  up boundary --json\n  up proofs\n  up slot -- up verify\n\nExit codes: 0=PASS, 1=check failed, 2=usage/config/tool, 75=slot busy/low-RAM, 124=timeout\nTip: `up <subcmd> --help` or `just -f \"${UP_HARNESS_DIR:-../up-verify-harness}/justfile\" --list`.",
+        "  up verify --fast\n  up boundary --json\n  up proofs\n  up slot -- up verify\n\nExit codes: 0=PASS, 1=check failed, 2=usage/config/tool, 75=slot busy/low-RAM, 124=timeout\nTip: run `up <subcmd> --help` for full flags, stages, and bare-metal targets.",
     ),
     (
         "elf",
@@ -44,7 +44,7 @@ const HELP_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "git-hook",
-        "  up git-hook commit-msg .git/COMMIT_EDITMSG\n  up git-hook pre-push origin git@github.com:example-org/up-rust.git",
+        "  up git-hook commit-msg .git/COMMIT_EDITMSG\n  up git-hook pre-push origin git@github.com:example-org/up-rust.git\n\nNote: core.hooksPath auto-runs pre-commit (staged files only) and commit-msg on git commit.",
     ),
     (
         "git-hook commit-msg",
@@ -64,7 +64,7 @@ const HELP_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "verify",
-        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n  up verify --stage lean -- --root <MOD>  # scope lake/spec-audit/nanoda\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, diagnostics\nNotes: full verify runs elf --qemu unless overridden; miri smart-skips no_std without unsafe.",
+        "  up verify --fast\n  up verify --stage kani -j 2 -- --harness check_roundtrip --exact\n  up verify --stage lean -- --root <MOD>  # scope lake/spec-audit/nanoda\n\nStages: proofs, lean, boundary, elf, kani, fmt, clippy, doc, nextest, deny, hack, machete,\n        check32, miri, asan, tsan, diagnostics\nNotes: elf runs --qemu unless --fast or -- --no-qemu is passed;\n       check32 checks qm on i686/powerpc (--all-targets); miri smart-skips safe no_std.",
     ),
 ];
 
@@ -191,7 +191,7 @@ pub enum ElfCommand {
 /// Arguments for `up elf audit`.
 #[derive(Debug, Args)]
 pub struct ElfAuditArgs {
-    /// Bare-metal target triple(s) or `all` (repeatable, default: all).
+    /// Bare-metal target triple(s) or `all` (CSV/repeatable, default: all).
     #[arg(long, value_name = "TRIPLE")]
     pub target: Vec<String>,
     /// Override shared Cargo target cache directory for ELF builds.
@@ -206,7 +206,7 @@ pub struct ElfAuditArgs {
     /// Parallel build/audit workers (clamped to available parallelism).
     #[arg(short = 'j', long, value_name = "N")]
     pub jobs: Option<usize>,
-    /// Crate directory to audit (defaults to repo safety-core crate).
+    /// Audit one crate directory (defaults to all declared ELF probes).
     #[arg(long, value_name = "DIR")]
     pub crate_dir: Option<PathBuf>,
 }
@@ -225,6 +225,9 @@ pub struct ElfScanArgs {
 /// Arguments for `up proofs`.
 #[derive(Debug, Args)]
 pub struct ProofsArgs {
+    /// Select one safety-core crate directory instead of the proofs.toml crate list.
+    #[arg(long, value_name = "DIR", conflicts_with = "crate_name")]
+    pub crate_dir: Option<PathBuf>,
     /// Safety crate name to extract (auto-detected if omitted).
     #[arg(long = "crate-name", alias = "crate", value_name = "NAME")]
     pub crate_name: Option<String>,
@@ -417,7 +420,7 @@ mod tests {
             (&["git-hook", "pre-commit"], 25),
             (&["git-hook", "pre-push"], 25),
             (&["slot"], 25),
-            (&["verify"], 25),
+            (&["verify"], 26),
         ];
 
         for &(path, max_lines) in cases {

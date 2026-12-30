@@ -4,7 +4,7 @@
 //! wire-out isolation, and dependency graph auditor (`up boundary`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -15,7 +15,8 @@ use walkdir::WalkDir;
 
 use crate::cli::BoundaryArgs;
 use crate::common::{
-    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, strip_rust_comments_and_strings,
+    CheckResult, CliError, Ctx, Failure, RunOutcome, canonical_or, exe_dir, os_env,
+    strip_rust_comments_and_strings,
 };
 use crate::registry::{CANONICAL_QM_README_GLOSS, Registry, RepoEntry, WorkspaceProfile};
 
@@ -130,12 +131,19 @@ struct Auditor<'a> {
     scan: &'a RepoScan,
     wire_crates: BTreeSet<String>,
     cli_crates: BTreeSet<String>,
-    scanned_miri: BTreeSet<PathBuf>,
     errors: Vec<Failure>,
 }
 
 /// Execute `up boundary` against `ctx.repo` and return a structured [`RunOutcome`].
 pub fn run(args: &BoundaryArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
+    run_with(args, ctx, &os_env)
+}
+
+fn run_with(
+    args: &BoundaryArgs,
+    ctx: &Ctx,
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<RunOutcome, CliError> {
     let started = Instant::now();
     if !ctx.repo.is_dir() {
         let msg = format!("repository `{}` does not exist", ctx.repo.display());
@@ -143,7 +151,12 @@ pub fn run(args: &BoundaryArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
             .with_next("up -C \"<existing-repo-dir>\" boundary"));
     }
     let repo = ctx.canonical_repo();
-    let registry = Registry::discover(args.registry.as_deref(), &repo)?;
+    let registry = Registry::discover_with(
+        args.registry.as_deref(),
+        &repo,
+        env_lookup,
+        exe_dir().as_deref(),
+    )?;
     let entry = registry.resolve_repo(args.role.as_deref(), &repo);
     let base = repo.file_name().and_then(OsStr::to_str);
     let has_lake = repo.join("lakefile.toml").is_file() || repo.join("lakefile.lean").is_file();
@@ -181,7 +194,6 @@ pub fn run(args: &BoundaryArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
         scan: &scan,
         wire_crates,
         cli_crates,
-        scanned_miri: BTreeSet::new(),
         errors: Vec::new(),
     };
     let (profile_label, staged) = if is_lean {
@@ -692,31 +704,17 @@ impl Auditor<'_> {
             audit.pkgs.push(pkg);
         }
         self.audit_clippy(ws, &audit.pkgs);
-        let pkg_dirs: BTreeSet<&Path> = audit
-            .pkgs
-            .iter()
-            .filter_map(|p| p.rel.parent())
-            .filter(|d| !d.as_os_str().is_empty() && !d.starts_with(ws))
-            .collect();
-        for rel in scan
-            .rs_files
-            .iter()
-            .filter(|p| p.starts_with(ws) || pkg_dirs.iter().any(|d| p.starts_with(d)))
-        {
-            if !self.scanned_miri.insert(rel.clone()) {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(self.repo.join(rel))
-                && raw.contains("miri")
-            {
-                let in_tests = rel.components().any(|c| c.as_os_str() == "tests");
-                let msg = if in_tests {
-                    "`cfg(not(miri))` or `cfg_attr(miri, ignore)` skips tests under Miri"
-                } else {
-                    "`cfg(miri)` / `cfg_attr(miri, ...)` is forbidden in library/binary source"
-                };
-                for ln in scan_cfg_miri(&raw, in_tests) {
-                    self.err(&format!("{}:{ln}", rel.display()), "MIRI_CFG_EVASION", msg);
+        if ws == "safety-core" {
+            for rel in scan.rs_files.iter().filter(|p| {
+                p.starts_with("safety-core") && p.components().any(|c| c.as_os_str() == "src")
+            }) {
+                if let Ok(raw) = fs::read_to_string(self.repo.join(rel))
+                    && raw.contains("miri")
+                {
+                    let msg = "`cfg(miri)` / `cfg!(miri)` is forbidden in `safety-core/**/src/`";
+                    for ln in scan_safety_core_src_miri(&raw) {
+                        self.err(&format!("{}:{ln}", rel.display()), "MIRI_CFG_EVASION", msg);
+                    }
                 }
             }
         }
@@ -1733,7 +1731,9 @@ fn boundary_next_hint(code: &str, loc: &str) -> String {
         "LEGACY_SHELL_DIR_FORBIDDEN" => "rename `shell/` to `qm/` and remove any remaining `shell/` directory or symlink".into(),
         "UP_CORE_DIAMOND_SKEW" => "align every workspace `Cargo.toml` and `Cargo.lock` to a single shared `up-core` version/source".into(),
         "RETIRED_C_ABI_FORBIDDEN" => format!("remove the retired C-ABI crate from `{loc}` and depend directly on `safety-core/`"),
-        "MIRI_CFG_EVASION" => format!("remove the Miri `cfg` gate at `{loc}` so code and tests run identically under Miri"),
+        "MIRI_CFG_EVASION" => format!(
+            "remove the Miri `cfg` gate from `{loc}` (`safety-core/**/src/` must remain Miri-agnostic so Lean proofs and Miri execute identical code)"
+        ),
         "SAFETY_RELEASE_PROFILE_INVALID" => format!("set `[profile.release]` in `{loc}` to `opt-level = 2`, `panic = \"abort\"`, `overflow-checks = true` (no overrides)"),
         "SAFETY_BINDINGS_TEST_MISSING_FORBID_UNSAFE" => format!("add `#![forbid(unsafe_code)]` at the top of `{loc}`"),
         "DOWNWARD_SAFETY_DEP_DEFAULT_FEATURES_FORBIDDEN" => format!("add `default-features = false` to the safety-crate dependency in `{loc}`"),
@@ -1812,129 +1812,65 @@ pub(crate) fn has_forbid_unsafe_attr(raw: &str) -> bool {
     })
 }
 
-fn split_cfg_attr(inner: &str) -> Option<(&str, &str)> {
-    let mut depth = 1usize;
-    let mut split_at = None;
-    for (i, ch) in inner.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return split_at.map(|k| (&inner[..k], &inner[k + 1..i]));
-                }
-            }
-            ',' if depth == 1 && split_at.is_none() => split_at = Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn scan_cfg_miri(raw: &str, in_tests: bool) -> Vec<usize> {
+/// Scan `safety-core/**/src/` for any `cfg(...)`, `cfg_attr(...)`, or `cfg!(...)` mentioning `miri`.
+fn scan_safety_core_src_miri(raw: &str) -> Vec<usize> {
     let clean = strip_rust_comments_and_strings(raw);
-    let lines: Vec<(usize, &str)> = clean
-        .lines()
-        .enumerate()
-        .map(|(i, l)| (i + 1, l.trim()))
-        .collect();
-    let has_not_miri = |s: &str| {
-        s.match_indices("not(").any(|(pos, _)| {
-            let rest = &s[pos + 4..];
-            let mut depth = 1usize;
-            for (i, ch) in rest.char_indices() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
+    let b = clean.as_bytes();
+    let mut hits = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let is_start = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        let tail = &clean[i..];
+        let kw = if is_start && tail.starts_with("cfg_attr") {
+            Some(8)
+        } else if is_start && tail.starts_with("cfg") {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(len) = kw {
+            let mut j = i + len;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'!' {
+                j += 1;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if j < b.len() && matches!(b[j], b'(' | b'[' | b'{') {
+                let (open, close) = match b[j] {
+                    b'(' => (b'(', b')'),
+                    b'[' => (b'[', b']'),
+                    _ => (b'{', b'}'),
+                };
+                let start = j + 1;
+                let mut depth = 1usize;
+                j = start;
+                while j < b.len() && depth > 0 {
+                    if b[j] == open {
+                        depth += 1;
+                    } else if b[j] == close {
                         depth -= 1;
-                        if depth == 0 {
-                            return has_word(&rest[..i], "miri");
-                        }
                     }
-                    _ => {}
+                    j += 1;
                 }
-            }
-            false
-        })
-    };
-    let mut hits = BTreeSet::new();
-    for i in 0..lines.len() {
-        let (ln, code) = lines[i];
-        if code.is_empty() {
-            continue;
-        }
-        let mut win = code.to_string();
-        let mut end = i;
-        while win.matches('(').count() > win.matches(')').count() && end + 1 < lines.len() {
-            end += 1;
-            win.push(' ');
-            win.push_str(lines[end].1);
-        }
-        if !in_tests {
-            if (has_word(&win, "cfg") || has_word(&win, "cfg_attr"))
-                && win.contains('(')
-                && has_word(&win, "miri")
-            {
-                hits.insert(ln);
-            }
-            continue;
-        }
-        let c = win.replace([' ', '\t'], "");
-        if let Some(inner) = c
-            .strip_prefix("#[cfg_attr(")
-            .or_else(|| c.strip_prefix("#![cfg_attr("))
-            && let Some((pred, attrs)) = split_cfg_attr(inner)
-        {
-            let has_attr = |n| {
-                attrs.split(',').any(|s| {
-                    s.split(['=', '('])
-                        .next()
-                        .and_then(|h| h.rsplit("::").next())
-                        == Some(n)
-                })
-            };
-            let neg = has_not_miri(pred);
-            if (!neg && has_word(pred, "miri") && (has_attr("ignore") || has_attr("cfg")))
-                || (neg && has_attr("test"))
-            {
-                hits.insert(ln);
-            }
-        } else if (c.starts_with("#![cfg(") || c.starts_with("#[cfg(")) && has_not_miri(&c) {
-            let tail = win.split_once(']').map_or("", |(_, r)| r.trim());
-            let mut gated = c.starts_with("#![cfg(");
-            let rest = lines[end + 1..]
-                .iter()
-                .map(|(_, s)| *s)
-                .filter(|s| !s.is_empty());
-            for mut s in (!tail.is_empty()).then_some(tail).into_iter().chain(rest) {
-                while let Some(a) = s.strip_prefix("#[") {
-                    let Some((attr, t)) = a.split_once(']') else {
-                        gated = true;
-                        break;
-                    };
-                    if attr
-                        .split(['(', '='])
-                        .next()
-                        .and_then(|h| h.trim().rsplit("::").next())
-                        == Some("test")
-                    {
-                        gated = true;
-                        break;
+                let end = if depth == 0 { j.saturating_sub(1) } else { j };
+                let inner = &clean[start..end];
+                if has_word(inner, "miri") {
+                    let line = clean[..i].bytes().filter(|&c| c == b'\n').count() + 1;
+                    if hits.last() != Some(&line) {
+                        hits.push(line);
                     }
-                    s = t.trim_start();
                 }
-                if gated || !s.is_empty() {
-                    let head = s.split(['{', ';', '=']).next().unwrap_or("");
-                    gated |= has_word(head, "fn") || has_word(head, "mod");
-                    break;
-                }
-            }
-            if gated {
-                hits.insert(ln);
+                i = j;
+                continue;
             }
         }
+        i += 1;
     }
-    hits.into_iter().collect()
+    hits
 }
 
 fn has_word(hay: &str, w: &str) -> bool {
@@ -2092,7 +2028,7 @@ mod tests {
             profile: None,
             registry: None,
         };
-        run(&args, &Ctx::new(dir.to_path_buf(), false)).unwrap()
+        run_with(&args, &Ctx::new(dir.to_path_buf(), false), &|_| None).unwrap()
     }
 
     fn has(out: &RunOutcome, code: &str) -> bool {
@@ -2321,30 +2257,26 @@ mod tests {
             &lock_with(&[("up-core", "0.1.0")]),
         );
         wr(p, "qm/Cargo.lock", &lock_with(&[("up-core", "0.2.0")]));
-        let src = "// safe cfg(miri)\npub fn a() -> bool { cfg!(miri) }\n#[cfg(not(miri))]\npub fn b() {}\n";
-        let tst = "#[cfg(not(miri))]\nconst N: usize = 64;\nfn n() -> usize { if cfg!(miri) { 8 } else { N } }\n\
-            #[cfg(not(miri))]\n#[test]\nfn t1() { assert!(n() > 0); }\n#[cfg_attr(all(unix, miri), ignore)]\n\
-            #[test]\nfn t2() {}\n#[cfg(all(unix, not(miri)))]\nmod m {}\n#[cfg_attr(miri, doc = \"not_ignore\")]\n\
-            pub fn ok() {}\n#[cfg_attr(not(miri), test)]\nfn t3() {}\n";
-        wr(p, "qm/crates/up-rust/src/lib.rs", src);
-        wr(p, "qm/crates/up-rust/tests/smoke.rs", tst);
+        let core_src = "#![no_std]\n// safe cfg(miri)\npub fn a() -> bool { cfg!(miri) }\n#[cfg(not(miri))]\npub fn b() {}\nlet miri = 1;\n";
+        let qm_src = "#[cfg(all(unix, not(miri)))]\npub fn host_io() {}\n#[cfg(miri)]\npub fn host_io() {}\n";
+        let core_tst = "#[test]\nfn t() {\n#[cfg(not(miri))]\nlet ids = 0..10;\n#[cfg(miri)]\nlet ids = 0..2;\nassert!(ids.len() > 0);\n}\n";
+        wr(p, "safety-core/crates/up-core/src/lib.rs", core_src);
+        wr(p, "safety-core/crates/up-core/tests/smoke.rs", core_tst);
+        wr(p, "qm/crates/up-rust/src/lib.rs", qm_src);
         let out = run_b(p, "up-rust");
         assert_at(&out, "UP_CORE_DIAMOND_SKEW", ".", "distinct");
         for loc in [
-            "qm/crates/up-rust/src/lib.rs:2",
-            "qm/crates/up-rust/src/lib.rs:3",
-            "qm/crates/up-rust/tests/smoke.rs:4",
-            "qm/crates/up-rust/tests/smoke.rs:7",
-            "qm/crates/up-rust/tests/smoke.rs:10",
-            "qm/crates/up-rust/tests/smoke.rs:14",
+            "safety-core/crates/up-core/src/lib.rs:3",
+            "safety-core/crates/up-core/src/lib.rs:4",
         ] {
             assert_at(&out, "MIRI_CFG_EVASION", loc, "");
         }
         for ok in [
+            "safety-core/crates/up-core/src/lib.rs:2",
+            "safety-core/crates/up-core/src/lib.rs:6",
+            "safety-core/crates/up-core/tests/smoke.rs:3",
             "qm/crates/up-rust/src/lib.rs:1",
-            "qm/crates/up-rust/tests/smoke.rs:1",
-            "qm/crates/up-rust/tests/smoke.rs:3",
-            "qm/crates/up-rust/tests/smoke.rs:12",
+            "qm/crates/up-rust/src/lib.rs:3",
         ] {
             assert!(!has_at(&out, "MIRI_CFG_EVASION", ok, ""), "fp {ok}");
         }
@@ -2358,7 +2290,7 @@ mod tests {
                 profile: Some(profile),
                 registry: None,
             };
-            run(&args, &Ctx::new(dir.to_path_buf(), false)).unwrap()
+            run_with(&args, &Ctx::new(dir.to_path_buf(), false), &|_| None).unwrap()
         };
         let binding_toml = "[package]\nname = \"up-binding-core\"\nversion = \"0.1.0\"\n\
             edition.workspace = true\nrust-version.workspace = true\n\
@@ -2512,6 +2444,56 @@ mod tests {
     }
 
     #[test]
+    fn miri_scanner_checks_safety_core_src_only_and_handles_multiline_cfg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        mk_dual(root);
+        mk_ws(
+            root,
+            "safety-bindings",
+            "up-binding-core",
+            CORE_TOML,
+            "#![no_std]\n#[cfg(all(unix, not(miri)))]\npub fn page() -> usize { 4096 }\n#[cfg(any(not(unix), miri))]\npub fn page() -> usize { 4096 }\n",
+        );
+        wr(
+            root,
+            "safety-core/crates/up-core/src/lib.rs",
+            "#![no_std]\n// cfg(miri) in comment\nconst NOTE: &str = \"cfg(miri)\";\n#[cfg(\n    miri\n)]\npub fn bad() {}\n#[cfg_attr(not(miri), inline)]\npub fn also_bad() {}\n",
+        );
+        let out = run_b(root, "up-rust");
+        assert_at(
+            &out,
+            "MIRI_CFG_EVASION",
+            "safety-core/crates/up-core/src/lib.rs:4",
+            "",
+        );
+        assert_at(
+            &out,
+            "MIRI_CFG_EVASION",
+            "safety-core/crates/up-core/src/lib.rs:8",
+            "",
+        );
+        assert!(!has_at(
+            &out,
+            "MIRI_CFG_EVASION",
+            "safety-core/crates/up-core/src/lib.rs:2",
+            ""
+        ));
+        assert!(!has_at(
+            &out,
+            "MIRI_CFG_EVASION",
+            "safety-core/crates/up-core/src/lib.rs:3",
+            ""
+        ));
+        assert!(!has_at(
+            &out,
+            "MIRI_CFG_EVASION",
+            "safety-bindings/crates/up-binding-core/src/lib.rs:2",
+            ""
+        ));
+    }
+
+    #[test]
     fn boundary_scanner_handles_doc_uri_wildcard_multiline_forbid_and_miri() {
         let src = "//! let pattern: UUri = \"//*/FFFF/FFFF/FF/8001\".parse()?;\n\
             #![doc = \"https://example.org\"]\n\
@@ -2523,10 +2505,7 @@ mod tests {
             /// //*/\n";
         assert!(has_no_std_attr(src));
         assert!(has_forbid_unsafe_attr(src));
-        assert_eq!(scan_cfg_miri(src, false), vec![7]);
-
-        let test_src = "#[cfg_attr(miri, cfg(any()))]\n#[test]\nfn hidden_from_miri() {}\n";
-        assert_eq!(scan_cfg_miri(test_src, true), vec![1]);
+        assert_eq!(scan_safety_core_src_miri(src), vec![7]);
     }
 
     #[test]
@@ -2576,65 +2555,6 @@ mod tests {
         );
         let ok = run_b(p, "up-wire-e2e-rust");
         assert_eq!(ok.verdict, "PASS", "unexpected errors: {:?}", ok.errors);
-    }
-
-    #[test]
-    fn audits_miri_cfg_evasion_in_implicit_path_crate_outside_workspace() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path();
-        mk_dual(p);
-        wr(
-            p,
-            "safety-core/crates/up-core/Cargo.toml",
-            "[package]\nname = \"up-core\"\nversion = \"0.1.0\"\n\
-             edition.workspace = true\nrust-version.workspace = true\n\
-             [dependencies]\nup-helper = { path = \"../../../vendor/up-helper\", default-features = false }\n",
-        );
-        wr(
-            p,
-            "qm/crates/up-rust/Cargo.toml",
-            "[package]\nname = \"up-rust\"\nversion = \"0.1.0\"\nedition.workspace = true\n\
-             [dependencies]\nup-core.workspace = true\n\
-             up-helper = { path = \"../../../vendor/up-helper\", default-features = false }\n",
-        );
-        wr(
-            p,
-            "vendor/up-helper/Cargo.toml",
-            "[package]\nname = \"up-helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.88\"\n",
-        );
-        wr(
-            p,
-            "vendor/up-helper/src/lib.rs",
-            "#![no_std]\n#[cfg(miri)]\npub fn hidden() {}\n",
-        );
-        wr(
-            p,
-            "vendor/unused/src/lib.rs",
-            "#[cfg(miri)]\npub fn unreferenced() {}\n",
-        );
-
-        let out = run_b(p, "up-rust");
-        assert_at(
-            &out,
-            "MIRI_CFG_EVASION",
-            "vendor/up-helper/src/lib.rs:2",
-            "",
-        );
-        let hits = out
-            .errors
-            .iter()
-            .filter(|f| {
-                f.code == "MIRI_CFG_EVASION"
-                    && f.location.as_deref() == Some("vendor/up-helper/src/lib.rs:2")
-            })
-            .count();
-        assert_eq!(hits, 1, "expected deduplicated Miri hit: {:?}", out.errors);
-        assert!(!has_at(
-            &out,
-            "MIRI_CFG_EVASION",
-            "vendor/unused/src/lib.rs:1",
-            ""
-        ));
     }
 
     #[test]
@@ -2745,5 +2665,36 @@ mod tests {
         );
         let ok = run_b(p, "up-transport-dma-rust");
         assert_eq!(ok.verdict, "PASS", "unexpected errors: {:?}", ok.errors);
+    }
+
+    #[test]
+    fn isolated_boundary_runs_survive_poisoned_ci_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        mk_dual(p);
+        let ctx = Ctx::new(p.to_path_buf(), false);
+        let args = BoundaryArgs {
+            role: Some("up-rust".into()),
+            profile: None,
+            registry: None,
+        };
+
+        // Isolated test env passes even when the parent process sets poisoned CI/UP_REGISTRY vars.
+        let clean = run_with(&args, &ctx, &|_| None).unwrap();
+        assert_eq!(
+            clean.verdict, "PASS",
+            "unexpected errors: {:?}",
+            clean.errors
+        );
+
+        // Poisoned UP_REGISTRY via env_lookup fails closed with IO_ERROR.
+        let poisoned = |k: &str| match k {
+            "CI" => Some(OsString::from("true")),
+            "UP_REGISTRY" => Some(OsString::from("/tmp/nonexistent-reg.toml")),
+            "UP_REPO_ROLE" => Some(OsString::from("")),
+            _ => None,
+        };
+        let err = run_with(&args, &ctx, &poisoned).unwrap_err();
+        assert_eq!(err.failure.code, "IO_ERROR");
     }
 }

@@ -84,9 +84,11 @@ env -u MIMALLOC_PURGE_DELAY UV_USE_IO_URING=0 <command>
 
 ## Rust, Kani & Diagnostic Lanes
 
-### Kani `-Z uninit-checks` Fails on `Option` / `Drop` / `MaybeUninit`
-Replace `is_ok_and`, `is_none_or`, and `MaybeUninit::map` with explicit `match` blocks, and
-avoid borrowing padded `Option<NonZero*>` structs.
+### Kani `-Z uninit-checks` Fails on `Option` / `Result` / `Drop` / `MaybeUninit`
+Replace `is_ok_and`, `is_none_or`, `Result::is_ok`/`is_err`, and `MaybeUninit::map` with explicit
+`match` blocks, and avoid borrowing padded `Option<NonZero*>` or `Result<T, E>` enums. When a
+matched payload implements `Drop`, bind and move it out (`Ok(v) => { drop(v); ... }`) instead of
+`Ok(_)` so Kani does not emit `drop_in_place` over the padded `Result`.
 
 ### Diagnostic Lane `error[unlicensed]` (`rc=4`) / `unused_dependencies` / Rootless `cargo deny` (`rc=1`)
 - Set `license = "Apache-2.0"`, `edition = "2024"`, and bare `[workspace]` in the lane

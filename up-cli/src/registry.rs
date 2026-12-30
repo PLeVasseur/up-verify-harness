@@ -35,6 +35,7 @@ static BUILTIN_REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 pub enum WorkspaceProfile {
     PureCore,
     DualWorkspace,
+    #[serde(alias = "integration-proofs")]
     QmOnly,
     AuditedBinding,
     BootstrapOnly,

@@ -27,9 +27,10 @@ up boundary                                       # Workspace & wire-out layout 
 up slot -- up verify                              # Pooled run (pool.toml; --wait/--burst)
 ```
 
-Optional `up slot` flags: `--wait`, `--burst`, `--mem-max`, `--timeout`. Full `up verify` runs
-`elf` with `--qemu` by default unless overridden, and `miri` smart-skips pure-safe `no_std` crates
-with zero external dependencies.
+Optional `up slot` flags: `--wait`, `--burst`, `--mem-max`, `--timeout`. `up verify` and
+`up verify --stage elf` run `elf --qemu` unless `--fast` or `-- --no-qemu` is passed. `check32`
+checks `qm/` on `i686-unknown-linux-gnu` and `powerpc-unknown-linux-gnu` (`--all-targets`,
+`--all-features`); `miri` smart-skips pure-safe `no_std` crates with zero external dependencies.
 
 ### Proofs & Lean Spec Audit
 
@@ -44,14 +45,16 @@ up verify --stage lean [-- --root <MOD>]          # In up-spec-lean4 (build, aud
 `up proofs` auto-discovers `--spec` (no manual `--spec` needed normally) and runs `nanoda_bin`
 kernel replay by default (`--extract-only`, `--lake-only`, and `--no-nanoda` are dev-only and
 rejected in CI).
-In `up-spec-lean4`, `up verify` runs both `lean` and `boundary`; audit a single module with
-`up verify --stage lean -- --root <MOD>` (bare positional module args like `-- <MOD>` are
-rejected).
+In `up-spec-lean4`, `up verify` runs `lean` (building `lakefile.toml` `defaultTargets`,
+auto-discovering `UPProtocol`/`UPProtocolCI` roots for `spec-audit`, and running `nanoda_bin`
+~2m) plus `boundary` — do not redundantly run single-threaded `lake env leanchecker --fresh`
+locally (~15m). Scope a single module with `up verify --stage lean -- --root <MOD>` (always runs
+`nanoda_bin`; bare positional args like `-- <MOD>` are rejected).
 
 ### Bare-Metal ELF, Kani, Miri & Sanitizers
 
 ```sh
-up elf audit --qemu [--target <triple>]           # Bare-metal ELF + QEMU_EMULATED_ONLY
+up elf audit --qemu [--target <triple|csv>]       # Bare-metal ELF + QEMU_EMULATED_ONLY
 up elf scan <ELF...>                              # Offline static ELF scan
 up verify --stage kani --jobs 2 -- --harness <NAME> --exact
 up verify --stage miri
@@ -66,6 +69,8 @@ up git-hook pre-commit
 up git-hook commit-msg .git/COMMIT_EDITMSG
 up git-hook pre-push origin <URL>
 ```
+
+`core.hooksPath` auto-runs `pre-commit` (staged files only) and `commit-msg` on `git commit`.
 
 For local sibling overrides without editing `Cargo.toml`:
 
@@ -109,8 +114,9 @@ up verify --stage boundary,deny,diagnostics
 
 ### Toolchains & Git Rules
 
-- **Toolchains:** `+1.100.1` (`qm/`, `elf`, `diagnostics`), `+1.88.0` (MSRV / `safety-core/`),
-  `+nightly-2026-12-01` (Miri/sanitizers), Lean `v4.36.0`.
+- **Toolchains:** `+1.100.1` (`qm/`, `check32`, `elf`, `diagnostics`), `+1.88.0` (`safety-core/`,
+  `safety-bindings/`), `+nightly-2026-12-01` (Miri/sanitizers), Lean `v4.36.0` (inspect exact
+  per-workspace toolchains via `up verify --json` `meta.toolchains`).
 - **Forbidden:** `-j` or `-D` flags on `lake`, `.lake/packages` symlinks, and committed
   `[patch]` sections in `Cargo.toml`.
 - **Commits:** Conventional Commits with Eclipse DCO `Signed-off-by:`.

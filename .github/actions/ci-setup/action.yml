@@ -4,7 +4,7 @@ description: Per-lane GitHub Actions caching and bootstrap delegation for uProto
 
 inputs:
   lane:
-    description: "Lane: harness|fast|elf|diagnostics|proofs|miri-kani|lean"
+    description: "Lane: harness|fast|elf|diagnostics|proofs|miri|kani|miri-kani|lean"
     required: true
   harness-dir:
     description: "Checked-out harness directory"
@@ -37,7 +37,7 @@ inputs:
   release-tag:
     description: "Harness release tag for UP_RELEASE_BASE"
     required: false
-    default: "v2.0.1"
+    default: "v2.0.2"
   fork-git-org:
     description: "Optional GitHub org to overlay into cargo-deny allow-git"
     required: false
@@ -118,6 +118,7 @@ runs:
           up-spec-${{ runner.os }}-${{ runner.arch }}-${{
           env.UP_SPEC_PIN != '' && (hashFiles(env.UP_SPEC_PIN) || 'env-pin') ||
           hashFiles(format('{0}/proofs/SPEC_PIN.json', inputs.repo-dir || inputs.harness-dir),
+          format('{0}/proofs/integration/SPEC_PIN.json', inputs.repo-dir || inputs.harness-dir),
           format('{0}/registry/SPEC_PIN.json', inputs.harness-dir)) }}
 
     - name: Validate inputs and delegate setup to bootstrap.sh
@@ -132,7 +133,7 @@ runs:
         REQUIRE_NANODA: ${{ inputs.require-nanoda }}
         HARNESS_REPO: >-
           ${{ env.UP_HARNESS_REPO || inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}
-        RELEASE_TAG: ${{ env.UP_RELEASE_TAG || inputs.release-tag || 'v2.0.1' }}
+        RELEASE_TAG: ${{ env.UP_RELEASE_TAG || inputs.release-tag || 'v2.0.2' }}
         FORK_ORG: ${{ inputs.fork-git-org }}
         CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         GITHUB_TOKEN: ${{ github.token }}
@@ -306,19 +307,47 @@ runs:
             ;;
           proofs)
             spec_pin="${UP_SPEC_PIN:-$hdir/registry/SPEC_PIN.json}"
-            if [ -z "${UP_SPEC_PIN:-}" ] && [ -n "$REPO_DIR" ] &&
-              [ -f "$REPO_DIR/proofs/SPEC_PIN.json" ]; then
-              spec_pin="$(readlink -f -- "$REPO_DIR/proofs/SPEC_PIN.json")"
+            if [ -z "${UP_SPEC_PIN:-}" ] && [ -n "$REPO_DIR" ]; then
+              if [ ! -e "$REPO_DIR/safety-core" ] &&
+                [ ! -f "$REPO_DIR/proofs/lakefile.toml" ] &&
+                [ ! -f "$REPO_DIR/proofs/lakefile.lean" ] &&
+                { [ -f "$REPO_DIR/proofs/integration/lakefile.toml" ] ||
+                  [ -f "$REPO_DIR/proofs/integration/lakefile.lean" ]; } &&
+                [ -f "$REPO_DIR/proofs/integration/SPEC_PIN.json" ]; then
+                spec_pin="$(readlink -f -- "$REPO_DIR/proofs/integration/SPEC_PIN.json")"
+              elif [ -f "$REPO_DIR/proofs/SPEC_PIN.json" ]; then
+                spec_pin="$(readlink -f -- "$REPO_DIR/proofs/SPEC_PIN.json")"
+              elif [ ! -e "$REPO_DIR/safety-core" ] &&
+                [ ! -f "$REPO_DIR/proofs/lakefile.toml" ] &&
+                [ ! -f "$REPO_DIR/proofs/lakefile.lean" ] &&
+                [ -f "$REPO_DIR/proofs/integration/SPEC_PIN.json" ]; then
+                spec_pin="$(readlink -f -- "$REPO_DIR/proofs/integration/SPEC_PIN.json")"
+              fi
             fi
             export UP_SPEC_PIN="$spec_pin"
             printf 'UP_SPEC_PIN=%s\n' "$spec_pin" >>"$GITHUB_ENV"
             bs_args+=(--tier 2)
             ;;
-          miri-kani)
+          miri)
             bs_args+=(--tier 0)
-            if [ -z "$REPO_DIR" ] || [ -d "$REPO_DIR/safety-bindings" ] ||
-              grep -rqE --exclude-dir=.git --exclude-dir=target --exclude-dir=.lake \
-                --include='*.rs' 'cfg\(.*kani|kani::proof' "$REPO_DIR"; then
+            ;;
+          kani | miri-kani)
+            bs_args+=(--tier 0)
+            want_kani=false
+            if [ -z "$REPO_DIR" ] || [ -d "$REPO_DIR/safety-bindings" ]; then
+              want_kani=true
+            elif [ -d "$REPO_DIR/safety-core" ]; then
+              while IFS= read -r -d '' rs; do
+                if grep -qE 'kani::proof|cfg(_attr)?\(' -- "$rs"; then
+                  want_kani=true
+                  break
+                fi
+              done < <(
+                grep -rlZF --exclude-dir=.git --exclude-dir=target --exclude-dir=.lake \
+                  --include='*.rs' -- 'kani' "$REPO_DIR/safety-core" || true
+              )
+            fi
+            if [ "$want_kani" = "true" ]; then
               bs_args+=(--with-kani)
             fi
             ;;
@@ -355,7 +384,26 @@ runs:
             fi
           fi
         fi
-        printf '%s\n' "$HOME/.local/share/up/bin" >>"$GITHUB_PATH"
+        kani_bin=""
+        up_bin_dir="$HOME/.local/share/up/bin"
+        up_bin_real="$(readlink -f -- "$up_bin_dir" 2>/dev/null || printf '%s' "$up_bin_dir")"
+        if [ -x "$up_bin_dir/kani-driver" ]; then
+          kani_real="$(readlink -f -- "$up_bin_dir/kani-driver" 2>/dev/null || true)"
+          if [ -n "$kani_real" ] && [ -d "${kani_real%/*}" ] &&
+            [ "${kani_real%/*}" != "$up_bin_real" ]; then
+            kani_bin="${kani_real%/*}"
+          fi
+        fi
+        if [ -z "$kani_bin" ]; then
+          kani_ver="$(sed -n 's/^KANI_VER=//p' "$hdir/scripts/bootstrap.sh" | head -n 1)"
+          if [ -n "$kani_ver" ] && [ -d "${KANI_HOME:-$HOME/.kani}/kani-${kani_ver}/bin" ]; then
+            kani_bin="${KANI_HOME:-$HOME/.kani}/kani-${kani_ver}/bin"
+          fi
+        fi
+        if [ -n "$kani_bin" ]; then
+          printf '%s\n' "$kani_bin" >>"$GITHUB_PATH"
+        fi
+        printf '%s\n' "$up_bin_dir" >>"$GITHUB_PATH"
 
         if [ -n "$REPO_DIR" ] && [ "$CARGO_CACHE_HIT" != "true" ]; then
           for mf in "$REPO_DIR/safety-core/Cargo.toml" "$REPO_DIR/safety-bindings/Cargo.toml"; do

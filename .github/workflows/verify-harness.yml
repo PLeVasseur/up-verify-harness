@@ -39,7 +39,7 @@ jobs:
           repo-dir: ""
           build-up: "false"
           harness-repo: "${{ github.repository }}"
-          release-tag: "v2.0.1"
+          release-tag: "v2.0.2"
 
       - name: Check hygiene, scripts, TOML, up-cli build, leak gate, and self-verify
         shell: bash
@@ -212,7 +212,7 @@ jobs:
           build-up: "false"
           require-nanoda: "false"
           harness-repo: "${{ github.repository }}"
-          release-tag: "v2.0.1"
+          release-tag: "v2.0.2"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

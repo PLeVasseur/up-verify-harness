@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# `up-verify-harness` (`v2.0.1`)
+# `up-verify-harness` (`v2.0.2`)
 
 Rust and Lean 4 verification harness for uProtocol Rust crates and Lean 4 specifications.
 Provides the `up` CLI (`up-cli/`) and standalone Lean 4.36 auditor (`up-lean-check`),
@@ -56,7 +56,7 @@ them automatically without shadowing your `~/.local/bin` tools or `elan` default
   - `1`: Tier 0 plus locked `.mise.toml` tools.
   - `2` / `all`: Tier 1 plus Lean 4.36, Charon, Aeneas, `nanoda_bin`, and a source-built
     `up-lean-check` (requires `glibc >= 2.30`; fetches from `UP_RELEASE_BASE`, defaulting to
-    `v2.0.1`, or from `--offline-mirror <DIR>`).
+    `v2.0.2`, or from `--offline-mirror <DIR>`).
   - `3` (or `--with-kani`): adds Kani.
 - **Cloning repositories:** run `./up-verify-harness/scripts/clone-all.sh` (default org:
   `eclipse-uprotocol`; git hooks enabled by default). Supported flags include `--only <csv>`,
@@ -101,8 +101,9 @@ bare-metal targets.
 **`up verify` stages:**
 
 - `--fast` runs `boundary`, `fmt`, `clippy`, `nextest`, and `machete`.
-- Full `up verify` adds `doc`, `deny`, `hack`, plus Tier 2+ `proofs`, `elf` (runs `--qemu` by
-  default unless overridden), `kani`, `check32`, `miri` (smart-skips pure-safe `no_std` crates
+- Full `up verify` adds `doc`, `deny`, `hack`, plus Tier 2+ `proofs`, `elf` (`up verify` and
+  `up verify --stage elf` run `--qemu` unless `--fast` or `-- --no-qemu`), `kani`, `check32`
+  (`qm/` on `i686`/`powerpc`, `--all-targets`), `miri` (smart-skips pure-safe `no_std` crates
   with zero external deps), and `lean` as applicable to the repository profile.
 - Opt-in stages (never run by default or `--fast`): `asan`, `tsan`, `diagnostics`.
 
@@ -119,7 +120,7 @@ up boundary                                       # Workspace & wire-out layout 
 up proofs                                         # Auto-discovers --spec (override: --spec <DIR>)
 up proofs --update --extract-only                 # Refresh Aeneas .lean before proofs (dev-only)
 up proofs --lake-only --root <MOD>                # Fast Lake-only single-module build (dev-only)
-up elf audit --qemu [--target <triple>]           # Bare-metal audit + QEMU smoke
+up elf audit --qemu [--target <triple|csv>]       # Bare-metal audit + QEMU smoke
 up elf scan target/audit.elf                      # Offline static ELF scan
 up git-hook pre-commit                            # Staged delta check
 up git-hook commit-msg .git/COMMIT_EDITMSG        # Commit message & DCO check
@@ -170,9 +171,10 @@ up verify --stage boundary,deny,diagnostics
 - **Aeneas reserved names (12):** avoid `ok`, `fail`, `div`, `cont`, `done`, `lift`, `loop`,
   `massert`, `panic`, `undef`, `some`, and `none` in extracted Rust code.
 - **Lean specification (`up-spec-lean4`):** run `up verify` or `up verify --stage lean`
-  inside `up-spec-lean4` to run the Lake build, `up-lean-check spec-audit`, `nanoda_bin`
-  replay, and environment scrubbing together. Audit a single module with `-- --root <MOD>`
-  (bare positional module arguments like `-- <MOD>` are rejected):
+  inside `up-spec-lean4` to build `lakefile.toml` `defaultTargets`, auto-discover
+  `UPProtocol`/`UPProtocolCI` roots for `spec-audit`, and run `nanoda_bin` replay (~2m; no need
+  to redundantly run single-threaded `lake env leanchecker --fresh` locally, ~15m). Audit a
+  single module with `-- --root <MOD>` (bare positional args like `-- <MOD>` are rejected):
 
 ```sh
 up verify --stage lean
@@ -187,7 +189,8 @@ up verify --stage lean -- --root <MOD>
 
 ### Git Hooks (`up git-hook`)
 
-Defaults validate Conventional Commits, Eclipse DCO `Signed-off-by: Name <email>`
+With `core.hooksPath` set, `git commit` auto-runs `pre-commit` (staged files only) and
+`commit-msg`. Defaults validate Conventional Commits, Eclipse DCO `Signed-off-by: Name <email>`
 (`UP_DCO_SIGNER` overrides), secrets, and `5 MiB` blobs. Optional flags add
 `--config git-guard.toml` and `--deny-file <PATH>`.
 

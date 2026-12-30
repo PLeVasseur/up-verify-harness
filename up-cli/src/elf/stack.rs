@@ -115,6 +115,11 @@ struct Insn<'a> {
 type TextSec<'a> = (&'a str, Vec<(u64, String)>, Vec<Insn<'a>>);
 type NodeMap = BTreeMap<u64, (u64, String, BTreeSet<u64>)>;
 
+fn is_mapping_symbol(raw: &str) -> bool {
+    let head = raw.split('.').next().unwrap_or(raw);
+    matches!(head, "$d" | "$t" | "$a" | "$x") || raw.starts_with("$xrv")
+}
+
 fn parse_text_disasm(text: &str, isa: Isa) -> Vec<TextSec<'_>> {
     let (mut secs, mut cur): (Vec<TextSec<'_>>, Option<TextSec<'_>>) = (Vec::new(), None);
     let cmt = match isa {
@@ -136,8 +141,10 @@ fn parse_text_disasm(text: &str, isa: Isa) -> Vec<TextSec<'_>> {
         if let Some((a_s, nm)) = t.strip_suffix(">:").and_then(|r| r.split_once(" <"))
             && let Ok(a) = u64::from_str_radix(a_s, 16)
         {
-            let a = if isa.is_arm_family() { a & !1 } else { a };
-            labels.push((a, demangle_symbol(nm)));
+            if !is_mapping_symbol(nm) {
+                let a = if isa.is_arm_family() { a & !1 } else { a };
+                labels.push((a, demangle_symbol(nm)));
+            }
             continue;
         }
         let Some((a_s, after)) = t.split_once(':') else {
@@ -202,6 +209,23 @@ fn parse_reg(t: &str, pfx: char, max: u8, aliases: &str, off: u8) -> Option<u8> 
 fn arm_reg(tok: &str) -> Option<u8> {
     let t = tok.trim().trim_end_matches('!').to_ascii_lowercase();
     parse_reg(&t, 'r', 15, "sb sl fp ip sp lr pc", 9)
+}
+
+fn is_arm_pc_pop(rest: &str) -> bool {
+    let mut it = rest.split(',').map(str::trim);
+    let (Some(dst), Some(base), Some(off), None) = (it.next(), it.next(), it.next(), it.next())
+    else {
+        return false;
+    };
+    arm_reg(dst) == Some(15)
+        && base
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .map(str::trim)
+            .filter(|s| !s.ends_with('!'))
+            .and_then(arm_reg)
+            == Some(13)
+        && signed_int(off) == Some(4)
 }
 
 fn rv_reg(tok: &str) -> Option<u8> {
@@ -655,7 +679,7 @@ fn resolve_rv32_jalr(
                 Some((d, t)) => (rv_reg(d)?, t),
                 None => (1, i.rest),
             };
-            let (b, o) = parse_rv_bo(t)?;
+            let (b, o) = parse_rv_bo(t).or_else(|| Some((rv_reg(t)?, 0)))?;
             (rd, b, o)
         }
         _ => return None,
@@ -805,8 +829,7 @@ impl Graph<'_> {
                         }
                     }
                     "ldr" if arm_reg(f) == Some(15) => {
-                        let s = i.rest.replace(' ', "").to_ascii_lowercase();
-                        if cond || !s.ends_with("[sp],#4") {
+                        if cond || !is_arm_pc_pop(i.rest) {
                             self.ierr(ICT, "indirect PC ldr", o, i);
                         }
                     }
@@ -1300,6 +1323,46 @@ mod tests {
 80000100 <_start>:
 80000100:	jalr ra, 0(a0)
 80000104:	ret
+"#;
+        assert!(
+            analyze_stack_from_disasm(&a, bad_d, t, 4096, "rv32.elf")
+                .errors
+                .iter()
+                .any(|e| e.code == "INDIRECT_CALL")
+        );
+    }
+
+    #[test]
+    fn rv32_jalr_zero_offset_bare_register_and_ret_work() {
+        let t = find_target("riscv32imac-unknown-none-elf").unwrap();
+        let a = make_audit(
+            t,
+            0x8000_0100,
+            &[
+                ("_start", 0x8000_0100, 0x10, Some(16)),
+                ("callee", 0x8000_1104, 0x10, Some(32)),
+            ],
+        );
+        let ok_d = r#"Disassembly of section .text:
+80000100 <_start>:
+80000100:	addi sp, sp, -16
+80000104:	auipc t1, 0x1
+80000108:	jalr t1
+8000010c:	jalr zero, ra
+80001104 <callee>:
+80001104:	addi sp, sp, -32
+80001108:	addi sp, sp, 32
+8000110c:	jalr zero, ra
+"#;
+        let ok = analyze_stack_from_disasm(&a, ok_d, t, 4096, "rv32.elf");
+        assert!(ok.ok, "unexpected errors: {:?}", ok.errors);
+        assert_eq!(ok.call_bytes, 48);
+        assert_eq!(ok.total_bytes, 192);
+
+        let bad_d = r#"Disassembly of section .text:
+80000100 <_start>:
+80000100:	jalr t1
+80000104:	jalr zero, ra
 "#;
         assert!(
             analyze_stack_from_disasm(&a, bad_d, t, 4096, "rv32.elf")
@@ -2141,5 +2204,172 @@ mod tests {
                 && e.message
                     .contains("ELF entry is 0x0 and neither 0x0 nor `_start` found")
         }));
+    }
+
+    #[test]
+    fn mapping_symbols_do_not_split_function_bodies_or_truncate_stack() {
+        let thumb = find_target("thumbv7em-none-eabihf").unwrap();
+        let ss = encode_ss32(&[(0x101, 8), (0x111, 32), (0x141, 4096)]);
+        let elf_bytes = build_elf32(&Elf32Opts {
+            entry: 0x101,
+            text_vaddr: 0x100,
+            text_size: 0x60,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[
+                ("$t", 0x100, 0, elf::STT_NOTYPE, false),
+                ("_start", 0x101, 0x08, elf::STT_FUNC, false),
+                ("worker", 0x111, 0x18, elf::STT_FUNC, false),
+                ("$t.1", 0x118, 0, elf::STT_NOTYPE, false),
+                ("$d.0", 0x120, 0, elf::STT_NOTYPE, false),
+                ("$t.2", 0x140, 0, elf::STT_NOTYPE, false),
+                ("heavy", 0x141, 0x08, elf::STT_FUNC, false),
+            ],
+            ss: &ss,
+        });
+        let audit = audit_elf_bytes(&elf_bytes, Some(thumb), false, "thumb_map.elf").unwrap();
+        assert!(audit.errors.is_empty(), "{:?}", audit.errors);
+        let thumb_disasm = r#"Disassembly of section .text:
+00000100 <$t>:
+00000100 <_start>:
+ 100:	bl 0x110 <worker>
+ 104:	bx lr
+00000110 <worker>:
+ 110:	push {r7, lr}
+ 114:	ldr r0, [pc, #0x8]
+00000118 <$t.1>:
+ 118:	bl 0x140 <heavy>
+ 11c:	pop {r7, pc}
+00000120 <$d.0>:
+ 120:	.word 0xdeadbeef
+00000140 <$t.2>:
+00000140 <heavy>:
+ 140:	bx lr
+"#;
+        let overflow = analyze_stack_from_disasm(&audit, thumb_disasm, thumb, 4096, "thumb.elf");
+        assert!(
+            !overflow.ok
+                && overflow
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "STACK_BUDGET_EXCEEDED"),
+            "expected STACK_BUDGET_EXCEEDED, got ok={} call={} errs={:?}",
+            overflow.ok,
+            overflow.call_bytes,
+            overflow.errors
+        );
+        assert_eq!(overflow.call_bytes, 8 + 32 + 4096);
+        let ok = analyze_stack_from_disasm(&audit, thumb_disasm, thumb, 8192, "thumb.elf");
+        assert!(ok.ok, "unexpected errors: {:?}", ok.errors);
+        assert_eq!(ok.call_bytes, 4136);
+
+        let arm = find_target("armv7r-none-eabihf").unwrap();
+        let mut arm_audit = make_audit(
+            arm,
+            0x200,
+            &[
+                ("_start", 0x200, 0x18, Some(16)),
+                ("callee", 0x220, 0x08, Some(512)),
+            ],
+        );
+        arm_audit
+            .map_syms
+            .insert(".text".into(), vec![(0x200, false), (0x210, true)]);
+        let arm_disasm = r#"Disassembly of section .text:
+00000200 <_start>:
+ 200:	push {r4, lr}
+00000204 <$a.0>:
+ 204:	bl 0x220 <callee>
+ 208:	pop {r4, pc}
+00000210 <$d.0>:
+ 210:	.word 0x12345678
+00000220 <callee>:
+ 220:	bx lr
+"#;
+        let arm_rep = analyze_stack_from_disasm(&arm_audit, arm_disasm, arm, 4096, "arm.elf");
+        assert!(arm_rep.ok, "unexpected errors: {:?}", arm_rep.errors);
+        assert_eq!(arm_rep.call_bytes, 528);
+
+        let a64 = find_target("aarch64-unknown-none-softfloat").unwrap();
+        let mut a64_audit = make_audit(
+            a64,
+            0x4000_0100,
+            &[
+                ("_start", 0x4000_0100, 0x18, Some(16)),
+                ("callee", 0x4000_0120, 0x08, Some(256)),
+            ],
+        );
+        a64_audit.map_syms.insert(
+            ".text".into(),
+            vec![(0x4000_0100, false), (0x4000_0110, true)],
+        );
+        let a64_disasm = r#"Disassembly of section .text:
+0000000040000100 <_start>:
+40000100:	stp x29, x30, [sp, #-0x10]!
+0000000040000104 <$x.0>:
+40000104:	bl 0x40000120 <callee>
+40000108:	ldp x29, x30, [sp], #0x10
+4000010c:	ret
+0000000040000110 <$d.0>:
+40000110:	.word 0xfeedface
+0000000040000120 <callee>:
+40000120:	ret
+"#;
+        let a64_rep = analyze_stack_from_disasm(&a64_audit, a64_disasm, a64, 4096, "a64.elf");
+        assert!(a64_rep.ok, "unexpected errors: {:?}", a64_rep.errors);
+        assert_eq!(a64_rep.call_bytes, 272);
+    }
+
+    #[test]
+    fn thumb2_ldr_w_pc_sp_hex_immediate_epilogue_is_accepted() {
+        let thumb = find_target("thumbv7em-none-eabihf").unwrap();
+        let audit = make_audit(
+            thumb,
+            0x100,
+            &[
+                ("_start", 0x100, 0x08, Some(8)),
+                ("epilogue_fn", 0x110, 0x10, Some(16)),
+            ],
+        );
+        for ok_insn in [
+            "ldr.w pc, [sp], #0x4",
+            "ldr.w\tpc,\t[sp],\t#0x4",
+            "ldr.w pc, [sp], #4",
+        ] {
+            let ok_disasm = format!(
+                "Disassembly of section .text:\n00000100 <_start>:\n 100:\tbl 0x110 <epilogue_fn>\n 104:\tbx lr\n00000110 <epilogue_fn>:\n 110:\tpush.w {{lr}}\n 114:\tmovs r0, #0\n 116:\t{ok_insn}\n"
+            );
+            let rep = analyze_stack_from_disasm(&audit, &ok_disasm, thumb, 4096, "thumb_epi.elf");
+            assert!(
+                rep.ok,
+                "unexpected errors for `{ok_insn}`: {:?}",
+                rep.errors
+            );
+            assert_eq!(rep.call_bytes, 24);
+        }
+
+        for bad_insn in [
+            "ldrne.w pc, [sp], #0x4",
+            "ldr.w pc, [sp], #0x8",
+            "ldr.w pc, [sp, #0x4]",
+            "ldr.w pc, [r0], #0x4",
+            "ldr.w pc, [sp!], #0x4",
+        ] {
+            let bad_disasm = format!(
+                "Disassembly of section .text:\n00000100 <_start>:\n 100:\tbl 0x110 <epilogue_fn>\n 104:\tbx lr\n00000110 <epilogue_fn>:\n 110:\t{bad_insn}\n"
+            );
+            let bad_rep =
+                analyze_stack_from_disasm(&audit, &bad_disasm, thumb, 4096, "thumb_bad.elf");
+            assert!(
+                bad_rep
+                    .errors
+                    .iter()
+                    .any(|e| e.code == "INDIRECT_CONTROL_TRANSFER"),
+                "expected INDIRECT_CONTROL_TRANSFER for `{bad_insn}`, got {:?}",
+                bad_rep.errors
+            );
+        }
     }
 }

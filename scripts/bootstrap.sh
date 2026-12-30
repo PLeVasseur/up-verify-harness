@@ -8,7 +8,7 @@ RUST_MSRV=1.88.0
 RUST_NIGHTLY=nightly-2026-12-01
 RUST_CHARON=nightly-2026-11-25
 KANI_VER=0.69.0
-UP_VER=v2.0.1
+UP_VER=v2.0.2
 MISE_MIN_VER=2026.12.18
 NANODA_MIN_VER=0.4.31
 NANODA_REPO="https://github.com/ammkrn/nanoda_lib"
@@ -227,13 +227,28 @@ SPEC_SHA12=""
 LEAN_TC=""
 LEAN_VER=""
 LEAN_KEY=""
+SPEC_FORK_REPO=""
 SPEC_UPSTREAM_BASE=""
 SPEC_RELEASE_BASE=""
 if [ "${NEED_TIER2}" -eq 1 ] || [ "${ONLY_NANODA}" -eq 1 ]; then
   if [ -n "${UP_SPEC_PIN:-}" ]; then
     SPEC_PIN="${UP_SPEC_PIN}"
+  elif [ -n "${REPO_DIR:-}" ] &&
+    [ ! -e "${REPO_DIR}/safety-core" ] &&
+    [ ! -f "${REPO_DIR}/proofs/lakefile.toml" ] &&
+    [ ! -f "${REPO_DIR}/proofs/lakefile.lean" ] &&
+    { [ -f "${REPO_DIR}/proofs/integration/lakefile.toml" ] ||
+      [ -f "${REPO_DIR}/proofs/integration/lakefile.lean" ]; } &&
+    [ -f "${REPO_DIR}/proofs/integration/SPEC_PIN.json" ]; then
+    SPEC_PIN="${REPO_DIR}/proofs/integration/SPEC_PIN.json"
   elif [ -n "${REPO_DIR:-}" ] && [ -f "${REPO_DIR}/proofs/SPEC_PIN.json" ]; then
     SPEC_PIN="${REPO_DIR}/proofs/SPEC_PIN.json"
+  elif [ -n "${REPO_DIR:-}" ] &&
+    [ ! -e "${REPO_DIR}/safety-core" ] &&
+    [ ! -f "${REPO_DIR}/proofs/lakefile.toml" ] &&
+    [ ! -f "${REPO_DIR}/proofs/lakefile.lean" ] &&
+    [ -f "${REPO_DIR}/proofs/integration/SPEC_PIN.json" ]; then
+    SPEC_PIN="${REPO_DIR}/proofs/integration/SPEC_PIN.json"
   else
     SPEC_PIN="${HARNESS_DIR}/registry/SPEC_PIN.json"
   fi
@@ -260,19 +275,33 @@ EOF
     if [ -n "${SPEC_TAG}" ]; then
       SPEC_UPSTREAM_BASE="${SPEC_REPO}/releases/download/${SPEC_TAG}"
     fi
+    case "${UP_RELEASE_BASE}" in
+      https://github.com/*/up-verify-harness/releases/download/*)
+        spec_org="${UP_RELEASE_BASE#https://github.com/}"
+        spec_org="${spec_org%%/up-verify-harness/releases/download/*}"
+        case "${spec_org}" in
+          '' | '.' | '..' | */* | *[!A-Za-z0-9._-]*)
+            :
+            ;;
+          *)
+            if [ "https://github.com/${spec_org}/up-spec-lean4" != "${SPEC_REPO}" ]; then
+              SPEC_FORK_REPO="https://github.com/${spec_org}/up-spec-lean4"
+            fi
+            ;;
+        esac
+        ;;
+      *)
+        :
+        ;;
+    esac
     if [ -n "${UP_SPEC_RELEASE_BASE}" ]; then
       SPEC_RELEASE_BASE="${UP_SPEC_RELEASE_BASE}"
     elif [ -n "${SPEC_TAG}" ]; then
-      case "${UP_RELEASE_BASE}" in
-        https://github.com/*/up-verify-harness/releases/download/*)
-          spec_org="${UP_RELEASE_BASE#https://github.com/}"
-          spec_org="${spec_org%%/up-verify-harness/releases/download/*}"
-          SPEC_RELEASE_BASE="https://github.com/${spec_org}/up-spec-lean4/releases/download/${SPEC_TAG}"
-          ;;
-        *)
-          SPEC_RELEASE_BASE="${SPEC_UPSTREAM_BASE}"
-          ;;
-      esac
+      if [ -n "${SPEC_FORK_REPO}" ]; then
+        SPEC_RELEASE_BASE="${SPEC_FORK_REPO}/releases/download/${SPEC_TAG}"
+      else
+        SPEC_RELEASE_BASE="${SPEC_UPSTREAM_BASE}"
+      fi
     fi
     LEAN_VER="${LEAN_TC##*:}"
     LEAN_KEY="$(printf '%s' "${LEAN_TC}" | sed 's|/|--|g; s|:|---|g')"
@@ -306,8 +335,9 @@ if [ "${DRY_RUN}" -eq 1 ]; then
       "${UP_DATA}" "${LINK_LOCAL_BIN}"
   fi
   if [ "${NEED_TIER2}" -eq 1 ]; then
-    printf '[DRY-RUN] tier-2: Charon %s, Lean %s (pin=%s, spec_base=%s), ' \
-      "${RUST_CHARON}" "${LEAN_TC}" "${SPEC_PIN}" "${SPEC_RELEASE_BASE:-none}"
+    printf '[DRY-RUN] tier-2: Charon %s, Lean %s (pin=%s, spec_base=%s, spec_repo=%s), ' \
+      "${RUST_CHARON}" "${LEAN_TC}" "${SPEC_PIN}" "${SPEC_RELEASE_BASE:-none}" \
+      "${SPEC_FORK_REPO:-${SPEC_REPO}}"
     printf 'nanoda_bin, up-lean-check, aeneas, pkgs=%s, spec=%s\n' \
       "${UP_LAKE_PACKAGES_DIR:-${UP_DATA}/lean-packages-${LEAN_VER}}" \
       "${UP_SPEC_DIR:-${XDG_CACHE}/up/spec-${SPEC_SHA12}}"
@@ -762,7 +792,20 @@ build_spec_from_source() {
   mkdir -p -- "${bsf_work}"
   printf 'bootstrap.sh: building up-spec-lean4@%s from source...\n' "${SPEC_SHA12}" >&2
   git -C "${bsf_work}" init -q
-  git -C "${bsf_work}" fetch --depth 1 "${SPEC_REPO}.git" "${SPEC_COMMIT}"
+  bsf_fetched=0
+  if [ -n "${SPEC_FORK_REPO}" ] && [ "${SPEC_FORK_REPO}" != "${SPEC_REPO}" ]; then
+    if GIT_TERMINAL_PROMPT=0 git -C "${bsf_work}" fetch --depth 1 \
+      "${SPEC_FORK_REPO}.git" "${SPEC_COMMIT}" 2>/dev/null; then
+      bsf_fetched=1
+    else
+      printf 'bootstrap.sh: NOTE: %s.git unavailable for %s; falling back to %s.git\n' \
+        "${SPEC_FORK_REPO}" "${SPEC_SHA12}" "${SPEC_REPO}" >&2
+    fi
+  fi
+  if [ "${bsf_fetched}" -eq 0 ]; then
+    GIT_TERMINAL_PROMPT=0 git -C "${bsf_work}" fetch --depth 1 \
+      "${SPEC_REPO}.git" "${SPEC_COMMIT}"
+  fi
   git -C "${bsf_work}" checkout --quiet --detach FETCH_HEAD
   lean_jobs="$(resolve_lean_jobs)"
   env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \

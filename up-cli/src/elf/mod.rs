@@ -188,18 +188,15 @@ fn run_audit(args: &ElfAuditArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
     check_budget(args.stack_budget, "audit")?;
     let selected = targets::resolve_targets(&args.target)?;
     let tc = build::discover_toolchain()?;
-    let subject = build::discover_subject(&ctx.repo, args.crate_dir.as_deref(), args.qemu)?;
+    let (subjects, skipped) =
+        build::discover_subjects_with_skips(&ctx.repo, args.crate_dir.as_deref(), args.qemu)?;
     let cache_root = build::resolve_cache_root(args.target_dir.as_deref(), &tc.rustc_key);
     let jobs = resolve_jobs(args.jobs);
-    let (workers, cargo_jobs) = compute_worker_jobs(jobs, selected.len());
-    let cfg = BuildCfg {
-        tc: &tc,
-        subject: &subject,
-        cache_root: &cache_root,
-        stack_budget: args.stack_budget,
-        build_smoke: args.qemu,
-        cargo_jobs,
-    };
+    let tasks: Vec<_> = subjects
+        .iter()
+        .flat_map(|subject| selected.iter().map(move |&target| (subject, target)))
+        .collect();
+    let (workers, cargo_jobs) = compute_worker_jobs(jobs, tasks.len());
     let next = AtomicUsize::new(0);
     let res = Mutex::new(BTreeMap::new());
     thread::scope(|s| {
@@ -207,7 +204,17 @@ fn run_audit(args: &ElfAuditArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&tgt) = selected.get(i) else { break };
+                    let Some(&(subject, tgt)) = tasks.get(i) else {
+                        break;
+                    };
+                    let cfg = BuildCfg {
+                        tc: &tc,
+                        subject,
+                        cache_root: &cache_root,
+                        stack_budget: args.stack_budget,
+                        build_smoke: args.qemu,
+                        cargo_jobs,
+                    };
                     let r = audit_one(&cfg, tgt);
                     if let Ok(mut g) = res.lock() {
                         g.insert(i, r);
@@ -217,24 +224,51 @@ fn run_audit(args: &ElfAuditArgs, ctx: &Ctx) -> Result<RunOutcome, CliError> {
         }
     });
     let (mut checks, mut errors, mut metas) = (Vec::new(), Vec::new(), Vec::new());
-    for (_, entry) in res.into_inner().unwrap_or_else(|p| p.into_inner()) {
-        let (c, e, m) = entry?;
+    for (i, entry) in res.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        let (mut c, mut e, mut m) = entry?;
+        if subjects.len() > 1 {
+            let (subject, target) = tasks[i];
+            let name = &subject.package_name;
+            for check in &mut c {
+                if let Some((stage, _)) = check.id.split_once('/') {
+                    check.id = format!("{stage}/{name}/{}", target.triple);
+                }
+            }
+            for err in &mut e {
+                err.message = format!("{name}: {}", err.message);
+            }
+            m["crate_name"] = json!(name);
+            m["probe_path"] = json!(rel_path_label(&ctx.repo, &subject.probe_path));
+            if let Some(path) = &subject.smoke_path {
+                m["smoke_path"] = json!(rel_path_label(&ctx.repo, path));
+            }
+        }
         checks.extend(c);
         errors.extend(e);
         metas.push(m);
     }
+    for name in skipped {
+        checks.push(CheckResult::skip(
+            format!("elf/{name}"),
+            0,
+            "no declared ELF probe",
+        ));
+    }
     let mut out = finish("audit", &ctx.repo, checks, errors, t0, args.stack_budget)
         .with_meta("toolchain", json!(tc.channel))
-        .with_meta("crate_name", json!(subject.package_name))
-        .with_meta(
-            "probe_path",
-            json!(rel_path_label(&ctx.repo, &subject.probe_path)),
-        )
         .with_meta("qemu_enabled", json!(args.qemu))
         .with_meta("workers", json!(workers))
         .with_meta("targets", Value::Array(metas));
-    if let Some(smoke_path) = &subject.smoke_path {
-        out = out.with_meta("smoke_path", json!(rel_path_label(&ctx.repo, smoke_path)));
+    if let [subject] = subjects.as_slice() {
+        out = out
+            .with_meta("crate_name", json!(subject.package_name))
+            .with_meta(
+                "probe_path",
+                json!(rel_path_label(&ctx.repo, &subject.probe_path)),
+            );
+        if let Some(smoke_path) = &subject.smoke_path {
+            out = out.with_meta("smoke_path", json!(rel_path_label(&ctx.repo, smoke_path)));
+        }
     }
     Ok(out)
 }
