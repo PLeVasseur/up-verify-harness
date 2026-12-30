@@ -168,6 +168,7 @@ chk() {
 chk_host_opt() {
   chk curl 0 "install curl (needed for online bootstrap; optional with --mirror)"
   chk shfmt 0 "install shfmt (optional; shell script formatting)"
+  chk actionlint 0 "install actionlint (optional; GitHub Actions workflow lint)"
   chk rg 0 "install ripgrep (optional; fast workspace search)"
 }
 

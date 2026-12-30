@@ -1120,7 +1120,7 @@ if [ "${NEED_TIER1}" -eq 1 ] && [ "${SKIP_TIER1}" -eq 0 ]; then
     if [ -z "${pre_mpaths}" ]; then
       need_mise_unpack=1
     else
-      for tool in just shellcheck taplo cargo-deny cargo-nextest cargo-hack cargo-machete; do
+      for tool in just shellcheck shfmt actionlint taplo cargo-deny cargo-nextest cargo-hack cargo-machete; do
         if ! PATH="${pre_mpaths}" command -v "${tool}" >/dev/null 2>&1; then
           need_mise_unpack=1
           break
@@ -1144,7 +1144,7 @@ if [ "${NEED_TIER1}" -eq 1 ] && [ "${SKIP_TIER1}" -eq 0 ]; then
   )"
   mpaths="${mpaths%:}"
   [ -n "${mpaths}" ] || die "mise bin-paths returned empty PATH" 1
-  for tool in just shellcheck taplo cargo-deny cargo-nextest cargo-hack cargo-machete; do
+  for tool in just shellcheck shfmt actionlint taplo cargo-deny cargo-nextest cargo-hack cargo-machete; do
     tool_path="$(PATH="${mpaths}" command -v "${tool}")" || die "mise tool missing: ${tool}" 1
     expose "${tool_path}" "${tool}"
   done

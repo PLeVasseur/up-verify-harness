@@ -45,12 +45,14 @@ jobs:
         with:
           path: repo
           fetch-depth: "${{ github.event_name == 'pull_request' && '0' || '1' }}"
+          persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "${{ inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}"
           ref: "${{ inputs.harness-ref }}"
           path: harness
+          persist-credentials: false
 
       - uses: ./harness/.github/actions/ci-setup
         with:

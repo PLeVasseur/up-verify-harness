@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve and validate release tag
         id: meta
@@ -71,18 +72,6 @@ jobs:
             exit 1
           fi
           printf 'tag=%s\npublish=%s\n' "$tag" "$publish" >>"$GITHUB_OUTPUT"
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.rustup
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            up-cli/target
-          key: >-
-            release-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{
-            hashFiles('up-cli/Cargo.lock', '.github/workflows/release.yml') }}
-          restore-keys: "release-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-"
 
       - name: Build, verify, and pack static musl binaries
         shell: bash
@@ -123,7 +112,7 @@ jobs:
             local fdesc
             fdesc="$(file "$bin")"
             if ! grep -Eq 'static(ally|-pie) linked' <<<"$fdesc" ||
-              readelf -l "$bin" | grep -q 'INTERP'; then
+              grep -q 'INTERP' < <(readelf -l "$bin"); then
               echo "::error::Non-static binary (${fdesc}): $bin"
               exit 1
             fi

@@ -31,6 +31,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: "${{ github.event_name == 'pull_request' && '0' || '1' }}"
+          persist-credentials: false
+
+      - name: Check REUSE 3.3 licensing compliance
+        uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
+
+      - name: Audit workflows with zizmor
+        uses: zizmorcore/zizmor-action@1e39f8d373aa54ec2f761ee0c382a90848d21b38 # v0.10.0
+        with:
+          online-audits: "false"
+          advanced-security: "false"
+          annotations: "true"
+          config: ".github/zizmor.yml"
 
       - uses: ./.github/actions/ci-setup
         with:
@@ -80,32 +92,10 @@ jobs:
             exit 1
           fi
 
-          if ! command -v shfmt >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends shfmt
-          fi
           shellcheck -S style scripts/* git-hooks/* UpLeanCheck/tests/*.sh
           shfmt -d -i 2 -ci scripts/*.sh git-hooks/* UpLeanCheck/tests/*.sh
+          actionlint -shellcheck="$(command -v shellcheck)"
           taplo check config/*.toml .mise.toml REUSE.toml
-
-          # G1: REUSE 3.3 license files + .gitignore SPDX headers
-          while IFS= read -r lic_id; do
-            if [ ! -s "LICENSES/${lic_id}.txt" ]; then
-              echo "::error::Missing REUSE license text: LICENSES/${lic_id}.txt"
-              exit 1
-            fi
-          done < <(
-            taplo get -f REUSE.toml -o json \
-              | jq -er '[.annotations[]? | .["SPDX-License-Identifier"] // empty] | unique | .[]'
-          )
-          bad_gi="$(
-            git ls-files '.gitignore' '**/.gitignore' \
-              | xargs -r grep -L 'SPDX-License-Identifier:' || true
-          )"
-          if [ -n "$bad_gi" ]; then
-            printf '::error::Missing SPDX header in .gitignore:\n%s\n' "$bad_gi"
-            exit 1
-          fi
 
           # G2: POSIX dash syntax, UP_VER/toolchain parity, pack-lean-spec round-trip
           for f in scripts/*.sh git-hooks/*; do
@@ -202,6 +192,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/ci-setup
         with:
@@ -214,7 +206,8 @@ jobs:
           harness-repo: "${{ github.repository }}"
           release-tag: "v2.0.2"
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: UpLeanCheck/.lake/build
           key: >-

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# zizmor offline workflow security audit configuration.
+rules:
+  self-repository:
+    ignore:
+      # `./harness/.github/actions/ci-setup` refers to a separate repository checkout at `harness/`.
+      - verify-reusable.yml
+      - verify-lean.yml
+      # Self-testing harness checkout invokes `./.github/actions/ci-setup` directly.
+      - verify-harness.yml
+  cache-poisoning:
+    ignore:
+      # verify-harness.yml is read-only (publishes zero artifacts) and skips cache on refs/tags/.
+      - verify-harness.yml

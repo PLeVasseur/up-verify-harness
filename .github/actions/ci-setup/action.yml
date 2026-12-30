@@ -46,6 +46,22 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Detect Kani harnesses before caching
+      id: kani-probe
+      if: inputs.lane == 'kani' || inputs.lane == 'miri-kani'
+      shell: bash
+      env:
+        REPO_DIR: ${{ inputs.repo-dir }}
+      run: |
+        set -euo pipefail
+        want=false
+        if [ -z "$REPO_DIR" ] || [ -d "$REPO_DIR/safety-bindings" ]; then want=true; fi
+        if [ "$want" = "false" ] && [ -d "$REPO_DIR/safety-core" ] &&
+          grep -qE 'kani::proof|cfg(_attr)?\([^)]*\bkani\b' < <(find "$REPO_DIR/safety-core" \
+            \( -name .git -o -name target -o -name .lake \) -prune -o -type f -name '*.rs' \
+            -exec sed -E 's|/\*[^*]*\*+([^/*][^*]*\*+)*/||g; s|//.*||' {} +); then want=true; fi
+        printf 'want_kani=%s\n' "$want" >>"$GITHUB_OUTPUT"
+
     - name: Cache rustup, mise, up CLI, and Kani
       if: inputs.lane != 'lean' || inputs.build-up == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -53,12 +69,14 @@ runs:
         path: |
           ~/.rustup
           ~/.local/share/up/bin
+          ~/.local/share/up/config
           ~/.local/share/up/toolchains/up
           ~/.local/share/up/toolchains/mise
           ~/.local/share/mise
-          ~/.kani
+          ${{ steps.kani-probe.outputs.want_kani == 'true' && '~/.kani' || '' }}
         key: >-
           up-rustup-${{ runner.os }}-${{ runner.arch }}-${{ inputs.lane }}-${{
+          steps.kani-probe.outputs.want_kani || 'na' }}-${{
           hashFiles(format('{0}/scripts/bootstrap.sh', inputs.harness-dir),
           format('{0}/mise.lock', inputs.harness-dir),
           format('{0}/.mise.toml', inputs.harness-dir),
@@ -104,6 +122,8 @@ runs:
           inputs.lean-toolchain }}-${{ inputs.require-nanoda }}-${{
           hashFiles(format('{0}/lean-toolchain', inputs.repo-dir || inputs.harness-dir),
           format('{0}/proofs/lean-toolchain', inputs.repo-dir || inputs.harness-dir),
+          format('{0}/proofs/integration/lean-toolchain', inputs.repo-dir || inputs.harness-dir),
+          format('{0}/proofs/lake-manifest.json', inputs.repo-dir || inputs.harness-dir),
           format('{0}/UpLeanCheck/**', inputs.harness-dir),
           format('{0}/scripts/bootstrap.sh', inputs.harness-dir)) }}
 
@@ -135,10 +155,11 @@ runs:
           ${{ env.UP_HARNESS_REPO || inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}
         RELEASE_TAG: ${{ env.UP_RELEASE_TAG || inputs.release-tag || 'v2.0.2' }}
         FORK_ORG: ${{ inputs.fork-git-org }}
+        WANT_KANI: ${{ steps.kani-probe.outputs.want_kani }}
         CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         GITHUB_TOKEN: ${{ github.token }}
         MISE_GITHUB_TOKEN: ${{ github.token }}
-      run: |
+      run: | # zizmor: ignore[github-env]
         set -euo pipefail
         hdir="$(cd "$HARNESS_DIR" && pwd)"
 
@@ -182,7 +203,8 @@ runs:
 
         default_release_base="https://github.com/${HARNESS_REPO}/releases/download/${RELEASE_TAG}"
         export UP_RELEASE_BASE="${UP_RELEASE_BASE:-${default_release_base}}"
-        mkdir -p "$HOME/.local/bin" "$HOME/.local/share/up/bin" "$HOME/.cache/up/elf-target"
+        elf_cache="${XDG_CACHE_HOME:-${HOME}/.cache}/up/elf-target"
+        mkdir -p "$HOME/.local/bin" "$HOME/.local/share/up/bin" "$elf_cache"
         if [ -f "$hdir/registry/SPEC_PIN.json" ]; then
           install -Dm0644 -- \
             "$hdir/registry/SPEC_PIN.json" \
@@ -214,7 +236,7 @@ runs:
           "UP_RELEASE_BASE=${UP_RELEASE_BASE}" \
           "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$jobs}" \
           "LEAN_NUM_THREADS=${LEAN_NUM_THREADS:-$lean_jobs}" \
-          "UP_ELF_CACHE_DIR=${HOME}/.cache/up/elf-target" >>"$GITHUB_ENV"
+          "UP_ELF_CACHE_DIR=${elf_cache}" >>"$GITHUB_ENV"
         if [ -f "$hdir/registry/repo-profiles.json" ]; then
           printf 'UP_REGISTRY=%s\n' "$hdir/registry/repo-profiles.json" >>"$GITHUB_ENV"
         fi
@@ -333,21 +355,7 @@ runs:
             ;;
           kani | miri-kani)
             bs_args+=(--tier 0)
-            want_kani=false
-            if [ -z "$REPO_DIR" ] || [ -d "$REPO_DIR/safety-bindings" ]; then
-              want_kani=true
-            elif [ -d "$REPO_DIR/safety-core" ]; then
-              while IFS= read -r -d '' rs; do
-                if grep -qE 'kani::proof|cfg(_attr)?\(' -- "$rs"; then
-                  want_kani=true
-                  break
-                fi
-              done < <(
-                grep -rlZF --exclude-dir=.git --exclude-dir=target --exclude-dir=.lake \
-                  --include='*.rs' -- 'kani' "$REPO_DIR/safety-core" || true
-              )
-            fi
-            if [ "$want_kani" = "true" ]; then
+            if [ "${WANT_KANI:-false}" = "true" ]; then
               bs_args+=(--with-kani)
             fi
             ;;
@@ -378,6 +386,10 @@ runs:
         if [ -n "${UP_SPEC_PIN:-}" ] && [ -f "${UP_SPEC_PIN}" ]; then
           pin_tc="$(jq -r '.lean_toolchain // empty' "${UP_SPEC_PIN}" 2>/dev/null || true)"
           if [ -n "$pin_tc" ]; then
+            if ! [[ "$pin_tc" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+              echo "::error::Invalid SPEC_PIN lean_toolchain: $pin_tc"
+              exit 1
+            fi
             pin_key="$(printf '%s' "$pin_tc" | sed 's|/|--|g; s|:|---|g')"
             if [ -d "$HOME/.elan/toolchains/${pin_key}/bin" ]; then
               printf '%s\n' "$HOME/.elan/toolchains/${pin_key}/bin" >>"$GITHUB_PATH"

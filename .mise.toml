@@ -23,6 +23,8 @@ _.path = [
 # Pinned stock CLI tools
 "aqua:casey/just" = "1.60.0"
 "aqua:koalaman/shellcheck" = "0.12.0"
+"aqua:mvdan/sh" = "3.15.0"
+"aqua:rhysd/actionlint" = "1.7.12"
 "aqua:tamasfe/taplo" = "0.10.0"
 "aqua:EmbarkStudios/cargo-deny" = "0.22.3"
 "github:nextest-rs/nextest" = { version = "0.9.154", version_prefix = "cargo-nextest-", libc = "musl" }

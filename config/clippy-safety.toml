@@ -22,4 +22,6 @@ allow-indexing-slicing-in-tests = true
 disallowed-methods = [
   { path = "core::mem::forget", reason = "leaking owned values bypasses Drop cleanup, violates linear resource accounting, and breaks formal extraction semantics; consume or explicitly release the handle instead" },
   { path = "core::hint::spin_loop", reason = "busy-wait spin loops break bounded WCET and deterministic single-threaded execution in pure #![no_std] safety-core crates; return a retry/backpressure status instead" },
+  { path = "core::fmt::Formatter::pad", reason = "Formatter::pad pulls padding/alignment formatting logic into bare-metal safety crates; write fixed-format output directly with Formatter::write_str or write! instead" },
+  { path = "std::fmt::Formatter::pad", reason = "Formatter::pad pulls padding/alignment formatting logic into bare-metal safety crates; write fixed-format output directly with Formatter::write_str or write! instead" },
 ]
