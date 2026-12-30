@@ -8,7 +8,7 @@ RUST_MSRV=1.88.0
 RUST_NIGHTLY=nightly-2026-12-01
 RUST_CHARON=nightly-2026-11-25
 KANI_VER=0.69.0
-UP_VER=v2.0.0
+UP_VER=v2.0.1
 MISE_MIN_VER=2026.12.18
 NANODA_MIN_VER=0.4.31
 NANODA_REPO="https://github.com/ammkrn/nanoda_lib"
@@ -653,25 +653,32 @@ ensure_nanoda() {
   nanoda=""
   if nanoda_ok "${nanoda_dir}/nanoda_bin"; then
     nanoda="${nanoda_dir}/nanoda_bin"
-  elif [ -n "${lean_bin:-}" ] && nanoda_ok "${lean_bin}/nanoda_bin"; then
-    nanoda="${lean_bin}/nanoda_bin"
-  elif [ -d "${ELAN_DIR}/toolchains" ]; then
-    find "${ELAN_DIR}/toolchains" -maxdepth 3 -path '*/bin/nanoda_bin' \
-      2>/dev/null | sort -Vr >"${TMP_DIR}/nanoda-cands" || true
-    while IFS= read -r cand; do
-      if [ -n "${cand}" ] && nanoda_ok "${cand}"; then
-        nanoda="${cand}"
-        break
-      fi
-    done <"${TMP_DIR}/nanoda-cands"
-  fi
-  if [ -z "${nanoda}" ]; then
-    if fetch_any \
-      "nanoda-v${NANODA_MIN_VER}-${MUSL}.tar.zst" \
-      "nanoda-${MUSL}.tar.zst" \
-      "nanoda-${TRIPLE}.tar.zst" \
-      "nanoda-${TRIPLE}.tar.gz"; then
-      unpack_atomic "${nanoda_dir}" nanoda_bin "${ARC}" 1
+  elif fetch_any \
+    "nanoda-v${NANODA_MIN_VER}-${MUSL}.tar.zst" \
+    "nanoda-${MUSL}.tar.zst" \
+    "nanoda-${TRIPLE}.tar.zst" \
+    "nanoda-${TRIPLE}.tar.gz"; then
+    unpack_atomic "${nanoda_dir}" nanoda_bin "${ARC}" 1
+    nanoda="${nanoda_dir}/nanoda_bin"
+  else
+    nanoda_src=""
+    if [ -n "${lean_bin:-}" ] && nanoda_ok "${lean_bin}/nanoda_bin"; then
+      nanoda_src="${lean_bin}/nanoda_bin"
+    elif [ -d "${ELAN_DIR}/toolchains" ]; then
+      find "${ELAN_DIR}/toolchains" -maxdepth 3 -path '*/bin/nanoda_bin' \
+        2>/dev/null | sort -Vr >"${TMP_DIR}/nanoda-cands" || true
+      while IFS= read -r cand; do
+        if [ -n "${cand}" ] && nanoda_ok "${cand}"; then
+          nanoda_src="${cand}"
+          break
+        fi
+      done <"${TMP_DIR}/nanoda-cands"
+    fi
+    if [ -n "${nanoda_src}" ]; then
+      stage_init "${nanoda_dir}"
+      mkdir -p -- "${STAGE}"
+      install -m 0755 -- "${nanoda_src}" "${STAGE}/nanoda_bin"
+      stage_commit "${nanoda_dir}" 1
       nanoda="${nanoda_dir}/nanoda_bin"
     elif [ -n "${MIRROR}" ]; then
       die "missing nanoda-v${NANODA_MIN_VER}-${MUSL}.tar.zst in mirror: ${MIRROR}" 1
@@ -1151,6 +1158,7 @@ if [ "${WITH_KANI}" -eq 1 ]; then
   expose "${kdir}/bin/kani-driver" kani-driver
 fi
 
-printf 'bootstrap.sh: complete (tier=%s). Add %s/bin:%s/bin:%s/bin:%s to PATH,\n' \
-  "${TIER}" "${UP_DATA}" "${CARGO_DIR}" "${ELAN_DIR}" "${LOCAL_BIN}"
-printf 'then run %s/doctor.sh\n' "${SCRIPT_DIR}"
+printf 'bootstrap.sh: complete (tier=%s). up is exposed at %s/up (private toolchains live in %s).\n' \
+  "${TIER}" "${LOCAL_BIN}" "${UP_DATA}"
+printf 'Ensure %s is on PATH (default on most Linux distros), then run %s/doctor.sh\n' \
+  "${LOCAL_BIN}" "${SCRIPT_DIR}"

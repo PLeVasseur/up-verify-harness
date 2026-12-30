@@ -16,9 +16,9 @@
 
 ## Environment
 
-- Keep `${XDG_DATA_HOME:-$HOME/.local/share}/up/bin` ahead of `$HOME/.local/bin` on `PATH`
-  (`bootstrap.sh` installs all shims there without clobbering `~/.local/bin` or global
-  `rustup`/`elan` defaults).
+- Ensure `$HOME/.local/bin` is on `PATH` (`bootstrap.sh` links `$HOME/.local/bin/up` and keeps
+  pinned internal toolchains private under `${XDG_DATA_HOME:-$HOME/.local/share}/up` without
+  clobbering `~/.local/bin` or global `rustup`/`elan` defaults).
 - For optional `up slot` resource pooling, copy `config/pool.example.toml` to
   `${XDG_CONFIG_HOME:-$HOME/.config}/up/pool.toml`.
 

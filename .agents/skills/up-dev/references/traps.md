@@ -138,12 +138,12 @@ printf 'HEAD %s refs/heads/%s %s\n' "$LOCAL_SHA" "$BRANCH" "$REMOTE_SHA" \
 ```
 
 ### `up` Not Found After `bootstrap.sh`
-Add `${XDG_DATA_HOME:-$HOME/.local/share}/up/bin` ahead of `$HOME/.local/bin` in your shell
-rc (e.g. `~/.bashrc` or `~/.zshrc`) and source it:
+Ensure `$HOME/.local/bin` is on `PATH` (default on Ubuntu/Debian `~/.profile`) so `up` resolves via
+`$HOME/.local/bin/up`; `up` resolves its private pinned toolchains under
+`${XDG_DATA_HOME:-$HOME/.local/share}/up` automatically without adding `up/bin` to your global `PATH`:
 
 ```sh
-export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.cargo/bin:\
-$HOME/.elan/bin:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ### `up slot` Exits `75`

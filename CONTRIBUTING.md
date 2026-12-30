@@ -21,10 +21,10 @@
 
 ## Pre-PR Verification
 
-Ensure `${XDG_DATA_HOME:-$HOME/.local/share}/up/bin` precedes `$HOME/.local/bin` on `PATH`
-(placed there by `scripts/bootstrap.sh` without overwriting existing `~/.local/bin` tools or
-global defaults). To configure optional slot pooling, copy `config/pool.example.toml` to
-`${XDG_CONFIG_HOME:-$HOME/.config}/up/pool.toml`.
+Ensure `$HOME/.local/bin` is on `PATH` so `up` resolves via `$HOME/.local/bin/up` (`scripts/bootstrap.sh`
+keeps pinned internal toolchains private under `${XDG_DATA_HOME:-$HOME/.local/share}/up` without
+overwriting existing `~/.local/bin` tools or global defaults). To configure optional slot pooling, copy
+`config/pool.example.toml` to `${XDG_CONFIG_HOME:-$HOME/.config}/up/pool.toml`.
 
 ### Harness Self-Checks (Inside `up-verify-harness`)
 

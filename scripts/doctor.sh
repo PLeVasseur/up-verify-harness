@@ -130,10 +130,10 @@ KANI_DIR="${KANI_HOME:-${HOME}/.kani}/kani-0.69.0"
 KANI_BIN="${KANI_DIR}/bin"
 
 ORIG_PATH="${PATH:-}"
-doc_path="${UP_DATA}/bin:${UP_DATA}/toolchains/up/bin:${UP_DATA}/toolchains/nanoda"
+doc_path="${UP_DATA}/toolchains/nanoda:${UP_DATA}/toolchains/up/bin"
 doc_path="${doc_path}:${UP_DATA}/toolchains/up-lean-check:${UP_DATA}/toolchains/aeneas"
-doc_path="${doc_path}:${UP_DATA}/toolchains/mise/bin:${CARGO_BIN}:${LEAN_BIN}:${KANI_BIN}"
-doc_path="${doc_path}:${LOCAL_BIN}"
+doc_path="${doc_path}:${UP_DATA}/bin:${UP_DATA}/toolchains/mise/bin:${CARGO_BIN}:${LEAN_BIN}"
+doc_path="${doc_path}:${KANI_BIN}:${LOCAL_BIN}"
 PATH="${doc_path}:${PATH}"
 export PATH
 
@@ -277,29 +277,13 @@ check_rust() {
   fi
 }
 
-up_bin_dir="${UP_DATA}/bin"
-up_bin_real="$(readlink -f -- "${up_bin_dir}" 2>/dev/null || printf '%s' "${up_bin_dir}")"
-elan_bin_dir="${ELAN_HOME:-${HOME}/.elan}/bin"
-case ":${ORIG_PATH}:" in
-  *":${up_bin_dir}:"* | *":${up_bin_real}:"*)
-    pre_up="${ORIG_PATH%%"${up_bin_dir}"*}"
-    if [ "${pre_up}" = "${ORIG_PATH}" ]; then
-      pre_up="${ORIG_PATH%%"${up_bin_real}"*}"
-    fi
-    case ":${pre_up}:" in
-      *":${LOCAL_BIN}:"* | *":${elan_bin_dir}:"*)
-        miss "PATH" "${LOCAL_BIN} or ${elan_bin_dir} precedes ${up_bin_dir}" 0 \
-          "export PATH=\"${up_bin_dir}:\$PATH\""
-        ;;
-      *)
-        ok "PATH" "${up_bin_dir}"
-        ;;
-    esac
-    ;;
-  *)
-    miss "PATH" "${up_bin_dir} not on PATH" 0 "export PATH=\"${up_bin_dir}:\$PATH\""
-    ;;
-esac
+if up_orig="$(PATH="${ORIG_PATH}" command -v up 2>/dev/null)" && [ -f "${up_orig}" ] &&
+  [ -x "${up_orig}" ]; then
+  ok "PATH" "up -> ${up_orig}"
+else
+  miss "PATH" "up not found on PATH (expected ${LOCAL_BIN}/up)" 0 \
+    "export PATH=\"${LOCAL_BIN}:\$PATH\""
+fi
 
 if [ "${SPEC_PIN_MISSING}" -eq 1 ]; then
   miss "UP_SPEC_PIN" "file not found: ${SPEC_PIN}" 1 "unset UP_SPEC_PIN or fix path"

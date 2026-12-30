@@ -37,7 +37,7 @@ inputs:
   release-tag:
     description: "Harness release tag for UP_RELEASE_BASE"
     required: false
-    default: "v2.0.0"
+    default: "v2.0.1"
   fork-git-org:
     description: "Optional GitHub org to overlay into cargo-deny allow-git"
     required: false
@@ -132,7 +132,7 @@ runs:
         REQUIRE_NANODA: ${{ inputs.require-nanoda }}
         HARNESS_REPO: >-
           ${{ env.UP_HARNESS_REPO || inputs.harness-repo || 'eclipse-uprotocol/up-verify-harness' }}
-        RELEASE_TAG: ${{ env.UP_RELEASE_TAG || inputs.release-tag || 'v2.0.0' }}
+        RELEASE_TAG: ${{ env.UP_RELEASE_TAG || inputs.release-tag || 'v2.0.1' }}
         FORK_ORG: ${{ inputs.fork-git-org }}
         CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         GITHUB_TOKEN: ${{ github.token }}

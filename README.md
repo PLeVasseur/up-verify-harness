@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# `up-verify-harness` (`v2.0.0`)
+# `up-verify-harness` (`v2.0.1`)
 
 Rust and Lean 4 verification harness for uProtocol Rust crates and Lean 4 specifications.
 Provides the `up` CLI (`up-cli/`) and standalone Lean 4.36 auditor (`up-lean-check`),
@@ -33,16 +33,15 @@ For bare-metal QEMU smoke tests, also install `qemu-system-arm qemu-system-riscv
 git clone https://github.com/eclipse-uprotocol/up-verify-harness
 ./up-verify-harness/scripts/doctor.sh --pre-install
 ./up-verify-harness/scripts/bootstrap.sh
-export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.cargo/bin:\
-$HOME/.elan/bin:$HOME/.local/bin:$PATH"
 
 # 2-repo quickstart (or use clone-all.sh below)
 git clone https://github.com/eclipse-uprotocol/up-rust
 ./up-verify-harness/scripts/doctor.sh
 ```
 
-Add the `export PATH=...` line to your shell rc (and source it) so `up/bin` stays ahead of
-`$HOME/.local/bin` in new shells.
+`bootstrap.sh` links `$HOME/.local/bin/up` (already on `PATH` on standard Linux distros) and keeps
+pinned internal toolchains private under `${XDG_DATA_HOME:-$HOME/.local/share}/up` so `up` resolves
+them automatically without shadowing your `~/.local/bin` tools or `elan` defaults.
 
 ### Setup Notes & Tiers
 
@@ -57,7 +56,7 @@ Add the `export PATH=...` line to your shell rc (and source it) so `up/bin` stay
   - `1`: Tier 0 plus locked `.mise.toml` tools.
   - `2` / `all`: Tier 1 plus Lean 4.36, Charon, Aeneas, `nanoda_bin`, and a source-built
     `up-lean-check` (requires `glibc >= 2.30`; fetches from `UP_RELEASE_BASE`, defaulting to
-    `v2.0.0`, or from `--offline-mirror <DIR>`).
+    `v2.0.1`, or from `--offline-mirror <DIR>`).
   - `3` (or `--with-kani`): adds Kani.
 - **Cloning repositories:** run `./up-verify-harness/scripts/clone-all.sh` (default org:
   `eclipse-uprotocol`; git hooks enabled by default). Supported flags include `--only <csv>`,
@@ -78,8 +77,6 @@ just -f ../up-verify-harness/justfile status <root>
 git clone "$MIRROR/git/up-verify-harness.git"
 ./up-verify-harness/scripts/bootstrap.sh \
   --offline-mirror "$MIRROR" --tier all --with-kani
-export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/up/bin:$HOME/.cargo/bin:\
-$HOME/.elan/bin:$HOME/.local/bin:$PATH"
 ./up-verify-harness/scripts/clone-all.sh --fork-base "$MIRROR/git"
 ```
 
