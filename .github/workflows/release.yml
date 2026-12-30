@@ -91,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           need_apt=0
-          for b in jq zstd strings file; do
+          for b in jq zstd strings readelf file; do
             if ! command -v "$b" >/dev/null 2>&1; then
               need_apt=1
             fi
@@ -115,8 +115,19 @@ jobs:
           musl_flags+=" --remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/build-cargo"
           musl_flags+=" --remap-path-prefix=${PWD}=/build-src"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$musl_flags"
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$musl_flags"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${musl_flags} -C relocation-model=static"
           cargo "+${RUST_VERSION}" fetch --locked --manifest-path up-cli/Cargo.toml
+
+          verify_static_bin() {
+            local bin="$1"
+            local fdesc
+            fdesc="$(file "$bin")"
+            if ! grep -Eq 'static(ally|-pie) linked' <<<"$fdesc" ||
+              readelf -l "$bin" | grep -q 'INTERP'; then
+              echo "::error::Non-static binary (${fdesc}): $bin"
+              exit 1
+            fi
+          }
 
           allowed_orgs='eclipse-uprotocol|eclipse-score|example-org'
           allowed_orgs+='|rust-lang|rust-lang-nursery|rustsec|leanprover'
@@ -209,10 +220,7 @@ jobs:
             cargo "+${RUST_VERSION}" build --offline --release --locked \
               --target "$target" --manifest-path up-cli/Cargo.toml
             bin="up-cli/target/${target}/release/up"
-            if ! grep -Eq 'static(-pie)? linked' < <(file "$bin"); then
-              echo "::error::Non-static binary: $bin"
-              exit 1
-            fi
+            verify_static_bin "$bin"
             if [ "$target" = "x86_64-unknown-linux-musl" ]; then
               "$bin" --version
               "$bin" --help >/dev/null
@@ -261,7 +269,7 @@ jobs:
           nanoda_flags="${musl_flags} --remap-path-prefix=${nanoda_src}=/build-nanoda"
           nanoda_flags+=" --remap-path-prefix=${tmp}=/build-tmp"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$nanoda_flags"
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$nanoda_flags"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${nanoda_flags} -C relocation-model=static"
           cargo "+${RUST_VERSION}" fetch --locked --manifest-path "$nanoda_src/Cargo.toml"
 
           for target in "${targets[@]}"; do
@@ -269,10 +277,7 @@ jobs:
               --target "$target" --bin nanoda_bin \
               --manifest-path "$nanoda_src/Cargo.toml"
             nbin="${nanoda_src}/target/${target}/release/nanoda_bin"
-            if ! grep -Eq 'static(-pie)? linked' < <(file "$nbin"); then
-              echo "::error::Non-static binary: $nbin"
-              exit 1
-            fi
+            verify_static_bin "$nbin"
             if [ "$target" = "x86_64-unknown-linux-musl" ]; then
               nver="$("$nbin" --help | sed -n '1s/^nanoda_bin \([0-9][0-9.]*\).*/\1/p')"
               if [ "$nver" != "$NANODA_VERSION" ]; then
