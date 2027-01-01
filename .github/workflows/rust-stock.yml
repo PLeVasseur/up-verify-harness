@@ -238,6 +238,7 @@ jobs:
       - name: Build and run up-elf-check
         shell: bash
         env:
+          MANIFEST: "${{ inputs.manifest-path }}"
           CRATE_DIR: "${{ inputs.elf-crate-dir }}"
           PROBE_FILE: "${{ inputs.elf-probe }}"
           SMOKE_FILE: "${{ inputs.elf-smoke }}"
@@ -250,6 +251,7 @@ jobs:
             echo "::error::elf-crate-dir is required when run-elf=true"
             exit 1
           fi
+          cargo "+${RUST_ELF_TOOLCHAIN}" fetch --locked --manifest-path "repo/${MANIFEST}"
           cargo "+${RUST_ELF_TOOLCHAIN}" build --release --locked \
             --manifest-path tools/up-elf-check/Cargo.toml --bin up-elf-check
           args=(audit --crate-dir "repo/${CRATE_DIR}" --target "$ELF_TARGETS" --stack-budget "$STACK_BUDGET")
