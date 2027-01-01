@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_VERSION: "1.88.0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: "never"
+  UP_DISCLOSURES: >-
+    PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
+    QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
+
+jobs:
+  rust:
+    name: up-elf-check (+1.88.0) & compliance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check REUSE licensing compliance
+        uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
+
+      - name: Audit workflows with zizmor
+        uses: zizmorcore/zizmor-action@1e39f8d373aa54ec2f761ee0c382a90848d21b38 # v0.10.0
+        with:
+          online-audits: "false"
+          advanced-security: "false"
+          annotations: "true"
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_VERSION}" --profile minimal \
+            --component rustfmt --component clippy
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            up-elf-check/target
+          key: >-
+            up-elf-check-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{
+            hashFiles('up-elf-check/Cargo.lock') }}
+          restore-keys: >-
+            up-elf-check-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
+
+      - name: Format, clippy, and test up-elf-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo "+${RUST_VERSION}" fmt --manifest-path up-elf-check/Cargo.toml --check
+          cargo "+${RUST_VERSION}" clippy --manifest-path up-elf-check/Cargo.toml \
+            --locked --all-targets -- -D warnings
+          cargo "+${RUST_VERSION}" test --manifest-path up-elf-check/Cargo.toml --locked
+
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: |
+          printf '### ci (rust)\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+  lean:
+    name: UpLeanCheck (Lean 4.36.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            UpLeanCheck/.lake/build
+          key: >-
+            up-lean-check-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('UpLeanCheck/lean-toolchain', 'UpLeanCheck/lakefile.toml',
+            'UpLeanCheck/lake-manifest.json', 'UpLeanCheck/UpLeanCheck/**/*.lean') }}
+          restore-keys: >-
+            up-lean-check-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('UpLeanCheck/lean-toolchain') }}-
+
+      - name: Install elan and pinned Lean toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          if ! command -v elan >/dev/null 2>&1; then
+            case "$(uname -m)" in
+              x86_64)
+                triple=x86_64-unknown-linux-gnu
+                esha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+                ;;
+              aarch64 | arm64)
+                triple=aarch64-unknown-linux-gnu
+                esha=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
+                ;;
+              *)
+                echo "::error::Unsupported arch: $(uname -m)"
+                exit 1
+                ;;
+            esac
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
+              --connect-timeout 30 --max-time 300 --retry 2 \
+              -fsSL -o "$tmp/elan.tgz" \
+              "https://github.com/leanprover/elan/releases/download/v4.5.0/elan-${triple}.tar.gz"
+            printf '%s  %s\n' "$esha" "$tmp/elan.tgz" | sha256sum -c --strict -
+            tar -xzf "$tmp/elan.tgz" -C "$tmp" --no-same-owner --no-same-permissions
+            "$tmp/elan-init" -y --no-modify-path --default-toolchain none
+          fi
+          tc="$(tr -d '[:space:]' <UpLeanCheck/lean-toolchain)"
+          elan toolchain install "$tc"
+          elan default "$tc"
+          printf '%s\n' "$HOME/.elan/bin" >>"$GITHUB_PATH"
+
+      - name: Build UpLeanCheck and run negative controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          shellcheck -S style UpLeanCheck/tests/run_negative_controls.sh
+          (
+            cd UpLeanCheck
+            LAKE_NO_CACHE=1 LAKE_ARTIFACT_CACHE=false LAKE_RESTORE_ARTIFACTS=false \
+              ELAN_AUTO_INSTALL=0 UV_USE_IO_URING=0 \
+              lake --no-cache --wfail build
+          )
+          UpLeanCheck/.lake/build/bin/up-lean-check --version
+          ./UpLeanCheck/tests/run_negative_controls.sh \
+            UpLeanCheck/.lake/build/bin/up-lean-check
+
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: |
+          printf '### ci (lean)\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"

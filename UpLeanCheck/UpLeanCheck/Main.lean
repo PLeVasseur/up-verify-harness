@@ -1,7 +1,7 @@
 /-
 SPDX-License-Identifier: Apache-2.0
-UpLeanCheck.Main — Crisp CLI entrypoint (`--version`, `proofs`, `spec-audit`, `--json`, `--jobs N`).
-Reports ALL errors at once with deterministic ordering and zero extra `Lean.*` imports.
+UpLeanCheck.Main — Minimal CLI (`--version`, `proofs`, `spec-audit`, `--json`).
+Audits compiled `.olean` kernel environments with zero source-text parsing.
 -/
 import UpLeanCheck.Modes
 
@@ -14,49 +14,32 @@ private structure CliOpts where
   mode            : String := ""
   roots           : Array String := #[]
   genPrefix?      : Option String := none
-  srcDirs         : List FilePath := []
   projectDirs     : List FilePath := []
   packagesJson?   : Option FilePath := none
   extraOleanDirs  : List FilePath := []
   exportRoots?    : Option FilePath := none
   emitNanodaRoots : Bool := false
   nonNeutral      : Bool := false
-  checkOrphans    : Bool := false
-  jobs?           : Option Nat := none
   jsonOut         : Bool := false
   deriving Inhabited
 
 private def usageText : String :=
-  s!"up-lean-check {toolVersion} — Lean 4 kernel, proof-bridge, layering, and source-hygiene auditor\n\n" ++
-  "Prerequisite:\n" ++
-  "  Audits compiled .olean/.ir files (plus optional .lean source hygiene). Always run\n" ++
-  "  `lake build` first and rebuild after any .lean edit so checks do not read stale .oleans.\n\n" ++
+  s!"up-lean-check {toolVersion} — Lean 4 kernel-Expr coverage, WP, computability & layering auditor\n\n" ++
   "Usage:\n" ++
   "  up-lean-check --version | --help\n" ++
   "  up-lean-check proofs [--root <Mod> | <Mod>...] [OPTIONS]\n" ++
   "  up-lean-check spec-audit [--root <Mod|Dir> | <Mod>...] [OPTIONS]\n\n" ++
-  "Modes:\n" ++
-  "  proofs       Audit local proof & extracted <Gen>.Funs modules (requires UPProtocol.Spec.*\n" ++
-  "               loaded via --spec or --packages for bridge checks; fails closed if 0 modules).\n" ++
-  "  spec-audit   Audit UPProtocol/UPProtocolCI spec modules, layering DAG, and wire neutrality\n" ++
-  "               (defaults to --project . when no root/project is given; fails closed if 0 modules).\n\n" ++
   "Options:\n" ++
   "  --root <Mod|Dir>     Root module to load (repeatable; spec-audit also accepts a Lake dir)\n" ++
   "  --gen-prefix <Pfx>   Restrict generated-def coverage to <Pfx>*.Funs (alias: --gen)\n" ++
-  "  --project <Dir>      Add <Dir>/.lake/build/lib/lean to search path and scan <Dir> .lean hygiene\n" ++
+  "  --project <Dir>      Add <Dir>/.lake/build/lib/lean to search path\n" ++
   "  --spec <Dir>         Add <Dir>/.lake/build/lib/lean for UPProtocol.Spec.* imports\n" ++
   "  --packages <File>    Load Lake --packages JSON (e.g. Aeneas/Mathlib transitive dep dirs)\n" ++
-  "  --olean-dir <Dir>    Add an explicit directory containing compiled .olean/.ir files\n" ++
-  "  --src-dir <Dir>      Scan .lean files under <Dir> for forbidden tokens/options/attributes\n" ++
-  "  --non-neutral        Allow concrete wire spec imports in `proofs` mode (wire-specific repos)\n" ++
-  "  --check-orphans      Reject on-disk .lean files under --project not loaded into the environment\n" ++
+  "  --olean-dir <Dir>    Add an explicit directory containing compiled .olean files\n" ++
+  "  --non-neutral        Allow concrete wire spec imports in `proofs` mode\n" ++
   "  --emit-nanoda-roots  Print `ROOTS_READY <decl...>` to stdout for leanexport/nanoda piping\n" ++
   "  --export-roots <F>   Write minimal Nanoda CLI root declarations to file <F>\n" ++
-  "  --jobs, -j <N>       Parallel worker count (1..8; defaults to LEAN_NUM_THREADS or 2)\n" ++
-  "  --json               Emit machine-readable JSON on stdout (including load/CLI errors)\n\n" ++
-  "Examples:\n" ++
-  "  lake --no-cache --wfail build && up-lean-check spec-audit --project . --jobs 2\n" ++
-  "  lake --no-cache --wfail build && up-lean-check proofs --root MyAllProofs --project proofs --spec ../up-spec-lean4"
+  "  --json               Emit machine-readable JSON on stdout"
 
 private def jsonEscape (s : String) : String := Id.run do
   let mut out := "\""
@@ -95,9 +78,6 @@ private def parseArgs (args : List String) : Except String CliOpts := do
     | "--gen-prefix" :: v :: tl | "--gen" :: v :: tl =>
       opts := { opts with genPrefix? := some v }
       rem := tl
-    | "--src-dir" :: v :: tl =>
-      opts := { opts with srcDirs := opts.srcDirs ++ [FilePath.mk v] }
-      rem := tl
     | "--project" :: v :: tl =>
       let p := FilePath.mk v
       opts := {
@@ -125,21 +105,9 @@ private def parseArgs (args : List String) : Except String CliOpts := do
     | "--non-neutral" :: tl =>
       opts := { opts with nonNeutral := true }
       rem := tl
-    | "--check-orphans" :: tl =>
-      opts := { opts with checkOrphans := true }
-      rem := tl
     | "--json" :: tl =>
       opts := { opts with jsonOut := true }
       rem := tl
-    | "--jobs" :: v :: tl | "-j" :: v :: tl =>
-      match v.toNat? with
-      | some n =>
-        if n > 0 then
-          opts := { opts with jobs? := some n }
-          rem := tl
-        else
-          throw "--jobs must be positive"
-      | none => throw s!"--jobs expects positive integer, got '{v}'"
     | flag :: tl =>
       if flag.startsWith "-" then
         throw s!"unknown or incomplete option '{flag}'"
@@ -190,22 +158,6 @@ private def discoverSpecRoots (leanLibDir : FilePath) : IO (Array Name) := do
     roots := roots ++ (← collectOleanRoots (leanLibDir / top) (Name.mkSimple top))
   return dedupSortedNames roots
 
-private def hasSubstr (s sub : String) : Bool :=
-  (s.splitOn sub).length > 1
-
-private def formatTopLevelError (exMsg : String) (hasPackages : Bool) : String :=
-  let base := exMsg.trimAscii.toString
-  if hasSubstr base "unknown module prefix 'Aeneas'" || hasSubstr base "of module Aeneas" then
-    let hint :=
-      if hasPackages then "verify --packages lists Aeneas and its transitive dependencies"
-      else "pass --packages <lake-packages.json> (or --olean-dir <aeneas-lib-dir>) after `lake build`"
-    s!"LOAD_ENV_ERROR({base}; {hint})"
-  else if hasSubstr base "unknown module prefix" || hasSubstr base "does not exist" then
-    s!"LOAD_ENV_ERROR({base}; run `lake build` first and pass " ++
-    "--project <Dir> / --spec <Dir> / --packages <File> / --olean-dir <Dir>)"
-  else
-    s!"RUNTIME_ERROR({base})"
-
 private def emitFatal (jsonOut : Bool) (mode : String) (roots : Array Name)
     (msg : String) (showUsage : Bool := false) : IO UInt32 := do
   if jsonOut then
@@ -248,8 +200,7 @@ def main (args : List String) : IO UInt32 := do
           projectDirs := projectDirs ++ [p]
           extraOleanDirs := extraOleanDirs ++ [p / ".lake" / "build" / "lib" / "lean"]
         else
-          let msg :=
-            s!"CLI_ERROR(invalid module name '{r}'; pass project directories with --project <Dir>)"
+          let msg := s!"CLI_ERROR(invalid module name '{r}'; pass project directories with --project <Dir>)"
           return ← emitFatal opts.jsonOut opts.mode rootNames msg
     let mut autoDiscovered := false
     if opts.mode == "spec-audit" && rootNames.isEmpty then
@@ -273,15 +224,10 @@ def main (args : List String) : IO UInt32 := do
         | none =>
           return ← emitFatal opts.jsonOut opts.mode rootNames s!"CLI_ERROR(invalid --gen-prefix '{p}')"
     initEnvSearchPath extraOleanDirs opts.packagesJson?
-    let workers ← resolveWorkers opts.jobs?
-    let auditSrcDirs := (projectDirs ++ opts.srcDirs).eraseDups
     let res ← if opts.mode == "proofs" then
-        runProofs rootNames genPrefix? opts.nonNeutral auditSrcDirs opts.exportRoots?
-          opts.emitNanodaRoots workers (projectDirs := projectDirs) (checkOrphans := opts.checkOrphans)
+        runProofs rootNames genPrefix? opts.nonNeutral opts.exportRoots? opts.emitNanodaRoots
       else
-        runSpecAudit rootNames auditSrcDirs opts.exportRoots? opts.emitNanodaRoots workers
-          (pruneRoots := autoDiscovered) (projectDirs := projectDirs)
-          (checkOrphans := autoDiscovered || opts.checkOrphans)
+        runSpecAudit rootNames opts.exportRoots? opts.emitNanodaRoots (pruneRoots := autoDiscovered)
     let sortedErrs := res.errors.qsort (· < ·)
     let res := { res with errors := sortedErrs }
     if opts.jsonOut then IO.println (renderJson res)
@@ -296,5 +242,4 @@ def main (args : List String) : IO UInt32 := do
     return (if sortedErrs.isEmpty then 0 else 1)
   catch ex =>
     let rootsNow ← rootNamesRef.get
-    let msg := formatTopLevelError ex.toString opts.packagesJson?.isSome
-    return ← emitFatal opts.jsonOut opts.mode rootsNow msg
+    return ← emitFatal opts.jsonOut opts.mode rootsNow s!"LOAD_ENV_ERROR({ex.toString.trimAscii.toString})"

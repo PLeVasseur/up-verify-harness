@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Lean Stock CI
+
+on:
+  workflow_call:
+    inputs:
+      project-dir:
+        type: string
+        required: false
+        default: "."
+      mode:
+        type: string
+        required: false
+        default: "spec-audit"
+      root-module:
+        type: string
+        required: false
+        default: ""
+      spec-dir:
+        type: string
+        required: false
+        default: ""
+      non-neutral:
+        type: boolean
+        required: false
+        default: false
+      run-paranoid:
+        type: boolean
+        required: false
+        default: false
+      tools-repo:
+        type: string
+        required: false
+        default: "eclipse-uprotocol/up-verify-harness"
+      tools-ref:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "lean-stock-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LAKE_NO_CACHE: "1"
+  LAKE_ARTIFACT_CACHE: "false"
+  LAKE_RESTORE_ARTIFACTS: "false"
+  ELAN_AUTO_INSTALL: "0"
+  UV_USE_IO_URING: "0"
+  UP_DISCLOSURES: >-
+    PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
+    QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
+
+jobs:
+  lean:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+
+      - if: inputs.tools-ref != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: "${{ inputs.tools-repo }}"
+          ref: "${{ inputs.tools-ref }}"
+          path: tools
+          persist-credentials: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            repo/.lake/build
+          key: >-
+            lean-stock-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('repo/**/lean-toolchain', 'repo/**/lakefile.*',
+            'repo/**/lake-manifest.json', 'repo/**/*.lean') }}
+          restore-keys: >-
+            lean-stock-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('repo/**/lean-toolchain') }}-
+
+      - name: Install elan and project Lean toolchain
+        shell: bash
+        env:
+          PROJ_DIR: "${{ inputs.project-dir }}"
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.elan/bin:$PATH"
+          if ! command -v elan >/dev/null 2>&1; then
+            case "$(uname -m)" in
+              x86_64)
+                triple=x86_64-unknown-linux-gnu
+                esha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+                ;;
+              aarch64 | arm64)
+                triple=aarch64-unknown-linux-gnu
+                esha=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
+                ;;
+              *)
+                echo "::error::Unsupported arch: $(uname -m)"
+                exit 1
+                ;;
+            esac
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
+              --connect-timeout 30 --max-time 300 --retry 2 \
+              -fsSL -o "$tmp/elan.tgz" \
+              "https://github.com/leanprover/elan/releases/download/v4.5.0/elan-${triple}.tar.gz"
+            printf '%s  %s\n' "$esha" "$tmp/elan.tgz" | sha256sum -c --strict -
+            tar -xzf "$tmp/elan.tgz" -C "$tmp" --no-same-owner --no-same-permissions
+            "$tmp/elan-init" -y --no-modify-path --default-toolchain none
+          fi
+          tc="$(tr -d '[:space:]' <"repo/${PROJ_DIR}/lean-toolchain")"
+          elan toolchain install "$tc"
+          elan default "$tc"
+          printf '%s\n' "$HOME/.elan/bin" >>"$GITHUB_PATH"
+
+      - name: Build with stock lake and run optional up-lean-check
+        shell: bash
+        env:
+          PROJ_DIR: "${{ inputs.project-dir }}"
+          MODE: "${{ inputs.mode }}"
+          ROOT_MOD: "${{ inputs.root-module }}"
+          SPEC_DIR: "${{ inputs.spec-dir }}"
+          NON_NEUTRAL: "${{ inputs.non-neutral }}"
+          RUN_PARANOID: "${{ inputs.run-paranoid }}"
+          TOOLS_REF: "${{ inputs.tools-ref }}"
+        run: |
+          set -euo pipefail
+          (
+            cd "repo/${PROJ_DIR}"
+            lake --no-cache --wfail build
+            if [ "$RUN_PARANOID" = "true" ]; then
+              lake check --paranoid
+            fi
+          )
+          if [ -n "$TOOLS_REF" ]; then
+            if [ "$MODE" != "spec-audit" ] && [ "$MODE" != "proofs" ]; then
+              echo "::error::Invalid mode: $MODE (expected spec-audit or proofs)"
+              exit 1
+            fi
+            (
+              cd tools/UpLeanCheck
+              lake --no-cache --wfail build
+            )
+            args=("$MODE" --project "repo/${PROJ_DIR}")
+            if [ -n "$ROOT_MOD" ]; then
+              args+=(--root "$ROOT_MOD")
+            fi
+            if [ -n "$SPEC_DIR" ]; then
+              args+=(--spec "repo/${SPEC_DIR}")
+            fi
+            if [ "$NON_NEUTRAL" = "true" ]; then
+              args+=(--non-neutral)
+            fi
+            tools/UpLeanCheck/.lake/build/bin/up-lean-check "${args[@]}"
+          fi
+
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: |
+          printf '### lean-stock\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"

@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Rust Stock CI
+
+on:
+  workflow_call:
+    inputs:
+      manifest-path:
+        type: string
+        required: false
+        default: "Cargo.toml"
+      toolchain:
+        type: string
+        required: false
+        default: "1.88.0"
+      all-features:
+        type: boolean
+        required: false
+        default: false
+      run-doc:
+        type: boolean
+        required: false
+        default: true
+      run-elf:
+        type: boolean
+        required: false
+        default: false
+      elf-crate-dir:
+        type: string
+        required: false
+        default: ""
+      elf-probe:
+        type: string
+        required: false
+        default: ""
+      elf-smoke:
+        type: string
+        required: false
+        default: ""
+      elf-targets:
+        type: string
+        required: false
+        default: "all"
+      elf-qemu:
+        type: boolean
+        required: false
+        default: false
+      elf-stack-budget:
+        type: string
+        required: false
+        default: "4096"
+      tools-repo:
+        type: string
+        required: false
+        default: "eclipse-uprotocol/up-verify-harness"
+      tools-ref:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "rust-stock-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: "never"
+  UP_DISCLOSURES: >-
+    PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
+    QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
+
+jobs:
+  cargo:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        env:
+          TOOLCHAIN: "${{ inputs.toolchain }}"
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid toolchain: $TOOLCHAIN"
+            exit 1
+          fi
+          rustup toolchain install "$TOOLCHAIN" --profile minimal \
+            --component rustfmt --component clippy
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: >-
+            rust-stock-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain }}-${{
+            hashFiles('**/Cargo.lock') }}
+          restore-keys: >-
+            rust-stock-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain }}-
+
+      - name: Run stock cargo fmt, clippy, test, and doc
+        shell: bash
+        env:
+          MANIFEST: "${{ inputs.manifest-path }}"
+          TOOLCHAIN: "${{ inputs.toolchain }}"
+          ALL_FEATURES: "${{ inputs.all-features }}"
+          RUN_DOC: "${{ inputs.run-doc }}"
+        run: |
+          set -euo pipefail
+          feat_args=()
+          if [ "$ALL_FEATURES" = "true" ]; then
+            feat_args+=(--all-features)
+          fi
+          cargo "+${TOOLCHAIN}" fmt --manifest-path "$MANIFEST" --check
+          cargo "+${TOOLCHAIN}" clippy --manifest-path "$MANIFEST" \
+            --locked --all-targets "${feat_args[@]}" -- -D warnings
+          cargo "+${TOOLCHAIN}" test --manifest-path "$MANIFEST" \
+            --locked "${feat_args[@]}"
+          if [ "$RUN_DOC" = "true" ]; then
+            RUSTDOCFLAGS="-D warnings" cargo "+${TOOLCHAIN}" doc \
+              --manifest-path "$MANIFEST" --locked --no-deps "${feat_args[@]}"
+          fi
+
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: |
+          printf '### rust-stock (cargo)\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+  elf:
+    if: github.event_name != 'pull_request_target' && inputs.run-elf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: "${{ inputs.tools-repo }}"
+          ref: "${{ inputs.tools-ref }}"
+          path: tools
+          persist-credentials: false
+
+      - name: Install bare-metal Rust toolchain and optional QEMU
+        shell: bash
+        env:
+          ELF_QEMU: "${{ inputs.elf-qemu }}"
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal \
+            --component rust-src --component llvm-tools
+          if [ "$ELF_QEMU" = "true" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-misc
+          fi
+
+      - name: Build and run up-elf-check
+        shell: bash
+        env:
+          CRATE_DIR: "${{ inputs.elf-crate-dir }}"
+          PROBE_FILE: "${{ inputs.elf-probe }}"
+          SMOKE_FILE: "${{ inputs.elf-smoke }}"
+          ELF_TARGETS: "${{ inputs.elf-targets }}"
+          ELF_QEMU: "${{ inputs.elf-qemu }}"
+          STACK_BUDGET: "${{ inputs.elf-stack-budget }}"
+        run: |
+          set -euo pipefail
+          if [ -z "$CRATE_DIR" ]; then
+            echo "::error::elf-crate-dir is required when run-elf=true"
+            exit 1
+          fi
+          cargo +1.100.1 build --release --locked \
+            --manifest-path tools/up-elf-check/Cargo.toml
+          args=(audit --crate-dir "repo/${CRATE_DIR}" --target "$ELF_TARGETS" --stack-budget "$STACK_BUDGET")
+          if [ -n "$PROBE_FILE" ]; then
+            args+=(--probe "repo/${PROBE_FILE}")
+          fi
+          if [ -n "$SMOKE_FILE" ]; then
+            args+=(--smoke "repo/${SMOKE_FILE}")
+          fi
+          if [ "$ELF_QEMU" = "true" ]; then
+            args+=(--qemu)
+          fi
+          tools/up-elf-check/target/release/up-elf-check "${args[@]}"
+
+      - name: Record mandatory disclosures
+        if: always()
+        shell: bash
+        run: |
+          printf '### rust-stock (elf)\n> %s\n' "$UP_DISCLOSURES" \
+            >>"${GITHUB_STEP_SUMMARY:-/dev/null}"

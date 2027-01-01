@@ -15,5 +15,5 @@ under the Apache License, Version 2.0 (<https://www.apache.org/licenses/LICENSE-
 SPDX-License-Identifier: Apache-2.0
 
 ## Third-party Content
-`UpLeanCheck/` has zero third-party Lean packages. For `up-cli/` and pinned CLI
-tool dependencies, see `up-cli/Cargo.toml`, `up-cli/Cargo.lock`, and `mise.lock`.
+`UpLeanCheck/` has zero third-party Lean packages. For `up-elf-check/` Rust
+crate dependencies, see `up-elf-check/Cargo.toml` and `up-elf-check/Cargo.lock`.
