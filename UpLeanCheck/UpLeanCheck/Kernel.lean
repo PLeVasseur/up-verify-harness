@@ -58,6 +58,15 @@ def isSpecMod (m : Name) : Bool :=
 def isUpThmMod (m : Name) : Bool :=
   m == `UPProtocol.Thm || (`UPProtocol.Thm).isPrefixOf m
 
+/-- Modules subject to executable-spec computability checks: always `UPProtocol.Spec.*`, plus
+    any non-`UPProtocol` / non-stdlib root explicitly audited in `spec-audit` mode. -/
+def isSpecComputabilityTarget (m : Name) (checkNonUpAsSpec : Bool) : Bool :=
+  isSpecMod m || (checkNonUpAsSpec && !isStdlibMod m &&
+    m != `UPProtocol && !isUpThmMod m &&
+    m != `UPProtocol.Examples && !(`UPProtocol.Examples).isPrefixOf m &&
+    m != `UPProtocol.Proof && !(`UPProtocol.Proof).isPrefixOf m &&
+    m != `UPProtocolCI && !(`UPProtocolCI).isPrefixOf m)
+
 /-- Parse a dotted Lean module name (`Seg(.Seg)*`), rejecting empty or malformed segments. -/
 def parseModName? (s : String) : Option Name :=
   if s.isEmpty || s.length > 256 then none
@@ -246,7 +255,8 @@ private def isSafeDecl : ConstantInfo → Bool
   | .defnInfo dv => dv.safety == .safe
   | ci => !ci.isUnsafe
 
-private def scanEntries (tag : String) (mod : Name) (entries : Array (Name × Array EnvExtensionEntry)) :
+private def scanEntries (tag : String) (mod : Name) (checkNoncomputable : Bool)
+    (entries : Array (Name × Array EnvExtensionEntry)) :
     Array String × Nat := Id.run do
   let mut errs : Array String := #[]
   let mut implCount : Nat := 0
@@ -254,7 +264,7 @@ private def scanEntries (tag : String) (mod : Name) (entries : Array (Name × Ar
     if arr.isEmpty then continue
     if bannedCompilerExts.contains extName then
       errs := errs.push s!"FORBIDDEN_COMPILER_EXT({mod} {tag}: {extName}, count={arr.size})"
-    else if isSpecMod mod && extName == `Lean.noncomputableExt then
+    else if checkNoncomputable && extName == `Lean.noncomputableExt then
       errs := errs.push <|
         s!"SPEC_NONCOMPUTABLE({mod} {tag}: found {arr.size} noncomputable declaration(s); " ++
         "UPProtocol.Spec.* definitions must be executable/computable)"
@@ -264,9 +274,10 @@ private def scanEntries (tag : String) (mod : Name) (entries : Array (Name × Ar
 /-- Audit one target module: constants, direct `.olean` imports, compiler extensions in
     `md.entries`, AND `.ir`/`.ir.sig` parts via `Lean.readModuleDataParts`. -/
 def auditTargetModule (pEnv : Environment) (modIdx : Nat)
-    (allowSafetyExampleLean : Bool) : IO (Array String) := do
+    (allowSafetyExampleLean : Bool) (checkNonUpAsSpec : Bool := false) : IO (Array String) := do
   let mod := pEnv.header.moduleNames[modIdx]!
   let md := pEnv.header.moduleData[modIdx]!
+  let checkNoncomp := isSpecComputabilityTarget mod checkNonUpAsSpec
   let mut errs : Array String := #[]
   let mut verifiedCtorIdxCount : Nat := 0
   for imp in md.imports do
@@ -293,7 +304,7 @@ def auditTargetModule (pEnv : Environment) (modIdx : Nat)
         if isVerifiedCtorIdxImpl pEnv nm then verifiedCtorIdxCount := verifiedCtorIdxCount + 1
         else if !isVerifiedUnsafeRec pEnv nm then errs := errs.push s!"FORBIDDEN_UNSAFE_DEF({mod}: {nm})"
     | .thmInfo _ => pure ()
-  let (oleanExtErrs, oleanImplCount) := scanEntries ".olean" mod md.entries
+  let (oleanExtErrs, oleanImplCount) := scanEntries ".olean" mod checkNoncomp md.entries
   errs := errs ++ oleanExtErrs
   let mut irImplCount : Nat := 0
   try
@@ -303,7 +314,7 @@ def auditTargetModule (pEnv : Environment) (modIdx : Nat)
       let irSigPath := oleanPath.withExtension "ir.sig"
       let partFiles := if ← irSigPath.pathExists then #[irSigPath, irPath] else #[irPath]
       for (partMd, _) in (← Lean.readModuleDataParts partFiles) do
-        let (irErrs, cnt) := scanEntries ".ir" mod partMd.entries
+        let (irErrs, cnt) := scanEntries ".ir" mod checkNoncomp partMd.entries
         errs := errs ++ irErrs
         irImplCount := irImplCount + cnt
   catch ex => errs := errs.push s!"IR_INSPECT_ERROR({mod}: {ex})"
@@ -408,11 +419,12 @@ def auditTransitiveClosure (pEnv : Environment) (targetModIdxs : Array Nat) : Ar
     entries, `axiom`/`opaque`/`partial`/`unsafe` declarations in `UPProtocol.Spec.*`, and
     any non-`Prop` safe `def` whose computational closure reaches `Classical.choice`,
     non-allowlisted opaques, or non-stdlib partial/unsafe defs. -/
-def auditSpecComputability (pEnv : Environment) (targetModIdxs : Array Nat) : Array String := Id.run do
+def auditSpecComputability (pEnv : Environment) (targetModIdxs : Array Nat)
+    (checkNonUpAsSpec : Bool := false) : Array String := Id.run do
   let mut errs : Array String := #[]
   for idx in targetModIdxs do
     let mod := pEnv.header.moduleNames[idx]!
-    if !isSpecMod mod then continue
+    if !isSpecComputabilityTarget mod checkNonUpAsSpec then continue
     let md := pEnv.header.moduleData[idx]!
     for ci in md.constants do
       match ci with
@@ -476,12 +488,12 @@ def auditSpecComputability (pEnv : Environment) (targetModIdxs : Array Nat) : Ar
 
 /-- Run parallel per-module kernel soundness audit + transitive closure + spec computability. -/
 def runKernelAudit (pEnv : Environment) (targetModIdxs : Array Nat) (workers : Nat)
-    (allowSafetyExampleLean : Bool := false) : IO (Array String) := do
+    (allowSafetyExampleLean : Bool := false) (checkNonUpAsSpec : Bool := false) : IO (Array String) := do
   let perMod ← parMapBounded workers targetModIdxs fun idx =>
-    auditTargetModule pEnv idx allowSafetyExampleLean
+    auditTargetModule pEnv idx allowSafetyExampleLean checkNonUpAsSpec
   return perMod.foldl (init := #[]) (· ++ ·) ++
     auditTransitiveClosure pEnv targetModIdxs ++
-    auditSpecComputability pEnv targetModIdxs
+    auditSpecComputability pEnv targetModIdxs checkNonUpAsSpec
 
 /-! ### Minimal Nanoda CLI Root Selection (`leanexport | nanoda_bin`) -/
 

@@ -1279,13 +1279,211 @@ def neutralWireSubs : Array String :=
 def neutralProfileWireSubs : Array String :=
   #["Identity", "Rpc"]
 
+private def concreteWireDeclPrefixes : Array Name := #[
+  `UPProtocol.Wires.Protobuf,
+  `UPProtocol.Wires.Native,
+  `UPProtocol.Wires.Serialized,
+  `UPProtocol.Wires.XCDR2,
+  `UPProtocol.Wires.XcdrInterop,
+  `UPProtocol.Profile.Wires.Native,
+  `UPProtocol.Profile.Wires.Serialized,
+  `UPProtocol.Profile.Wires.Sender,
+  `UPProtocol.Profile.Execution.Protobuf
+]
+
+private def concreteWireCodecSegs : Array String :=
+  #["Protobuf", "Xcdr", "XcdrInterop"]
+
+private def hasConcreteWirePathSegs : List String → Bool
+  | "Profile" :: "Wires" :: sub :: rest =>
+    !neutralProfileWireSubs.contains sub || !rest.isEmpty
+  | "Wires" :: sub :: rest =>
+    !neutralWireSubs.contains sub || !rest.isEmpty
+  | "Profile" :: "Execution" :: "Protobuf" :: _ => true
+  | _ :: tl => hasConcreteWirePathSegs tl
+  | [] => false
+
+private def isConcreteWireDeclName (n : Name) : Bool :=
+  let u := Lean.privateToUserName n
+  if concreteWireDeclPrefixes.any fun p => u == p || p.isPrefixOf u then true
+  else match u.toString.splitOn "." with
+    | "UPProtocol" :: role :: "Wires" :: sub :: _ :: _ =>
+      (role == "Spec" || role == "Thm") && !neutralWireSubs.contains sub
+    | "UPProtocol" :: role :: "Profile" :: "Wires" :: sub :: _ :: _ =>
+      (role == "Spec" || role == "Thm") && !neutralProfileWireSubs.contains sub
+    | _ => false
+
+private partial def hasForeignDeclAncestor (pEnv : Environment) (mod : Name) : Name → Bool
+  | .anonymous => false
+  | .num p _ | .str p _ =>
+    match ownerMod? pEnv p with
+    | some om => om != mod
+    | none => hasForeignDeclAncestor pEnv mod p
+
+private def moduleDeclaresConcreteWire (pEnv : Environment) (idx : Nat) : Bool :=
+  let mod := pEnv.header.moduleNames[idx]!
+  if isStdlibMod mod then false
+  else pEnv.header.moduleData[idx]!.constants.any fun ci =>
+    let userNm := Lean.privateToUserName ci.name
+    !isCompilerAuxName pEnv userNm && !userNm.isInternal &&
+      !hasForeignDeclAncestor pEnv mod userNm && isConcreteWireDeclName userNm
+
+private def isWiresUmbrellaMod (m : Name) : Bool :=
+  if isStdlibMod m then false
+  else match m.toString.splitOn "." with
+    | "UPProtocol" :: "Examples" :: _ => false
+    | segs => segs.getLast? == some "Wires"
+
 def isConcreteWireMod (m : Name) : Bool :=
+  if isStdlibMod m then false
+  else match m.toString.splitOn "." with
+    | "UPProtocol" :: "Examples" :: _ => false
+    | segs@("UPProtocol" :: role :: rest) =>
+      hasConcreteWirePathSegs segs ||
+      ((role == "Spec" || role == "Thm") && rest.any concreteWireCodecSegs.contains)
+    | segs => hasConcreteWirePathSegs segs
+
+private inductive Layer where
+  | prelude | basics | transport | wires | execution | profile | safety | root
+  deriving BEq
+
+private inductive Role where
+  | spec | thm | examples | proof | root
+  deriving BEq
+
+private def layerName : Layer → String
+  | .prelude => "Prelude"
+  | .basics => "Basics"
+  | .transport => "Transport"
+  | .wires => "Wires"
+  | .execution => "Execution"
+  | .profile => "Profile"
+  | .safety => "Safety"
+  | .root => "Root"
+
+private def roleName : Role → String
+  | .spec => "Spec"
+  | .thm => "Thm"
+  | .examples => "Examples"
+  | .proof => "Proof"
+  | .root => "Root"
+
+private def layerRank : Layer → Nat
+  | .prelude => 0
+  | .basics => 1
+  | .transport | .wires | .execution => 2
+  | .profile => 3
+  | .safety => 4
+  | .root => 5
+
+private def allowedLayer : Layer → Layer → Bool
+  | .prelude, d => d == .prelude
+  | .basics, d => layerRank d <= 1
+  | s@(.transport), d | s@(.wires), d | s@(.execution), d => layerRank d <= 1 || d == s
+  | .profile, d => layerRank d <= 3
+  | .safety, d | .root, d => layerRank d <= 4
+
+private def allowedRole : Role → Role → Bool
+  | .spec, d | .proof, d => d == .spec
+  | .thm, d => d == .spec || d == .thm
+  | .examples, d => d == .spec || d == .thm || d == .examples
+  | .root, d => d != .proof
+
+private def isUpMod (m : Name) : Bool := m == `UPProtocol || (`UPProtocol).isPrefixOf m
+private def isUpCiMod (m : Name) : Bool := m == `UPProtocolCI || (`UPProtocolCI).isPrefixOf m
+
+/-- Acyclic protocol layer ownership for `UPProtocol.Spec.*` at stable paths, independent of
+    role and concrete-wire neutrality checks:
+    `0 = Basics`, `1 = L1`, `2 = L2`, `3 = L3`, `4 = Safety`. -/
+private def protocolRank (m : Name) : Option Nat :=
   match m.toString.splitOn "." with
-  | "UPProtocol" :: role :: "Wires" :: sub :: _ =>
-    (role == "Spec" || role == "Thm") && !neutralWireSubs.contains sub
-  | "UPProtocol" :: role :: "Profile" :: "Wires" :: sub :: _ =>
-    (role == "Spec" || role == "Thm") && !neutralProfileWireSubs.contains sub
-  | _ => false
+  | "UPProtocol" :: "Spec" :: dom :: rest =>
+    match dom, rest with
+    | "Prelude", _ | "Basics", _ | "Platform", ["Arch"] | "Execution", ["Wire"] => some 0
+    | "Transport", _ | "Wires", _ => some 1
+    | "Execution", ["Rpc"] | "Execution", ["Carrier"] | "Execution", ["Streamer"] => some 2
+    | "Execution", [] | "Execution", ["Subscription"] | "Execution", ["SubscriptionWire"]
+    | "Execution", ["Discovery"] | "Execution", ["Twin"] => some 3
+    | "Safety", _ | "Profile", _ => some 4
+    | "Platform", ["Memory"] | "Platform", ["Ordering"] | "Platform", ["Dma"]
+    | "Platform", ["Faults"] | "Platform", ["Clock"] | "Platform", ["Entropy"]
+    | "Platform", ["Contract"] => some 4
+    | _, _ => none
+  | _ => none
+
+private def protocolLayerName : Nat → String
+  | 0 => "Basics"
+  | 1 => "L1"
+  | 2 => "L2"
+  | 3 => "L3"
+  | _ => "Safety"
+
+private def classifyUpMod (mod : Name) : Except String (Layer × Role) := do
+  if mod == `UPProtocol then return (.root, .root)
+  if mod == `UPProtocol.Proof.Platform.AeneasBridge then return (.basics, .proof)
+  match mod.toString.splitOn "." with
+  | "UPProtocol" :: roleStr :: dom :: rest =>
+    let role ← match roleStr with
+      | "Spec" => pure Role.spec
+      | "Thm" => pure Role.thm
+      | "Examples" => pure Role.examples
+      | _ =>
+        throw <|
+          s!"UNKNOWN_ROLE({mod}: unknown role '{roleStr}'; " ++
+          "allowed roles: Spec|Thm|Examples, or UPProtocol.Proof.Platform.AeneasBridge)"
+    let layer ← match dom, rest with
+      | "Platform", ["Contract"] => pure Layer.safety
+      | "Platform", _ =>
+        if role == .examples then
+          let sub := if rest.isEmpty then "<none>" else ".".intercalate rest
+          throw <|
+            s!"UNKNOWN_DOMAIN({mod}: unknown Examples.Platform submodule '{sub}'; " ++
+            "allowed Examples.Platform submodule: Contract)"
+        else match rest with
+          | ["Arch"] => pure Layer.basics
+          | ["Memory"] | ["Ordering"] | ["Dma"] | ["Faults"] => pure Layer.profile
+          | ["Clock"] | ["Entropy"] => pure Layer.safety
+          | _ =>
+            let sub := if rest.isEmpty then "<none>" else ".".intercalate rest
+            throw <|
+              s!"UNKNOWN_DOMAIN({mod}: unknown Platform submodule '{sub}'; " ++
+              "allowed Platform submodules: Arch|Memory|Ordering|Dma|Faults|Clock|Entropy|Contract)"
+      | "Prelude", _ => pure Layer.prelude
+      | "Basics", _ => pure Layer.basics
+      | "Transport", _ => pure Layer.transport
+      | "Wires", _ => pure Layer.wires
+      | "Execution", _ => pure Layer.execution
+      | "Profile", _ => pure Layer.profile
+      | "Safety", _ => pure Layer.safety
+      | _, _ =>
+        throw <|
+          s!"UNKNOWN_DOMAIN({mod}: unknown domain '{dom}'; " ++
+          "allowed domains: Prelude|Basics|Transport|Wires|Execution|Profile|Safety|Platform)"
+    if role == .spec && (protocolRank mod).isNone then
+      throw <|
+        s!"MISSING_PROTOCOL_OWNER({mod}: UPProtocol.Spec.* module has no protocol layer rank; " ++
+        "assign an explicit layer owner in protocolRank)"
+    return (layer, role)
+  | _ =>
+    throw <|
+      s!"UNCLASSIFIED_UP_MODULE({mod}: expected UPProtocol.<Spec|Thm|Examples>.<Domain>[.<Sub>], " ++
+      "UPProtocol.Proof.Platform.AeneasBridge, or UPProtocol)"
+
+private def isNeutralSpecRoot (mod : Name) : Bool :=
+  mod == `UPProtocol.Proof.Platform.AeneasBridge || match mod.toString.splitOn "." with
+    | "UPProtocol" :: roleStr :: dom :: rest =>
+      (roleStr == "Spec" || roleStr == "Thm") && (
+        ["Prelude", "Basics", "Transport", "Execution", "Safety", "Platform"].contains dom ||
+        (dom == "Wires" && match rest with | [sub] => neutralWireSubs.contains sub | _ => false) ||
+        (dom == "Profile" && (rest == ["Execution", "Clock"] ||
+          match rest with | ["Wires", sub] => neutralProfileWireSubs.contains sub | _ => false)))
+    | _ => false
+
+/-- Fail-closed allowlist for wire-neutral `UPProtocol.*` imports in `proofs` mode. -/
+private def isNeutralUpMod (mod : Name) : Bool :=
+  match classifyUpMod mod with
+  | .error _ => false
+  | .ok _ => isNeutralSpecRoot mod
 
 /-- Match both `<Gen>.Funs` and `<Gen>.FunsExternal` so external Aeneas stubs cannot evade coverage. -/
 private def matchesGenFuns (genPrefix? : Option Name) : Name → Bool
@@ -1481,8 +1679,10 @@ structure AuditResult where
 def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool)
     (exportFile? : Option FilePath) (emitStdout : Bool) (workers : Nat := 2) : IO AuditResult := do
   let pEnv ← loadEnv roots
+  let rootSet : Std.HashSet Name := roots.foldl (init := {}) Std.HashSet.insert
   let mut localModIdxs : Array Nat := #[]
   let mut specModIdxs : Array Nat := #[]
+  let mut extraRootModIdxs : Array Nat := #[]
   let mut genFunSet : Std.HashSet Name := {}
   let mut genFunList : Array Name := #[]
   let mut genFunMod : Std.HashMap Name Name := {}
@@ -1504,11 +1704,13 @@ def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool
         if !modDefs.isEmpty then
           genMods := genMods.push m
           genModDefs := genModDefs.insert m modDefs
+    else if rootSet.contains m && !isSpecMod m then
+      extraRootModIdxs := extraRootModIdxs.push idx
   let hasSpecLoaded := !specModIdxs.isEmpty
   let (nanodaRoots, rootErrs) := selectNanodaCliRoots pEnv localModIdxs
   if !localModIdxs.isEmpty && rootErrs.isEmpty && (emitStdout || exportFile?.isSome) then
     emitNanodaRoots nanodaRoots exportFile? emitStdout
-  let kernelErrs ← runKernelAudit pEnv (localModIdxs ++ specModIdxs) workers
+  let kernelErrs ← runKernelAudit pEnv (localModIdxs ++ specModIdxs ++ extraRootModIdxs) workers
     (allowSafetyExampleLean := false)
   let mut errs := rootErrs ++ kernelErrs
   let rootsStr := ", ".intercalate (roots.toList.map Name.toString)
@@ -1517,19 +1719,35 @@ def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool
       s!"ZERO_MODULES_AUDITED(proofs mode found 0 local proof modules for roots [{rootsStr}]; " ++
       "run `lake build` and pass a local proof --root with --project / --olean-dir)"
   if !nonNeutral then
-    let mut directWireMods : Std.HashSet Name := {}
+    let mut concreteWireMods : Std.HashSet Name := {}
+    let mut nonNeutralUpMods : Std.HashSet Name := {}
+    for idx in [:pEnv.header.moduleNames.size] do
+      let m := pEnv.header.moduleNames[idx]!
+      if isStdlibMod m then continue
+      if moduleDeclaresConcreteWire pEnv idx || isConcreteWireMod m then
+        concreteWireMods := concreteWireMods.insert m
+      else if isUpMod m && !isNeutralUpMod m then
+        nonNeutralUpMods := nonNeutralUpMods.insert m
+    let mut directFlagged : Std.HashSet Name := {}
     for idx in localModIdxs do
       let mod := pEnv.header.moduleNames[idx]!
       for imp in pEnv.header.moduleData[idx]!.imports do
-        if isConcreteWireMod imp.module then
-          directWireMods := directWireMods.insert imp.module
+        if concreteWireMods.contains imp.module then
+          directFlagged := directFlagged.insert imp.module
           errs := errs.push <|
             s!"WIRE_NEUTRALITY_VIOLATION({mod} -> {imp.module}; " ++
             "wire-neutral repos cannot import concrete wire specs; " ++
             "pass --non-neutral only for wire-specific repos)"
+        else if nonNeutralUpMods.contains imp.module then
+          directFlagged := directFlagged.insert imp.module
+          errs := errs.push <|
+            s!"WIRE_NEUTRALITY_VIOLATION({mod} -> {imp.module}; " ++
+            "wire-neutral repos cannot import non-neutral or unclassified UPProtocol specs; " ++
+            "pass --non-neutral only for wire-specific repos)"
     for wireIdx in [:pEnv.header.moduleNames.size] do
       let wireMod := pEnv.header.moduleNames[wireIdx]!
-      if isConcreteWireMod wireMod && !directWireMods.contains wireMod then
+      if (concreteWireMods.contains wireMod || nonNeutralUpMods.contains wireMod) &&
+          !directFlagged.contains wireMod then
         let mut viaMods : Array String := #[]
         for i in [:pEnv.header.moduleNames.size] do
           if pEnv.header.moduleData[i]!.imports.any (fun imp => imp.module == wireMod) then
@@ -1537,10 +1755,16 @@ def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool
         let viaStr :=
           if viaMods.isEmpty then s!"root [{rootsStr}]"
           else "via " ++ ", ".intercalate (viaMods.qsort (· < ·)).toList
-        errs := errs.push <|
-          s!"WIRE_NEUTRALITY_VIOLATION(transitive concrete wire module {wireMod} " ++
-          s!"({viaStr}); wire-neutral repos cannot transitively import concrete wire specs; " ++
-          "pass --non-neutral only for wire-specific repos)"
+        if concreteWireMods.contains wireMod then
+          errs := errs.push <|
+            s!"WIRE_NEUTRALITY_VIOLATION(transitive concrete wire module {wireMod} " ++
+            s!"({viaStr}); wire-neutral repos cannot transitively import concrete wire specs; " ++
+            "pass --non-neutral only for wire-specific repos)"
+        else
+          errs := errs.push <|
+            s!"WIRE_NEUTRALITY_VIOLATION(transitive non-neutral or unclassified UPProtocol module " ++
+            s!"{wireMod} ({viaStr}); wire-neutral repos cannot transitively import non-neutral " ++
+            "or unclassified UPProtocol specs; pass --non-neutral only for wire-specific repos)"
   let mut referencedGenDefs : Std.HashSet Name := {}
   let mut bridgedGenDefs : Std.HashSet Name := {}
   let mut bridgedGenMods : Std.HashSet Name := {}
@@ -1717,114 +1941,9 @@ def runProofs (roots : Array Name) (genPrefix? : Option Name) (nonNeutral : Bool
 
 /-! ### 4. `spec-audit` Mode: Kernel Soundness, Layering, Wire Neutrality & `UPProtocol.Thm.*` Anti-Vacuity -/
 
-private inductive Layer where
-  | prelude | basics | transport | wires | execution | profile | safety | root
-  deriving BEq
-
-private inductive Role where
-  | spec | thm | examples | proof | root
-  deriving BEq
-
-private def layerName : Layer → String
-  | .prelude => "Prelude"
-  | .basics => "Basics"
-  | .transport => "Transport"
-  | .wires => "Wires"
-  | .execution => "Execution"
-  | .profile => "Profile"
-  | .safety => "Safety"
-  | .root => "Root"
-
-private def roleName : Role → String
-  | .spec => "Spec"
-  | .thm => "Thm"
-  | .examples => "Examples"
-  | .proof => "Proof"
-  | .root => "Root"
-
-private def layerRank : Layer → Nat
-  | .prelude => 0
-  | .basics => 1
-  | .transport | .wires | .execution => 2
-  | .profile => 3
-  | .safety => 4
-  | .root => 5
-
-private def allowedLayer : Layer → Layer → Bool
-  | .prelude, d => d == .prelude
-  | .basics, d => layerRank d <= 1
-  | s@(.transport), d | s@(.wires), d | s@(.execution), d => layerRank d <= 1 || d == s
-  | .profile, d => layerRank d <= 3
-  | .safety, d | .root, d => layerRank d <= 4
-
-private def allowedRole : Role → Role → Bool
-  | .spec, d | .proof, d => d == .spec
-  | .thm, d => d == .spec || d == .thm
-  | .examples, d => d == .spec || d == .thm || d == .examples
-  | .root, d => d != .proof
-
-private def isUpMod (m : Name) : Bool := m == `UPProtocol || (`UPProtocol).isPrefixOf m
-private def isUpCiMod (m : Name) : Bool := m == `UPProtocolCI || (`UPProtocolCI).isPrefixOf m
-
-private def classifyUpMod (mod : Name) : Except String (Layer × Role) := do
-  if mod == `UPProtocol then return (.root, .root)
-  if mod == `UPProtocol.Proof.Platform.AeneasBridge then return (.basics, .proof)
-  match mod.toString.splitOn "." with
-  | "UPProtocol" :: roleStr :: dom :: rest =>
-    let role ← match roleStr with
-      | "Spec" => pure Role.spec
-      | "Thm" => pure Role.thm
-      | "Examples" => pure Role.examples
-      | _ =>
-        throw <|
-          s!"UNKNOWN_ROLE({mod}: unknown role '{roleStr}'; " ++
-          "allowed roles: Spec|Thm|Examples, or UPProtocol.Proof.Platform.AeneasBridge)"
-    let layer ← match dom, rest with
-      | "Platform", ["Contract"] => pure Layer.safety
-      | "Platform", _ =>
-        if role == .examples then
-          let sub := if rest.isEmpty then "<none>" else ".".intercalate rest
-          throw <|
-            s!"UNKNOWN_DOMAIN({mod}: unknown Examples.Platform submodule '{sub}'; " ++
-            "allowed Examples.Platform submodule: Contract)"
-        else match rest with
-          | ["Arch"] => pure Layer.basics
-          | ["Memory"] | ["Ordering"] | ["Dma"] | ["Faults"] => pure Layer.profile
-          | ["Clock"] | ["Entropy"] => pure Layer.safety
-          | _ =>
-            let sub := if rest.isEmpty then "<none>" else ".".intercalate rest
-            throw <|
-              s!"UNKNOWN_DOMAIN({mod}: unknown Platform submodule '{sub}'; " ++
-              "allowed Platform submodules: Arch|Memory|Ordering|Dma|Faults|Clock|Entropy|Contract)"
-      | "Prelude", _ => pure Layer.prelude
-      | "Basics", _ => pure Layer.basics
-      | "Transport", _ => pure Layer.transport
-      | "Wires", _ => pure Layer.wires
-      | "Execution", _ => pure Layer.execution
-      | "Profile", _ => pure Layer.profile
-      | "Safety", _ => pure Layer.safety
-      | _, _ =>
-        throw <|
-          s!"UNKNOWN_DOMAIN({mod}: unknown domain '{dom}'; " ++
-          "allowed domains: Prelude|Basics|Transport|Wires|Execution|Profile|Safety|Platform)"
-    return (layer, role)
-  | _ =>
-    throw <|
-      s!"UNCLASSIFIED_UP_MODULE({mod}: expected UPProtocol.<Spec|Thm|Examples>.<Domain>[.<Sub>], " ++
-      "UPProtocol.Proof.Platform.AeneasBridge, or UPProtocol)"
-
-private def isNeutralSpecRoot (mod : Name) : Bool :=
-  mod == `UPProtocol.Proof.Platform.AeneasBridge || match mod.toString.splitOn "." with
-    | "UPProtocol" :: roleStr :: dom :: rest =>
-      (roleStr == "Spec" || roleStr == "Thm") && (
-        ["Prelude", "Basics", "Transport", "Execution", "Safety", "Platform"].contains dom ||
-        (dom == "Wires" && match rest with | sub :: _ => neutralWireSubs.contains sub | [] => false) ||
-        (dom == "Profile" && (rest == ["Execution", "Clock"] ||
-          match rest with | "Wires" :: sub :: _ => neutralProfileWireSubs.contains sub | _ => false)))
-    | _ => false
-
-/-- Check `UPProtocol` role/layer DAG monotonicity, transitive `UPProtocol ↛* UPProtocolCI`,
-    and wire neutrality across the full loaded import graph. -/
+/-- Check `UPProtocol` role/layer DAG monotonicity, acyclic `PROTOCOL_DIRECTION` across protocol
+    layers, transitive `UPProtocol ↛* UPProtocolCI`, and fail-closed wire neutrality across the
+    full loaded import graph. -/
 def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array String := Id.run do
   let mut errs : Array String := #[]
   let mut seenClassErrs : Std.HashSet String := {}
@@ -1832,15 +1951,39 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
   let mut ciChainOf : Std.HashMap Name (List Name) := {}
   for idx in [:pEnv.header.moduleNames.size] do
     let m := pEnv.header.moduleNames[idx]!
-    if isConcreteWireMod m then
+    if !isStdlibMod m && (isConcreteWireMod m || moduleDeclaresConcreteWire pEnv idx) then
       wireOf := wireOf.insert m m
-    else
-      for imp in pEnv.header.moduleData[idx]!.imports do
-        if let some w := wireOf.get? imp.module then
-          wireOf := wireOf.insert m w
-          break
     if isUpCiMod m then
       ciChainOf := ciChainOf.insert m [m]
+  let mut wireChanged := true
+  while wireChanged do
+    wireChanged := false
+    for idx in [:pEnv.header.moduleNames.size] do
+      let m := pEnv.header.moduleNames[idx]!
+      if !wireOf.contains m then
+        for imp in pEnv.header.moduleData[idx]!.imports do
+          if let some w := wireOf.get? imp.module then
+            wireOf := wireOf.insert m w
+            wireChanged := true
+            break
+  let mut umbrellaAdded := false
+  for idx in [:pEnv.header.moduleNames.size] do
+    let m := pEnv.header.moduleNames[idx]!
+    if !wireOf.contains m && isWiresUmbrellaMod m then
+      wireOf := wireOf.insert m m
+      umbrellaAdded := true
+  if umbrellaAdded then
+    let mut umbChanged := true
+    while umbChanged do
+      umbChanged := false
+      for idx in [:pEnv.header.moduleNames.size] do
+        let m := pEnv.header.moduleNames[idx]!
+        if !wireOf.contains m then
+          for imp in pEnv.header.moduleData[idx]!.imports do
+            if let some w := wireOf.get? imp.module then
+              wireOf := wireOf.insert m w
+              umbChanged := true
+              break
   let mut ciChanged := true
   while ciChanged do
     ciChanged := false
@@ -1879,6 +2022,9 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
       if let some ciChain := ciChainOf.get? dst then
         let chainStr := " -> ".intercalate ((mod :: ciChain).map Name.toString)
         errs := errs.push s!"LAYERING_CI_LEAK({chainStr})"
+    if isNeutralSpecRoot mod && moduleDeclaresConcreteWire pEnv idx then
+      errs := errs.push <|
+        s!"LAYERING_WIRE_IN_NEUTRAL({mod}: neutral module declares concrete wire definitions)"
     match classifyUpMod mod with
     | .error e =>
       if !seenClassErrs.contains e then
@@ -1903,6 +2049,15 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
             else errs.push <|
               s!"LAYERING_RANK_VIOLATION({edge}: " ++
               s!"[{layerName srcL}:{layerRank srcL} -> {layerName dstL}:{layerRank dstL}])"
+          let errs :=
+            match protocolRank mod, protocolRank target with
+            | some src, some dst =>
+              if src < dst then
+                errs.push <|
+                  s!"PROTOCOL_DIRECTION({edge}: " ++
+                  s!"[{protocolLayerName src}:{src} -> {protocolLayerName dst}:{dst}])"
+              else errs
+            | _, _ => errs
           (errs, seenClassErrs)
       for imp in pEnv.header.moduleData[idx]!.imports do
         let dst := imp.module
@@ -1968,10 +2123,17 @@ def auditUpThmAntiVacuity (pEnv : Environment) (targetModIdxs : Array Nat) : Arr
 def runSpecAudit (roots : Array Name) (exportFile? : Option FilePath)
     (emitStdout : Bool) (workers : Nat := 2) (pruneRoots : Bool := false) : IO AuditResult := do
   let pEnv ← loadEnv roots
+  let rootSet : Std.HashSet Name := roots.foldl (init := {}) Std.HashSet.insert
+  let extraRootPrefixes : Std.HashSet String := roots.foldl (init := {}) fun s r =>
+    if !isUpMod r && !isUpCiMod r && !isStdlibMod r then s.insert (nameRootStr r) else s
   let mut targetModIdxs : Array Nat := #[]
+  let mut auditedSet : Std.HashSet Name := {}
   for idx in [:pEnv.header.moduleNames.size] do
     let m := pEnv.header.moduleNames[idx]!
-    if isUpMod m || isUpCiMod m then targetModIdxs := targetModIdxs.push idx
+    if isUpMod m || isUpCiMod m || rootSet.contains m ||
+       extraRootPrefixes.contains (nameRootStr m) then
+      targetModIdxs := targetModIdxs.push idx
+      auditedSet := auditedSet.insert m
   let outRoots :=
     if !pruneRoots then roots
     else Id.run do
@@ -1984,10 +2146,15 @@ def runSpecAudit (roots : Array Name) (exportFile? : Option FilePath)
   let (nanodaRoots, rootErrs) := selectNanodaCliRoots pEnv targetModIdxs
   if !targetModIdxs.isEmpty && rootErrs.isEmpty && (emitStdout || exportFile?.isSome) then
     emitNanodaRoots nanodaRoots exportFile? emitStdout
-  let kernelErrs ← runKernelAudit pEnv targetModIdxs workers (allowSafetyExampleLean := true)
+  let kernelErrs ← runKernelAudit pEnv targetModIdxs workers
+    (allowSafetyExampleLean := true) (checkNonUpAsSpec := true)
   let mut errs := rootErrs ++ kernelErrs ++
     auditUpLayering pEnv targetModIdxs ++
     auditUpThmAntiVacuity pEnv targetModIdxs
+  for r in roots do
+    if !auditedSet.contains r then
+      errs := errs.push <|
+        s!"UNAUDITED_ROOT({r}: requested root was not audited in spec-audit)"
   if targetModIdxs.isEmpty then
     let rs := ", ".intercalate (outRoots.toList.map Name.toString)
     errs := errs.push <|

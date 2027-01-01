@@ -43,6 +43,7 @@ trap cleanup EXIT INT TERM
 cp "$ULC_DIR/lean-toolchain" "$WORK/lean-toolchain"
 CASES=(
   Clean Unref NoBridge Wire WireE2E WireNeutral
+  WireMovedPath WireMovedNs WireUnclassified
   ExistsLegit WpRealPost WpFakePost WpConstTrue
   WpHaveTrue WpPrivateTrue WpConjTrue WpUncurryTrue
   WpNonempty WpSubtype WpNotFalse WpEm WpFalseImp
@@ -54,11 +55,16 @@ mkdir -p \
   "$WORK/Aeneas/Std" \
   "$WORK/UPProtocol/Spec/Prelude" \
   "$WORK/UPProtocol/Spec/Basics" \
+  "$WORK/UPProtocol/Spec/Transport" \
+  "$WORK/UPProtocol/Spec/Execution" \
   "$WORK/UPProtocol/Spec/Wires" \
+  "$WORK/UPProtocol/Spec/L1/Wires" \
+  "$WORK/UPProtocol/Spec/AltDomain" \
   "$WORK/UPProtocol/Spec/Profile/Wires" \
   "$WORK/UPProtocol/Spec/Safety" \
   "$WORK/UPProtocol/Thm/Safety" \
   "$WORK/UPProtocolCI" \
+  "$WORK/IsolatedSafety" \
   "$WORK/ModA" "$WORK/ModB" "$WORK/ModExt"
 for c in "${CASES[@]}"; do mkdir -p "$WORK/Case$c"; done
 
@@ -68,6 +74,7 @@ version = "0.1.0"
 defaultTargets = [
   "Aeneas",
   "UPProtocolCI",
+  "IsolatedSafety",
   "Shared",
   "SharedClean",
   "HelperBridge",
@@ -92,6 +99,9 @@ roots = ["Aeneas.Std.WP"]
 name = "UPProtocolCI"
 roots = ["UPProtocolCI.TestData"]
 [[lean_lib]]
+name = "IsolatedSafety"
+roots = ["IsolatedSafety.Isolation"]
+[[lean_lib]]
 name = "Shared"
 roots = ["Shared"]
 [[lean_lib]]
@@ -106,7 +116,8 @@ roots = ["HelperOk"]
 [[lean_lib]]
 name = "UPProtocol"
 roots = [
-  "UPProtocol.Spec.Core",
+  "UPProtocol.Spec.Basics.Core",
+  "UPProtocol.Spec.Basics.CrossLayerL1",
   "UPProtocol.Spec.Prelude.SeedNoncomp",
   "UPProtocol.Spec.Prelude.BadOpaque",
   "UPProtocol.Spec.Prelude.BadPartial",
@@ -116,15 +127,27 @@ roots = [
   "UPProtocol.Spec.Basics.HelperLeak",
   "UPProtocol.Spec.Basics.HelperOkTarget",
   "UPProtocol.Spec.Basics.HelperClean",
+  "UPProtocol.Spec.Transport.Message",
+  "UPProtocol.Spec.Execution.Carrier",
+  "UPProtocol.Spec.Execution.Discovery",
+  "UPProtocol.Spec.Execution.Twin",
+  "UPProtocol.Spec.Execution.Rpc",
+  "UPProtocol.Spec.Execution.Wire",
+  "UPProtocol.Spec.Execution.Unassigned",
   "UPProtocol.Spec.Wires.Protobuf",
   "UPProtocol.Spec.Wires",
   "UPProtocol.Spec.Wires.Profile",
   "UPProtocol.Spec.Wires.Identity",
   "UPProtocol.Spec.Wires.Slots",
   "UPProtocol.Spec.Wires.E2E",
+  "UPProtocol.Spec.L1.Wires.MovedProto",
+  "UPProtocol.Spec.AltDomain.OpaqueCodec",
   "UPProtocol.Spec.Profile.Wires.Identity",
+  "UPProtocol.Spec.Safety.NativeProtection",
   "UPProtocol.Spec.Safety.WireLeak",
   "UPProtocol.Spec.Safety.E2ELeak",
+  "UPProtocol.Spec.Safety.MovedWirePathLeak",
+  "UPProtocol.Spec.Safety.MovedWireNsLeak",
   "UPProtocol.Spec.Safety.NeutralOk",
   "UPProtocol.Thm.Safety.Target",
   "UPProtocol.Thm.Safety.BadSorry",
@@ -168,10 +191,73 @@ cat <<'EOF' >"$WORK/SharedClean.lean"
 def cleanFlag : Nat := 7
 EOF
 
-cat <<'EOF' >"$WORK/UPProtocol/Spec/Core.lean"
-namespace UPProtocol.Spec.Core
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Basics/Core.lean"
+namespace UPProtocol.Spec.Basics.Core
 def specDouble (n : Nat) : Nat := n + n
-end UPProtocol.Spec.Core
+end UPProtocol.Spec.Basics.Core
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Transport/Message.lean"
+import UPProtocol.Spec.Basics.Core
+namespace UPProtocol.Spec.Transport.Message
+def msgTag (n : Nat) : Nat := UPProtocol.Spec.Basics.Core.specDouble n
+end UPProtocol.Spec.Transport.Message
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Basics/CrossLayerL1.lean"
+import UPProtocol.Spec.Transport.Message
+namespace UPProtocol.Spec.Basics.CrossLayerL1
+def badBasicsToL1 (n : Nat) : Nat := UPProtocol.Spec.Transport.Message.msgTag n
+end UPProtocol.Spec.Basics.CrossLayerL1
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Execution/Carrier.lean"
+import UPProtocol.Spec.Basics.Core
+namespace UPProtocol.Spec.Execution.Carrier
+def carrierTag (n : Nat) : Nat := UPProtocol.Spec.Basics.Core.specDouble n
+end UPProtocol.Spec.Execution.Carrier
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Execution/Discovery.lean"
+import UPProtocol.Spec.Execution.Carrier
+namespace UPProtocol.Spec.Execution.Discovery
+def discoveryTag (n : Nat) : Nat := UPProtocol.Spec.Execution.Carrier.carrierTag n
+end UPProtocol.Spec.Execution.Discovery
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Execution/Twin.lean"
+import UPProtocol.Spec.Basics.Core
+namespace UPProtocol.Spec.Execution.Twin
+def twinTag (n : Nat) : Nat := UPProtocol.Spec.Basics.Core.specDouble n
+end UPProtocol.Spec.Execution.Twin
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Execution/Rpc.lean"
+import UPProtocol.Spec.Execution.Twin
+namespace UPProtocol.Spec.Execution.Rpc
+def badL2ToL3 (n : Nat) : Nat := UPProtocol.Spec.Execution.Twin.twinTag n
+end UPProtocol.Spec.Execution.Rpc
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Execution/Wire.lean"
+import UPProtocol.Spec.Execution.Carrier
+namespace UPProtocol.Spec.Execution.Wire
+def badBasicsToL2 (n : Nat) : Nat := UPProtocol.Spec.Execution.Carrier.carrierTag n
+end UPProtocol.Spec.Execution.Wire
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Execution/Unassigned.lean"
+namespace UPProtocol.Spec.Execution.Unassigned
+def unassignedTag : Nat := 1
+end UPProtocol.Spec.Execution.Unassigned
+EOF
+
+cat <<'EOF' >"$WORK/IsolatedSafety/Isolation.lean"
+import UPProtocol.Spec.Basics.Core
+namespace IsolatedSafety.Isolation
+opaque plantedIsoOpaque : Nat := 0
+def isoCheck (n : Nat) : Nat := UPProtocol.Spec.Basics.Core.specDouble n + plantedIsoOpaque
+end IsolatedSafety.Isolation
 EOF
 
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Prelude/SeedNoncomp.lean"
@@ -220,20 +306,20 @@ end UPProtocol.Thm.Safety.Target
 EOF
 
 cat <<'EOF' >"$WORK/UPProtocol/Thm/Safety/BadSorry.lean"
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 namespace UPProtocol.Thm.Safety.BadSorry
-theorem sorry_thm (n : Nat) : UPProtocol.Spec.Core.specDouble n = n + n := by
+theorem sorry_thm (n : Nat) : UPProtocol.Spec.Basics.Core.specDouble n = n + n := by
   sorry
 end UPProtocol.Thm.Safety.BadSorry
 EOF
 
 cat <<'EOF' >"$WORK/UPProtocol/Thm/Safety/BadVacuous.lean"
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 namespace UPProtocol.Thm.Safety.BadVacuous
 theorem vac_true : True := trivial
-theorem vac_absurd (h : False) (n : Nat) : UPProtocol.Spec.Core.specDouble n = 0 := h.elim
+theorem vac_absurd (h : False) (n : Nat) : UPProtocol.Spec.Basics.Core.specDouble n = 0 := h.elim
 theorem vac_em (n : Nat) :
-    UPProtocol.Spec.Core.specDouble n = 0 ∨ UPProtocol.Spec.Core.specDouble n ≠ 0 :=
+    UPProtocol.Spec.Basics.Core.specDouble n = 0 ∨ UPProtocol.Spec.Basics.Core.specDouble n ≠ 0 :=
   Classical.em _
 end UPProtocol.Thm.Safety.BadVacuous
 EOF
@@ -328,6 +414,38 @@ def leakedE2E : Nat := UPProtocol.Spec.Wires.E2E.e2eTag
 end UPProtocol.Spec.Safety.E2ELeak
 EOF
 
+cat <<'EOF' >"$WORK/UPProtocol/Spec/L1/Wires/MovedProto.lean"
+namespace UPProtocol.Wires.Protobuf
+def movedWireTag : Nat := 5
+end UPProtocol.Wires.Protobuf
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/AltDomain/OpaqueCodec.lean"
+namespace AltDomain.OpaqueCodec
+def opaqueCodecTag : Nat := 6
+end AltDomain.OpaqueCodec
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/NativeProtection.lean"
+namespace UPProtocol.Profile.Wires.Native
+def movedNativeTag : Nat := 7
+end UPProtocol.Profile.Wires.Native
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/MovedWirePathLeak.lean"
+import UPProtocol.Spec.L1.Wires.MovedProto
+namespace UPProtocol.Spec.Safety.MovedWirePathLeak
+def leakedMovedPath : Nat := UPProtocol.Wires.Protobuf.movedWireTag
+end UPProtocol.Spec.Safety.MovedWirePathLeak
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/MovedWireNsLeak.lean"
+import UPProtocol.Spec.Safety.NativeProtection
+namespace UPProtocol.Spec.Safety.MovedWireNsLeak
+def leakedMovedNs : Nat := UPProtocol.Profile.Wires.Native.movedNativeTag
+end UPProtocol.Spec.Safety.MovedWireNsLeak
+EOF
+
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/NeutralOk.lean"
 import UPProtocol.Spec.Wires.Slots
 import UPProtocol.Spec.Profile.Wires.Identity
@@ -358,29 +476,29 @@ EOF
 
 cat <<'EOF' >"$WORK/CaseClean/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseUnref/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem double_only (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseNoBridge/Proof.lean"
 import ModA.Funs
 import ModB.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 theorem inc_no_spec_bridge (n : Nat) :
     ∃ r, ModB.inc n = Except.ok r ∧ r = n + 1 := ⟨n + 1, rfl, rfl⟩
@@ -388,76 +506,109 @@ EOF
 
 cat <<'EOF' >"$WORK/CaseWire/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 import UPProtocol.Spec.Wires
 theorem double_wire (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_wire (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseWireE2E/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 import UPProtocol.Spec.Wires.E2E
 theorem double_wire_e2e (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_wire_e2e (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseWireNeutral/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 import UPProtocol.Spec.Wires.Slots
 import UPProtocol.Spec.Profile.Wires.Identity
 theorem double_wire_neutral (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_wire_neutral (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWireMovedPath/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Basics.Core
+import UPProtocol.Spec.L1.Wires.MovedProto
+theorem double_wire_moved_path (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_wire_moved_path (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWireMovedNs/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Basics.Core
+import UPProtocol.Spec.Safety.NativeProtection
+theorem double_wire_moved_ns (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_wire_moved_ns (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWireUnclassified/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Basics.Core
+import UPProtocol.Spec.AltDomain.OpaqueCodec
+theorem double_wire_unclassified (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_wire_unclassified (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseExistsLegit/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 def matchesSpec (n r : Nat) : Prop :=
-  ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n
+  ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n
 theorem legit_exists_pred (n : Nat) : Exists (matchesSpec n) := ⟨n + n, rfl, rfl⟩
 theorem pair_ok (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseWpRealPost/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
-def realPost (n r : Nat) : Prop := r = UPProtocol.Spec.Core.specDouble n
+import UPProtocol.Spec.Basics.Core
+def realPost (n r : Nat) : Prop := r = UPProtocol.Spec.Basics.Core.specDouble n
 theorem wp_real_bridge (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (realPost n) := ⟨n + n, rfl, rfl⟩
 theorem wp_pair_bridge (n : Nat) :
     Aeneas.Std.WP.spec (ModA.pairDouble n)
-      (Aeneas.Std.WP.uncurry' fun a b => a = UPProtocol.Spec.Core.specDouble n ∧ b = n) :=
+      (Aeneas.Std.WP.uncurry' fun a b => a = UPProtocol.Spec.Basics.Core.specDouble n ∧ b = n) :=
   ⟨(n + n, n), rfl, rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseWpFakePost/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 def fakePost (_specArg _res : Nat) : Prop := True
 theorem wp_fake_bridge (n : Nat) :
-    Aeneas.Std.WP.spec (ModA.double n) (fakePost (UPProtocol.Spec.Core.specDouble n)) :=
+    Aeneas.Std.WP.spec (ModA.double n) (fakePost (UPProtocol.Spec.Basics.Core.specDouble n)) :=
   ⟨n + n, rfl, trivial⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseWpConstTrue/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_const_true (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (Function.const Nat True) :=
   ⟨n + n, rfl, trivial⟩
@@ -466,38 +617,38 @@ EOF
 cat <<'EOF' >"$WORK/CaseWpHaveTrue/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_have_true (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := by
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := by
   have hwp : Aeneas.Std.WP.spec (ModA.double n) (fun _ => True) := ⟨n + n, rfl, trivial⟩
   let _ := hwp
   exact ⟨n + n, rfl, rfl⟩
 theorem wp_pair_ok (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseWpPrivateTrue/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 private theorem wp_priv_true (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (fun _ => True) := ⟨n + n, rfl, trivial⟩
 theorem wp_pub_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := by
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := by
   let _ := wp_priv_true n
   exact ⟨n + n, rfl, rfl⟩
 theorem wp_pair_ok (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseWpConjTrue/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_conj_true (n : Nat) :
-    (∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n) ∧
+    (∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n) ∧
     Aeneas.Std.WP.spec (ModA.double n) (fun _ => True) :=
   ⟨⟨n + n, rfl, rfl⟩, ⟨n + n, rfl, trivial⟩⟩
 EOF
@@ -505,7 +656,7 @@ EOF
 cat <<'EOF' >"$WORK/CaseWpUncurryTrue/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_uncurry_true (n : Nat) :
     Aeneas.Std.WP.spec (ModA.pairDouble n) (Aeneas.Std.WP.uncurry' fun _ _ => True) :=
   ⟨(n + n, n), rfl, trivial⟩
@@ -514,7 +665,7 @@ EOF
 cat <<'EOF' >"$WORK/CaseWpNonempty/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_nonempty (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (fun _ => Nonempty Nat) :=
   ⟨n + n, rfl, ⟨0⟩⟩
@@ -523,7 +674,7 @@ EOF
 cat <<'EOF' >"$WORK/CaseWpSubtype/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_subtype (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (fun _ => Nonempty { x : Nat // True }) :=
   ⟨n + n, rfl, ⟨⟨0, trivial⟩⟩⟩
@@ -532,7 +683,7 @@ EOF
 cat <<'EOF' >"$WORK/CaseWpNotFalse/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_not_false (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (fun _ => ¬ False) :=
   ⟨n + n, rfl, id⟩
@@ -541,7 +692,7 @@ EOF
 cat <<'EOF' >"$WORK/CaseWpEm/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_em (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (fun r => r = 0 ∨ r ≠ 0) :=
   ⟨n + n, rfl, Classical.em _⟩
@@ -550,7 +701,7 @@ EOF
 cat <<'EOF' >"$WORK/CaseWpFalseImp/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem wp_false_imp (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (fun _ => False → 0 = 1) :=
   ⟨n + n, rfl, False.elim⟩
@@ -559,7 +710,7 @@ EOF
 cat <<'EOF' >"$WORK/CaseBelowBypass/Proof.lean"
 import Aeneas.Std.WP
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem below_bypass (n : Nat) :
     Aeneas.Std.WP.spec (ModA.double n) (fun _ => True) := ⟨n + n, rfl, trivial⟩
 theorem eq_1 (n : Nat) :
@@ -568,36 +719,36 @@ EOF
 
 cat <<'EOF' >"$WORK/CaseNonWpRefl/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem bad_refl (n : Nat) :
     ModA.double n = ModA.double n ∧
-    UPProtocol.Spec.Core.specDouble n = UPProtocol.Spec.Core.specDouble n := ⟨rfl, rfl⟩
+    UPProtocol.Spec.Basics.Core.specDouble n = UPProtocol.Spec.Basics.Core.specDouble n := ⟨rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseNonWpIsOk/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem bad_isok (n : Nat) : (ModA.double n).isOk = true := rfl
 EOF
 
 cat <<'EOF' >"$WORK/CaseNonWpAbsurdHyp/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem bad_absurd (n : Nat) (h : False) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := h.elim
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := h.elim
 EOF
 
 cat <<'EOF' >"$WORK/CaseNonWpEm/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem bad_em (n : Nat) :
-    ModA.double n = Except.ok (UPProtocol.Spec.Core.specDouble n) ∨
-    ModA.double n ≠ Except.ok (UPProtocol.Spec.Core.specDouble n) := Classical.em _
+    ModA.double n = Except.ok (UPProtocol.Spec.Basics.Core.specDouble n) ∨
+    ModA.double n ≠ Except.ok (UPProtocol.Spec.Basics.Core.specDouble n) := Classical.em _
 EOF
 
 cat <<'EOF' >"$WORK/CaseNonWpOkTrue/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem bad_ok_true (n : Nat) :
     ∃ r, ModA.double n = Except.ok r ∧ True := ⟨n + n, rfl, trivial⟩
 EOF
@@ -605,117 +756,117 @@ EOF
 cat <<'EOF' >"$WORK/CaseFunsExt/Proof.lean"
 import ModA.Funs
 import ModExt.FunsExternal
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseZeroGenDefs/Proof.lean"
-import UPProtocol.Spec.Core
-theorem spec_only (n : Nat) : UPProtocol.Spec.Core.specDouble n = n + n := rfl
+import UPProtocol.Spec.Basics.Core
+theorem spec_only (n : Nat) : UPProtocol.Spec.Basics.Core.specDouble n = n + n := rfl
 EOF
 
 cat <<'EOF' >"$WORK/CaseSorry/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 theorem double_sorry (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := by sorry
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := by sorry
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseCustomAxiom/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
-axiom sneakyAxiom : ∀ n, ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n
+import UPProtocol.Spec.Basics.Core
+axiom sneakyAxiom : ∀ n, ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n
 theorem double_ax (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := sneakyAxiom n
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := sneakyAxiom n
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseNativeDecide/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
-theorem native_check : UPProtocol.Spec.Core.specDouble 2 = 4 := by native_decide
+import UPProtocol.Spec.Basics.Core
+theorem native_check : UPProtocol.Spec.Basics.Core.specDouble 2 = 4 := by native_decide
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseOpaque/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 opaque badOpaque : Nat := 1
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CasePartial/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 partial def badPartial (n : Nat) : Nat := badPartial n
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseUnsafe/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 unsafe def badUnsafe (n : Nat) : Nat := n
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseExportAttr/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 @[export ulc_bad_export] def badExported (n : Nat) : Nat := n
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseImplBy/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 def badImplTarget (n : Nat) : Nat := n + 1
 @[implemented_by badImplTarget] def badImplBase (n : Nat) : Nat := n
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
 cat <<'EOF' >"$WORK/CaseCsimp/Proof.lean"
 import ModA.Funs
-import UPProtocol.Spec.Core
+import UPProtocol.Spec.Basics.Core
 def csimpA (n : Nat) : Nat := n + 1
 def csimpB (n : Nat) : Nat := 1 + n
 @[csimp] theorem csimp_bad : @csimpA = @csimpB := funext fun n => Nat.add_comm n 1
 theorem double_bridge (n : Nat) :
-    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
 theorem pair_bridge (n : Nat) :
-    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
 EOF
 
@@ -798,6 +949,14 @@ check_fail "wire_transitive" CaseWire.Proof "WIRE_NEUTRALITY_VIOLATION" "UPProto
 check_pass "wire_non_neutral_ok" CaseWire.Proof --non-neutral
 check_fail "wire_e2e" CaseWireE2E.Proof "WIRE_NEUTRALITY_VIOLATION" "UPProtocol.Spec.Wires.E2E"
 check_pass "wire_neutral_ok" CaseWireNeutral.Proof
+check_fail "wire_moved_path" CaseWireMovedPath.Proof \
+  "WIRE_NEUTRALITY_VIOLATION" "UPProtocol.Spec.L1.Wires.MovedProto"
+check_pass "wire_moved_path_non_neutral_ok" CaseWireMovedPath.Proof --non-neutral
+check_fail "wire_moved_ns" CaseWireMovedNs.Proof \
+  "WIRE_NEUTRALITY_VIOLATION" "UPProtocol.Spec.Safety.NativeProtection"
+check_pass "wire_moved_ns_non_neutral_ok" CaseWireMovedNs.Proof --non-neutral
+check_fail "wire_unclassified_up_mod" CaseWireUnclassified.Proof \
+  "WIRE_NEUTRALITY_VIOLATION" "UPProtocol.Spec.AltDomain.OpaqueCodec"
 check_pass "exists_pred_ok" CaseExistsLegit.Proof
 check_pass "wp_real_post_ok" CaseWpRealPost.Proof
 check_fail "wp_fake_post" CaseWpFakePost.Proof "TRIVIAL_WP_POSTCONDITION" "UNREFERENCED_GEN_DEF"
@@ -845,7 +1004,35 @@ ULC_MODE=spec-audit check_fail "spec_wire_leak" UPProtocol.Spec.Safety.WireLeak 
   "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.Wires.Protobuf"
 ULC_MODE=spec-audit check_fail "spec_e2e_leak" UPProtocol.Spec.Safety.E2ELeak \
   "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.Wires.E2E"
+ULC_MODE=spec-audit check_fail "spec_moved_wire_path_leak" UPProtocol.Spec.Safety.MovedWirePathLeak \
+  "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.L1.Wires.MovedProto"
+ULC_MODE=spec-audit check_fail "spec_moved_wire_ns_leak" UPProtocol.Spec.Safety.MovedWireNsLeak \
+  "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.Safety.NativeProtection"
 ULC_MODE=spec-audit check_pass "spec_neutral_ok" UPProtocol.Spec.Safety.NeutralOk
+ULC_MODE=spec-audit check_fail "spec_protocol_dir_l2_to_l3" UPProtocol.Spec.Execution.Rpc \
+  "PROTOCOL_DIRECTION" "UPProtocol.Spec.Execution.Rpc -> UPProtocol.Spec.Execution.Twin"
+ULC_MODE=spec-audit check_fail "spec_protocol_dir_basics_to_l2" UPProtocol.Spec.Execution.Wire \
+  "PROTOCOL_DIRECTION" "UPProtocol.Spec.Execution.Wire -> UPProtocol.Spec.Execution.Carrier"
+ULC_MODE=spec-audit check_fail "spec_protocol_dir_basics_to_l1" UPProtocol.Spec.Basics.CrossLayerL1 \
+  "PROTOCOL_DIRECTION" "UPProtocol.Spec.Basics.CrossLayerL1 -> UPProtocol.Spec.Transport.Message"
+ULC_MODE=spec-audit check_fail "spec_missing_protocol_owner" UPProtocol.Spec.Execution.Unassigned \
+  "MISSING_PROTOCOL_OWNER" "UPProtocol.Spec.Execution.Unassigned"
+ULC_MODE=spec-audit check_pass "spec_protocol_dir_l3_to_l2_ok" UPProtocol.Spec.Execution.Discovery
+ULC_MODE=spec-audit check_fail "spec_isolated_root_opaque" IsolatedSafety.Isolation \
+  "FORBIDDEN_OPAQUE" "plantedIsoOpaque" "SPEC_NONEXECUTABLE_DECL" "UNCLASSIFIED_UP_MODULE"
+if out="$("$ULC" spec-audit IsolatedSafety.Isolation --olean-dir "$OLEAN_DIR" --json 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_isolated_root_json]: expected FAIL, got PASS:\n%s\n' "$out" >&2
+elif grep -Fq -- '"ok":false' <<<"$out" \
+    && grep -Fq -- '"modules_checked":2' <<<"$out" \
+    && grep -Fq -- '"IsolatedSafety.Isolation"' <<<"$out" \
+    && grep -Fq -- 'FORBIDDEN_OPAQUE(IsolatedSafety.Isolation: IsolatedSafety.Isolation.plantedIsoOpaque)' <<<"$out"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [spec_isolated_root_json]: requested non-UPProtocol root audited and opaque rejected\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_isolated_root_json]: unexpected JSON output:\n%s\n' "$out" >&2
+fi
 ULC_MODE=spec-audit check_fail "spec_ci_leak" UPProtocol.Spec.Basics.IndirectCi \
   "LAYERING_CI_LEAK" "UPProtocol.Spec.Basics.IndirectCi -> Shared -> UPProtocolCI.TestData"
 ULC_MODE=spec-audit check_pass "spec_shared_clean" UPProtocol.Spec.Basics.IndirectClean
