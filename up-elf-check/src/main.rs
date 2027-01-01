@@ -143,14 +143,18 @@ fn run_qemu(
 ) -> Result<(CheckLine, Vec<Failure>), CliError> {
     let id = format!("qemu/{}", tgt.triple);
     let Some(elf) = smoke else {
+        let msg = format!(
+            "missing smoke.elf for `{}` while `--qemu` is active",
+            tgt.triple
+        );
         return Ok((
             CheckLine {
-                passed: true,
+                passed: false,
                 id,
                 duration_ms: 0,
-                detail: "skipped (no QEMU machine)".into(),
+                detail: msg.clone(),
             },
-            vec![],
+            vec![Failure::new("QEMU_SMOKE_MISSING", msg).at(tgt.triple)],
         ));
     };
     let sa = binary::audit_elf_file(elf, Some(tgt), true)?;
@@ -211,7 +215,13 @@ fn audit_one(cfg: &BuildCfg<'_>, tgt: &'static TargetSpec) -> TargetOutcome {
         }
     };
     let t0 = Instant::now();
-    let bin = binary::audit_elf_file(&built.audit_elf, Some(tgt), false)?;
+    let mut bin = binary::audit_elf_file(&built.audit_elf, Some(tgt), false)?;
+    let audit_loc = built.audit_elf.display().to_string();
+    if let Some(reach_err) =
+        binary::check_subject_reachability(&bin, &cfg.subject.package_name, &audit_loc)
+    {
+        bin.errors.push(reach_err);
+    }
     let dur = built.build_ms.saturating_add(ms(t0));
     let (chk, mut errs) = eval_static(
         &built.audit_elf,
@@ -227,6 +237,7 @@ fn audit_one(cfg: &BuildCfg<'_>, tgt: &'static TargetSpec) -> TargetOutcome {
         lines.push(qc);
         errs.extend(qe);
     }
+    drop(built);
     Ok((lines, errs))
 }
 

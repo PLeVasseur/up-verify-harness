@@ -4,11 +4,13 @@
 
 #[inline(always)]
 pub(crate) fn disable_interrupts() {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: Setting all DAIF mask bits at EL1 prevents asynchronous exception
     // preemption during fault teardown without touching memory or stack.
     unsafe {
         core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// # Safety

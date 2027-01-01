@@ -77,7 +77,6 @@ pub struct BinaryAudit {
     pub target: &'static TargetSpec,
     pub entry: u64,
     pub rom_bytes: u64,
-    pub ram_bytes: u64,
     pub data_bytes: u64,
     pub bss_bytes: u64,
     pub functions: Vec<FunctionSym>,
@@ -112,9 +111,49 @@ fn check_forbidden_symbol(raw: &str, dem: &str) -> Option<&'static str> {
     None
 }
 
-pub fn is_forbidden_audit_symbol(raw: &str) -> Option<&'static str> {
-    let dem = demangle_symbol(raw);
-    check_forbidden_symbol(raw, &dem)
+/// True when `demangled` names a symbol owned by `crate_ident` (`<crate>::...`,
+/// `<<crate>::...`, or `<... as <crate>::...`), excluding spoofed inner modules such
+/// as `up_elf_harness::probe::<crate>::...`.
+pub fn is_subject_crate_symbol(demangled: &str, crate_ident: &str) -> bool {
+    if crate_ident.is_empty() {
+        return false;
+    }
+    if let Some(rest) = demangled.strip_prefix(crate_ident)
+        && rest.starts_with("::")
+    {
+        return true;
+    }
+    if let Some(after_lt) = demangled.strip_prefix('<')
+        && let Some(rest) = after_lt.strip_prefix(crate_ident)
+        && rest.starts_with("::")
+    {
+        return true;
+    }
+    let trait_pat = format!(" as {crate_ident}::");
+    demangled.contains(&trait_pat)
+}
+
+/// Fail closed if an audited ELF does not link at least one reachable `.text*` function
+/// belonging to `package_name` (rejects empty `up_audit_entry() {}` and unlinked subjects).
+pub fn check_subject_reachability(
+    audit: &BinaryAudit,
+    package_name: &str,
+    loc: &str,
+) -> Option<Failure> {
+    let crate_ident = package_name.replace('-', "_");
+    let reached = audit.functions.iter().any(|f| {
+        (f.section == ".text" || f.section.starts_with(".text."))
+            && is_subject_crate_symbol(&f.demangled, &crate_ident)
+    });
+    if reached {
+        None
+    } else {
+        let msg = format!(
+            "audit.elf links 0 reachable `{crate_ident}::*` functions in .text \
+             (empty `up_audit_entry()` or unlinked subject crate `{package_name}`)"
+        );
+        Some(Failure::new("SUBJECT_UNREACHABLE", msg).at(loc))
+    }
 }
 
 pub fn decode_uleb128(data: &[u8], pos: &mut usize) -> Result<u64, String> {
@@ -287,7 +326,7 @@ fn audit_inner<E: FileHeader<Endian = Endianness>>(
         err("ELF_NOT_STATIC_EXEC", format!("e_type={e_type} != ET_EXEC"));
     }
 
-    let (mut loads, mut rom_seg, mut ram_seg) = (0usize, 0u64, 0u64);
+    let (mut loads, mut rom_seg) = (0usize, 0u64);
     for ph in ef.elf_program_headers() {
         let (pt, pf) = (ph.p_type(end), ph.p_flags(end));
         if matches!(pt, elf::PT_INTERP | elf::PT_DYNAMIC | elf::PT_TLS) {
@@ -332,7 +371,6 @@ fn audit_inner<E: FileHeader<Endian = Endianness>>(
             if x {
                 err("ELF_WX_VIOLATION", format!("exec RAM 0x{va:x}"));
             }
-            ram_seg = ram_seg.saturating_add(msz);
             if fsz > 0 {
                 let le = pa.saturating_add(fsz);
                 if pa < s.rom_origin || le > re {
@@ -499,16 +537,10 @@ fn audit_inner<E: FileHeader<Endian = Endianness>>(
         err("ELF_UNDEFINED_SYMBOL", m);
     }
     let rom_bytes = if rom_seg > 0 { rom_seg } else { rom_sec };
-    let ram_bytes = if ram_seg > 0 {
-        ram_seg
-    } else {
-        data_bytes.saturating_add(bss_bytes)
-    };
     Ok(BinaryAudit {
         target,
         entry,
         rom_bytes,
-        ram_bytes,
         data_bytes,
         bss_bytes,
         functions,
@@ -835,14 +867,99 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(sf.len(), 1);
         assert!(sf[0].message.contains("malloc"));
-        assert_eq!(is_forbidden_audit_symbol("__aeabi_uidiv"), Some("soft_div"));
         assert_eq!(
-            is_forbidden_audit_symbol("__aeabi_fadd"),
+            check_forbidden_symbol("__aeabi_uidiv", &demangle_symbol("__aeabi_uidiv")),
+            Some("soft_div")
+        );
+        assert_eq!(
+            check_forbidden_symbol("__aeabi_fadd", &demangle_symbol("__aeabi_fadd")),
             Some("soft_float")
         );
         assert!(check_riscv_no_hw_float(b"rv32i2p1_m2p0_a2p1_c2p0_zicsr2p0\0").is_none());
         assert!(check_riscv_no_hw_float(b"rv32i2p1_m2p0_a2p1_f2p2_c2p0\0").is_some());
         assert!(check_riscv_no_hw_float(b"rv32imafdc\0").is_some());
         assert!(check_riscv_no_hw_float(b"RV32IMAFDC\0").is_some());
+    }
+
+    #[test]
+    fn subject_reachability_rejects_empty_entry_and_spoofed_modules() {
+        let tgt = find_target("thumbv7em-none-eabihf").unwrap();
+        let empty = build_elf32(&Elf32Opts {
+            entry: 0x100,
+            text_vaddr: 0x100,
+            text_size: 4,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[("_start", 0x101, 4, elf::STT_FUNC, false)],
+            ss: &[],
+        });
+        let a_empty = audit_elf_bytes(&empty, Some(tgt), false, "empty.elf").unwrap();
+        let err = check_subject_reachability(&a_empty, "up-core", "empty.elf").unwrap();
+        assert_eq!(err.code, "SUBJECT_UNREACHABLE");
+
+        let spoofed = build_elf32(&Elf32Opts {
+            entry: 0x100,
+            text_vaddr: 0x100,
+            text_size: 8,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[
+                ("_start", 0x101, 4, elf::STT_FUNC, false),
+                (
+                    "_ZN14up_elf_harness5probe7up_core4fake17h0123456789abcdefE",
+                    0x105,
+                    4,
+                    elf::STT_FUNC,
+                    false,
+                ),
+            ],
+            ss: &[],
+        });
+        let a_spoof = audit_elf_bytes(&spoofed, Some(tgt), false, "spoof.elf").unwrap();
+        assert_eq!(
+            check_subject_reachability(&a_spoof, "up-core", "spoof.elf")
+                .unwrap()
+                .code,
+            "SUBJECT_UNREACHABLE"
+        );
+
+        let linked = build_elf32(&Elf32Opts {
+            entry: 0x100,
+            text_vaddr: 0x100,
+            text_size: 8,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[
+                ("_start", 0x101, 4, elf::STT_FUNC, false),
+                (
+                    "_ZN7up_core3hex11decode_byte17h0123456789abcdefE",
+                    0x105,
+                    4,
+                    elf::STT_FUNC,
+                    false,
+                ),
+            ],
+            ss: &[],
+        });
+        let a_linked = audit_elf_bytes(&linked, Some(tgt), false, "linked.elf").unwrap();
+        assert!(check_subject_reachability(&a_linked, "up-core", "linked.elf").is_none());
+        assert!(is_subject_crate_symbol(
+            "<up_core::UUri as core::cmp::PartialEq>::eq",
+            "up_core"
+        ));
+        assert!(is_subject_crate_symbol(
+            "<local::Wrap as up_core::UTransportCore>::send",
+            "up_core"
+        ));
+        assert!(!is_subject_crate_symbol(
+            "up_elf_harness::probe::up_core::fake",
+            "up_core"
+        ));
     }
 }

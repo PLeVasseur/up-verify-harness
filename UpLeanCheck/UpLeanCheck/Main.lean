@@ -15,6 +15,7 @@ private structure CliOpts where
   roots           : Array String := #[]
   genPrefix?      : Option String := none
   projectDirs     : List FilePath := []
+  specOleanDirs   : List FilePath := []
   packagesJson?   : Option FilePath := none
   extraOleanDirs  : List FilePath := []
   exportRoots?    : Option FilePath := none
@@ -88,7 +89,7 @@ private def parseArgs (args : List String) : Except String CliOpts := do
       rem := tl
     | "--spec" :: v :: tl =>
       let specDir := FilePath.mk v / ".lake" / "build" / "lib" / "lean"
-      opts := { opts with extraOleanDirs := opts.extraOleanDirs ++ [specDir] }
+      opts := { opts with specOleanDirs := opts.specOleanDirs ++ [specDir] }
       rem := tl
     | "--olean-dir" :: v :: tl =>
       opts := { opts with extraOleanDirs := opts.extraOleanDirs ++ [FilePath.mk v] }
@@ -118,7 +119,7 @@ private def parseArgs (args : List String) : Except String CliOpts := do
   if mode == "proofs" && opts.roots.isEmpty then
     throw "mode 'proofs' requires at least one root module"
   if mode == "spec-audit" && opts.roots.isEmpty && opts.projectDirs.isEmpty &&
-     opts.extraOleanDirs.isEmpty then
+     opts.specOleanDirs.isEmpty && opts.extraOleanDirs.isEmpty then
     let p := FilePath.mk "."
     opts := {
       opts with
@@ -207,7 +208,7 @@ def main (args : List String) : IO UInt32 := do
       autoDiscovered := true
       let searchDirs :=
         if !projectDirs.isEmpty then projectDirs.map (· / ".lake" / "build" / "lib" / "lean")
-        else extraOleanDirs
+        else opts.specOleanDirs ++ extraOleanDirs
       for d in searchDirs do
         rootNames := rootNames ++ (← discoverSpecRoots d)
       rootNames := dedupSortedNames rootNames
@@ -223,11 +224,14 @@ def main (args : List String) : IO UInt32 := do
         | some nm => pure (some nm)
         | none =>
           return ← emitFatal opts.jsonOut opts.mode rootNames s!"CLI_ERROR(invalid --gen-prefix '{p}')"
-    initEnvSearchPath extraOleanDirs opts.packagesJson?
+    -- Always place `--spec` ahead of `--project` / `--olean-dir` so local vendored
+    -- `UPProtocol` modules cannot shadow the pinned `up-spec-lean4` build.
+    initEnvSearchPath (opts.specOleanDirs ++ extraOleanDirs) opts.packagesJson?
+    let workers ← resolveWorkers
     let res ← if opts.mode == "proofs" then
-        runProofs rootNames genPrefix? opts.nonNeutral opts.exportRoots? opts.emitNanodaRoots
+        runProofs rootNames genPrefix? opts.nonNeutral opts.exportRoots? opts.emitNanodaRoots workers
       else
-        runSpecAudit rootNames opts.exportRoots? opts.emitNanodaRoots (pruneRoots := autoDiscovered)
+        runSpecAudit rootNames opts.exportRoots? opts.emitNanodaRoots workers (pruneRoots := autoDiscovered)
     let sortedErrs := res.errors.qsort (· < ·)
     let res := { res with errors := sortedErrs }
     if opts.jsonOut then IO.println (renderJson res)

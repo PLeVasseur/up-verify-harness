@@ -4,11 +4,13 @@
 
 #[inline(always)]
 pub(crate) fn disable_interrupts() {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: Masking PRIMASK (`cpsid i`) on single-core bare-metal Cortex-M4
     // prevents IRQ preemption during fault teardown without touching memory or stack.
     unsafe {
         core::arch::asm!("cpsid i", options(nomem, nostack));
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// # Safety

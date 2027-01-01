@@ -12,11 +12,13 @@ unsafe extern "C" {
 
 #[inline(always)]
 pub(crate) fn disable_interrupts() {
-    // SAFETY: Clearing `mie` in M-mode masks all RV32 machine interrupts during
-    // fault teardown without touching memory or stack.
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    // SAFETY: Clearing `mstatus.MIE` (bit 3) and `mie` in M-mode masks all RV32
+    // machine interrupts during fault teardown without touching memory or stack.
     unsafe {
-        core::arch::asm!("csrw mie, zero", options(nomem, nostack));
+        core::arch::asm!("csrci mstatus, 8", "csrw mie, zero", options(nomem, nostack));
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// # Safety
@@ -122,6 +124,7 @@ core::arch::global_asm!(
     "_up_rv32_trap:",
     "    .option push",
     "    .option norelax",
+    "    csrci mstatus, 8",
     "    csrw mie, zero",
     "    la sp, _stack_top",
     "    .option pop",

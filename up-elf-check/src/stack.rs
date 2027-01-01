@@ -1169,7 +1169,6 @@ mod tests {
             target,
             entry,
             rom_bytes: 256,
-            ram_bytes: 0,
             data_bytes: 0,
             bss_bytes: 0,
             functions,

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Trimmed kernel-Expr negative-control suite for up-lean-check:
-#   - <Gen>.Funs coverage & UPProtocol.Spec.* bridge graph
-#   - TRIVIAL_WP_POSTCONDITION (type, proof body, private, conjunct, uncurry')
-#   - UPProtocol.Spec.* computability (SPEC_NONCOMPUTABLE / SPEC_CLASSICAL_CHOICE)
-#   - UPProtocol layering DAG, CI leak, wire neutrality & Nanoda CLI root export
+# Kernel-Expr negative-control suite for up-lean-check (zero .lean text parsers):
+#   - Kernel axiom allowlist (sorryAx, custom axiom, ofReduceBool/trustCompiler)
+#   - Opaque, partial, unsafe, @[export], @[implemented_by], @[csimp] rejection
+#   - <Gen>.Funs / <Gen>.FunsExternal coverage, genPrefix?=none 0-def guard, bridge graph
+#   - Strengthened TRIVIAL_WP_POSTCONDITION & non-WP anti-vacuity / .isOk discard
+#   - below_*/eq_1 naming bypass closure, --spec precedence over --project
+#   - UPProtocol.Spec.* computability, UPProtocol.Thm.* anti-vacuity, layering DAG
+#   - Live leanexport | nanoda_bin replay with unpermitted_axiom_hard_error=true
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -42,6 +45,10 @@ CASES=(
   Clean Unref NoBridge Wire WireE2E WireNeutral
   ExistsLegit WpRealPost WpFakePost WpConstTrue
   WpHaveTrue WpPrivateTrue WpConjTrue WpUncurryTrue
+  WpNonempty WpSubtype WpNotFalse WpEm WpFalseImp
+  BelowBypass NonWpRefl NonWpIsOk NonWpAbsurdHyp NonWpEm NonWpOkTrue
+  FunsExt ZeroGenDefs
+  Sorry CustomAxiom NativeDecide Opaque Partial Unsafe ExportAttr ImplBy Csimp
 )
 mkdir -p \
   "$WORK/Aeneas/Std" \
@@ -52,7 +59,7 @@ mkdir -p \
   "$WORK/UPProtocol/Spec/Safety" \
   "$WORK/UPProtocol/Thm/Safety" \
   "$WORK/UPProtocolCI" \
-  "$WORK/ModA" "$WORK/ModB"
+  "$WORK/ModA" "$WORK/ModB" "$WORK/ModExt"
 for c in "${CASES[@]}"; do mkdir -p "$WORK/Case$c"; done
 
 cat <<'EOF' >"$WORK/lakefile.toml"
@@ -68,20 +75,12 @@ defaultTargets = [
   "UPProtocol",
   "ModA",
   "ModB",
-  "CaseClean",
-  "CaseUnref",
-  "CaseNoBridge",
-  "CaseWire",
-  "CaseWireE2E",
-  "CaseWireNeutral",
-  "CaseExistsLegit",
-  "CaseWpRealPost",
-  "CaseWpFakePost",
-  "CaseWpConstTrue",
-  "CaseWpHaveTrue",
-  "CaseWpPrivateTrue",
-  "CaseWpConjTrue",
-  "CaseWpUncurryTrue",
+  "ModExt",
+EOF
+for c in "${CASES[@]}"; do
+  printf '  "Case%s",\n' "$c" >>"$WORK/lakefile.toml"
+done
+cat <<'EOF' >>"$WORK/lakefile.toml"
 ]
 [leanOptions]
 autoImplicit = false
@@ -109,6 +108,9 @@ name = "UPProtocol"
 roots = [
   "UPProtocol.Spec.Core",
   "UPProtocol.Spec.Prelude.SeedNoncomp",
+  "UPProtocol.Spec.Prelude.BadOpaque",
+  "UPProtocol.Spec.Prelude.BadPartial",
+  "UPProtocol.Spec.Prelude.BadAxiom",
   "UPProtocol.Spec.Basics.IndirectCi",
   "UPProtocol.Spec.Basics.IndirectClean",
   "UPProtocol.Spec.Basics.HelperLeak",
@@ -125,6 +127,8 @@ roots = [
   "UPProtocol.Spec.Safety.E2ELeak",
   "UPProtocol.Spec.Safety.NeutralOk",
   "UPProtocol.Thm.Safety.Target",
+  "UPProtocol.Thm.Safety.BadSorry",
+  "UPProtocol.Thm.Safety.BadVacuous",
 ]
 [[lean_lib]]
 name = "ModA"
@@ -132,6 +136,9 @@ roots = ["ModA.Funs"]
 [[lean_lib]]
 name = "ModB"
 roots = ["ModB.Funs"]
+[[lean_lib]]
+name = "ModExt"
+roots = ["ModExt.FunsExternal"]
 EOF
 for c in "${CASES[@]}"; do
   printf '[[lean_lib]]\nname = "Case%s"\nroots = ["Case%s.Proof"]\n' "$c" "$c" >>"$WORK/lakefile.toml"
@@ -174,6 +181,24 @@ noncomputable def specChoose (p : Nat → Prop) : Bool := decide (∃ n, p n)
 end UPProtocol.Spec.Prelude.SeedNoncomp
 EOF
 
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Prelude/BadOpaque.lean"
+namespace UPProtocol.Spec.Prelude.BadOpaque
+opaque specOpaque : Nat := 0
+end UPProtocol.Spec.Prelude.BadOpaque
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Prelude/BadPartial.lean"
+namespace UPProtocol.Spec.Prelude.BadPartial
+partial def specLoop (n : Nat) : Nat := specLoop n
+end UPProtocol.Spec.Prelude.BadPartial
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Prelude/BadAxiom.lean"
+namespace UPProtocol.Spec.Prelude.BadAxiom
+axiom specAx : Nat
+end UPProtocol.Spec.Prelude.BadAxiom
+EOF
+
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Basics/IndirectCi.lean"
 import Shared
 namespace UPProtocol.Spec.Basics.IndirectCi
@@ -192,6 +217,25 @@ cat <<'EOF' >"$WORK/UPProtocol/Thm/Safety/Target.lean"
 namespace UPProtocol.Thm.Safety.Target
 def safetyTarget : Nat := 1
 end UPProtocol.Thm.Safety.Target
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Thm/Safety/BadSorry.lean"
+import UPProtocol.Spec.Core
+namespace UPProtocol.Thm.Safety.BadSorry
+theorem sorry_thm (n : Nat) : UPProtocol.Spec.Core.specDouble n = n + n := by
+  sorry
+end UPProtocol.Thm.Safety.BadSorry
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Thm/Safety/BadVacuous.lean"
+import UPProtocol.Spec.Core
+namespace UPProtocol.Thm.Safety.BadVacuous
+theorem vac_true : True := trivial
+theorem vac_absurd (h : False) (n : Nat) : UPProtocol.Spec.Core.specDouble n = 0 := h.elim
+theorem vac_em (n : Nat) :
+    UPProtocol.Spec.Core.specDouble n = 0 ∨ UPProtocol.Spec.Core.specDouble n ≠ 0 :=
+  Classical.em _
+end UPProtocol.Thm.Safety.BadVacuous
 EOF
 
 cat <<'EOF' >"$WORK/HelperBridge.lean"
@@ -304,6 +348,12 @@ cat <<'EOF' >"$WORK/ModB/Funs.lean"
 namespace ModB
 def inc (n : Nat) : Except String Nat := Except.ok (n + 1)
 end ModB
+EOF
+
+cat <<'EOF' >"$WORK/ModExt/FunsExternal.lean"
+namespace ModExt
+def extOp (n : Nat) : Except String Nat := Except.ok (n + n)
+end ModExt
 EOF
 
 cat <<'EOF' >"$WORK/CaseClean/Proof.lean"
@@ -461,9 +511,241 @@ theorem wp_uncurry_true (n : Nat) :
   ⟨(n + n, n), rfl, trivial⟩
 EOF
 
+cat <<'EOF' >"$WORK/CaseWpNonempty/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem wp_nonempty (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (fun _ => Nonempty Nat) :=
+  ⟨n + n, rfl, ⟨0⟩⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWpSubtype/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem wp_subtype (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (fun _ => Nonempty { x : Nat // True }) :=
+  ⟨n + n, rfl, ⟨⟨0, trivial⟩⟩⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWpNotFalse/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem wp_not_false (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (fun _ => ¬ False) :=
+  ⟨n + n, rfl, id⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWpEm/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem wp_em (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (fun r => r = 0 ∨ r ≠ 0) :=
+  ⟨n + n, rfl, Classical.em _⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWpFalseImp/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem wp_false_imp (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (fun _ => False → 0 = 1) :=
+  ⟨n + n, rfl, False.elim⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseBelowBypass/Proof.lean"
+import Aeneas.Std.WP
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem below_bypass (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.double n) (fun _ => True) := ⟨n + n, rfl, trivial⟩
+theorem eq_1 (n : Nat) :
+    Aeneas.Std.WP.spec (ModA.pairDouble n) (fun _ => True) := ⟨(n + n, n), rfl, trivial⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseNonWpRefl/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem bad_refl (n : Nat) :
+    ModA.double n = ModA.double n ∧
+    UPProtocol.Spec.Core.specDouble n = UPProtocol.Spec.Core.specDouble n := ⟨rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseNonWpIsOk/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem bad_isok (n : Nat) : (ModA.double n).isOk = true := rfl
+EOF
+
+cat <<'EOF' >"$WORK/CaseNonWpAbsurdHyp/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem bad_absurd (n : Nat) (h : False) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := h.elim
+EOF
+
+cat <<'EOF' >"$WORK/CaseNonWpEm/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem bad_em (n : Nat) :
+    ModA.double n = Except.ok (UPProtocol.Spec.Core.specDouble n) ∨
+    ModA.double n ≠ Except.ok (UPProtocol.Spec.Core.specDouble n) := Classical.em _
+EOF
+
+cat <<'EOF' >"$WORK/CaseNonWpOkTrue/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem bad_ok_true (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ True := ⟨n + n, rfl, trivial⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseFunsExt/Proof.lean"
+import ModA.Funs
+import ModExt.FunsExternal
+import UPProtocol.Spec.Core
+theorem double_bridge (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseZeroGenDefs/Proof.lean"
+import UPProtocol.Spec.Core
+theorem spec_only (n : Nat) : UPProtocol.Spec.Core.specDouble n = n + n := rfl
+EOF
+
+cat <<'EOF' >"$WORK/CaseSorry/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem double_sorry (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := by sorry
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseCustomAxiom/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+axiom sneakyAxiom : ∀ n, ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n
+theorem double_ax (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := sneakyAxiom n
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseNativeDecide/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+theorem native_check : UPProtocol.Spec.Core.specDouble 2 = 4 := by native_decide
+theorem double_bridge (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseOpaque/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+opaque badOpaque : Nat := 1
+theorem double_bridge (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CasePartial/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+partial def badPartial (n : Nat) : Nat := badPartial n
+theorem double_bridge (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseUnsafe/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+unsafe def badUnsafe (n : Nat) : Nat := n
+theorem double_bridge (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseExportAttr/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+@[export ulc_bad_export] def badExported (n : Nat) : Nat := n
+theorem double_bridge (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseImplBy/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+def badImplTarget (n : Nat) : Nat := n + 1
+@[implemented_by badImplTarget] def badImplBase (n : Nat) : Nat := n
+theorem double_bridge (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseCsimp/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Core
+def csimpA (n : Nat) : Nat := n + 1
+def csimpB (n : Nat) : Nat := 1 + n
+@[csimp] theorem csimp_bad : @csimpA = @csimpB := funext fun n => Nat.add_comm n 1
+theorem double_bridge (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_bridge (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
 if ! (cd "$WORK" && lake --no-cache build) >"$WORK/lake.log" 2>&1; then
   printf 'FAIL [setup]: lake build of ephemeral fixtures failed:\n' >&2
   cat "$WORK/lake.log" >&2
+  exit 1
+fi
+
+# Separate poisoned-spec project to verify `--spec` takes precedence over `--project`.
+POISON="$WORK/poison-proj"
+mkdir -p "$POISON/UPProtocol/Spec/Basics"
+cp "$ULC_DIR/lean-toolchain" "$POISON/lean-toolchain"
+cat <<'EOF' >"$POISON/lakefile.toml"
+name = "poison-proj"
+version = "0.1.0"
+defaultTargets = ["UPProtocol"]
+[[lean_lib]]
+name = "UPProtocol"
+roots = ["UPProtocol.Spec.Basics.HelperOkTarget"]
+EOF
+cat <<'EOF' >"$POISON/UPProtocol/Spec/Basics/HelperOkTarget.lean"
+namespace UPProtocol.Spec.Basics.HelperOkTarget
+axiom poisonedSpecAx : Nat
+noncomputable def okTarget : Nat := poisonedSpecAx
+end UPProtocol.Spec.Basics.HelperOkTarget
+EOF
+if ! (cd "$POISON" && lake --no-cache build) >"$POISON/lake.log" 2>&1; then
+  printf 'FAIL [setup-poison]: lake build of poison fixture failed:\n' >&2
+  cat "$POISON/lake.log" >&2
   exit 1
 fi
 
@@ -524,9 +806,41 @@ check_fail "wp_have_true" CaseWpHaveTrue.Proof "TRIVIAL_WP_POSTCONDITION" "wp_ha
 check_fail "wp_private_true" CaseWpPrivateTrue.Proof "TRIVIAL_WP_POSTCONDITION" "wp_priv_true"
 check_fail "wp_conj_true" CaseWpConjTrue.Proof "TRIVIAL_WP_POSTCONDITION" "wp_conj_true"
 check_fail "wp_uncurry_true" CaseWpUncurryTrue.Proof "TRIVIAL_WP_POSTCONDITION" "wp_uncurry_true"
+check_fail "wp_nonempty" CaseWpNonempty.Proof "TRIVIAL_WP_POSTCONDITION" "wp_nonempty"
+check_fail "wp_subtype" CaseWpSubtype.Proof "TRIVIAL_WP_POSTCONDITION" "wp_subtype"
+check_fail "wp_not_false" CaseWpNotFalse.Proof "TRIVIAL_WP_POSTCONDITION" "wp_not_false"
+check_fail "wp_em" CaseWpEm.Proof "TRIVIAL_WP_POSTCONDITION" "wp_em"
+check_fail "wp_false_imp" CaseWpFalseImp.Proof "TRIVIAL_WP_POSTCONDITION" "wp_false_imp"
+check_fail "below_eq_bypass" CaseBelowBypass.Proof "TRIVIAL_WP_POSTCONDITION" "below_bypass" "eq_1"
+check_fail "non_wp_refl" CaseNonWpRefl.Proof "VACUOUS_TRIVIAL_THEOREM" "bad_refl"
+check_fail "non_wp_isok" CaseNonWpIsOk.Proof "ERROR_DISCARD_THEOREM" "bad_isok"
+check_fail "non_wp_absurd_hyp" CaseNonWpAbsurdHyp.Proof "VACUOUS_ABSURD_HYP" "bad_absurd"
+check_fail "non_wp_em" CaseNonWpEm.Proof "VACUOUS_TRIVIAL_THEOREM" "bad_em"
+check_fail "non_wp_ok_true" CaseNonWpOkTrue.Proof "VACUOUS_TRIVIAL_THEOREM" "bad_ok_true"
+check_fail "funs_external_uncovered" CaseFunsExt.Proof "UNREFERENCED_GEN_DEF" "ModExt.extOp"
+check_fail "zero_gen_defs" CaseZeroGenDefs.Proof "GEN_FUNS_EMPTY"
+check_fail "kernel_sorry" CaseSorry.Proof "TRANSITIVE_UNPERMITTED_AXIOM" "sorryAx"
+check_fail "kernel_custom_axiom" CaseCustomAxiom.Proof "UNPERMITTED_AXIOM" "sneakyAxiom"
+check_fail "kernel_native_decide" CaseNativeDecide.Proof "UNPERMITTED_AXIOM" "native_decide"
+check_fail "kernel_opaque" CaseOpaque.Proof "FORBIDDEN_OPAQUE" "badOpaque"
+check_fail "kernel_partial" CasePartial.Proof "FORBIDDEN_PARTIAL_DEF" "badPartial"
+check_fail "kernel_unsafe" CaseUnsafe.Proof "FORBIDDEN_UNSAFE_DEF" "badUnsafe"
+check_fail "kernel_export_attr" CaseExportAttr.Proof "FORBIDDEN_COMPILER_EXT" "Lean.exportAttr"
+check_fail "kernel_impl_by" CaseImplBy.Proof "FORBIDDEN_IMPLEMENTED_BY"
+check_fail "kernel_csimp" CaseCsimp.Proof "FORBIDDEN_COMPILER_EXT" "Lean.Compiler.CSimp.ext"
 
 ULC_MODE=spec-audit check_fail "spec_noncomp" UPProtocol.Spec.Prelude.SeedNoncomp \
   "SPEC_NONCOMPUTABLE" "SPEC_CLASSICAL_CHOICE"
+ULC_MODE=spec-audit check_fail "spec_bad_opaque" UPProtocol.Spec.Prelude.BadOpaque \
+  "FORBIDDEN_OPAQUE" "SPEC_NONEXECUTABLE_DECL"
+ULC_MODE=spec-audit check_fail "spec_bad_partial" UPProtocol.Spec.Prelude.BadPartial \
+  "FORBIDDEN_PARTIAL_DEF" "SPEC_NONEXECUTABLE_DECL"
+ULC_MODE=spec-audit check_fail "spec_bad_axiom" UPProtocol.Spec.Prelude.BadAxiom \
+  "UNPERMITTED_AXIOM" "SPEC_NONEXECUTABLE_DECL"
+ULC_MODE=spec-audit check_fail "spec_thm_sorry" UPProtocol.Thm.Safety.BadSorry \
+  "TRANSITIVE_UNPERMITTED_AXIOM" "sorryAx"
+ULC_MODE=spec-audit check_fail "spec_thm_vacuous" UPProtocol.Thm.Safety.BadVacuous \
+  "VACUOUS_TRIVIAL_THEOREM" "VACUOUS_ABSURD_HYP" "vac_true" "vac_absurd" "vac_em"
 ULC_MODE=spec-audit check_fail "spec_wire_leak" UPProtocol.Spec.Safety.WireLeak \
   "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.Wires.Protobuf"
 ULC_MODE=spec-audit check_fail "spec_e2e_leak" UPProtocol.Spec.Safety.E2ELeak \
@@ -540,13 +854,84 @@ ULC_MODE=spec-audit check_fail "spec_helper_layer_leak" UPProtocol.Spec.Basics.H
   "UPProtocol.Spec.Basics.HelperLeak -> HelperBridge ->* UPProtocol.Thm.Safety.Target"
 ULC_MODE=spec-audit check_pass "spec_helper_layer_ok" UPProtocol.Spec.Basics.HelperClean
 
-roots_out="$("$ULC" proofs CaseClean.Proof --olean-dir "$OLEAN_DIR" --emit-nanoda-roots 2>&1)"
-if grep -Fq -- "ROOTS_READY " <<<"$roots_out" && grep -Fq -- "double_bridge" <<<"$roots_out"; then
+# Verify `--spec` takes precedence over `--project` even when `--project` appears first.
+if out="$("$ULC" spec-audit UPProtocol.Spec.Basics.HelperOkTarget --project "$POISON" --spec "$WORK" 2>&1)"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [spec_precedence_over_project]: %s\n' "$out"
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_precedence_over_project]: --project shadowed --spec:\n%s\n' "$out" >&2
+fi
+if out="$("$ULC" spec-audit UPProtocol.Spec.Basics.HelperOkTarget --project "$POISON" 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [poison_spec_rejected]: expected poisoned spec failure, got PASS:\n%s\n' "$out" >&2
+elif grep -Fq -- "UNPERMITTED_AXIOM" <<<"$out"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [poison_spec_rejected]: poisoned spec rejected without clean --spec\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [poison_spec_rejected]: unexpected error:\n%s\n' "$out" >&2
+fi
+
+# Verify minimal Nanoda CLI roots export + real leanexport | nanoda_bin replay.
+ROOTS_FILE="$WORK/nanoda_roots.txt"
+roots_out="$("$ULC" proofs CaseClean.Proof --olean-dir "$OLEAN_DIR" --emit-nanoda-roots --export-roots "$ROOTS_FILE" 2>&1)"
+if grep -Fq -- "ROOTS_READY " <<<"$roots_out" && grep -Fq -- "double_bridge" "$ROOTS_FILE"; then
   PASS=$((PASS + 1))
   printf 'PASS [nanoda_roots_emit]: emitted minimal CLI roots\n'
 else
   FAIL=$((FAIL + 1))
   printf 'FAIL [nanoda_roots_emit]: unexpected output:\n%s\n' "$roots_out" >&2
+fi
+
+LEAN_SYSROOT="$(lean --print-prefix)"
+LEANEXPORT="$LEAN_SYSROOT/bin/leanexport"
+NANODA_BIN="$LEAN_SYSROOT/bin/nanoda_bin"
+if [ ! -x "$LEANEXPORT" ] || [ ! -x "$NANODA_BIN" ]; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [nanoda_tools]: leanexport or nanoda_bin missing in %s/bin\n' "$LEAN_SYSROOT" >&2
+else
+  cat <<'EOF' >"$WORK/nanoda.json"
+{
+  "use_stdin": true,
+  "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+  "unpermitted_axiom_hard_error": true,
+  "nat_extension": true,
+  "string_extension": true,
+  "num_threads": 2,
+  "stack_size_bytes": 134217728,
+  "print_success_message": false
+}
+EOF
+  mapfile -t clean_roots <"$ROOTS_FILE"
+  if LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
+      "$LEANEXPORT" CaseClean.Proof -- "${clean_roots[@]}" >"$WORK/clean.ndjson" 2>"$WORK/exp.err" && \
+     "$NANODA_BIN" "$WORK/nanoda.json" <"$WORK/clean.ndjson" >"$WORK/nan.out" 2>"$WORK/nan.err"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [nanoda_replay_clean]: leanexport | nanoda_bin accepted CaseClean.Proof\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [nanoda_replay_clean]: leanexport/nanoda_bin failed:\n%s\n%s\n' \
+      "$(cat "$WORK/exp.err")" "$(cat "$WORK/nan.err")" >&2
+  fi
+  if (cd "$WORK" && lake check --from-export="$WORK/clean.ndjson" --paranoid --inadvisably-no-sandbox) \
+      >"$WORK/paranoid.out" 2>"$WORK/paranoid.err"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [lake_check_paranoid_from_export]: lake check --from-export --paranoid accepted CaseClean.Proof\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [lake_check_paranoid_from_export]: lake check --from-export --paranoid failed:\n%s\n%s\n' \
+      "$(cat "$WORK/paranoid.out")" "$(cat "$WORK/paranoid.err")" >&2
+  fi
+  if LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
+      "$LEANEXPORT" CaseSorry.Proof -- double_sorry >"$WORK/sorry.ndjson" 2>"$WORK/exp_sorry.err" && \
+     ! "$NANODA_BIN" "$WORK/nanoda.json" <"$WORK/sorry.ndjson" >"$WORK/nan_sorry.out" 2>"$WORK/nan_sorry.err"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [nanoda_replay_sorry_rejected]: nanoda_bin rejected sorryAx with hard error\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [nanoda_replay_sorry_rejected]: nanoda_bin failed to reject sorryAx\n' >&2
+  fi
 fi
 
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"

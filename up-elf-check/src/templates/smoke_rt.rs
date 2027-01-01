@@ -11,11 +11,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 mod arch;
 mod smoke;
 
-// Single-copy atomic fault reentrancy guard: `Relaxed` load/store lowers to
-// plain `ldr`/`str` or `lw`/`sw` (zero `ldxr`/`stxr` exclusive instructions,
-// safe on MMU-off AArch64 Device-nGnRnE memory) while remaining soundly `Sync`.
-// `AtomicU32` has the same 4-byte layout and alignment as `u32`, matching the
-// assembly zero-init of `UP_ELF_IN_FAULT` in `arch::_start`.
+// Single-copy atomic fault reentrancy guard: `AtomicU32::swap(1, Ordering::SeqCst)`
+// atomically tests-and-sets the fault flag without load/store TOCTOU while remaining
+// soundly `Sync`. `AtomicU32` has the same 4-byte layout and alignment as `u32`,
+// matching the assembly zero-init of `UP_ELF_IN_FAULT` in `arch::_start`.
 #[unsafe(no_mangle)]
 static UP_ELF_IN_FAULT: AtomicU32 = AtomicU32::new(0);
 
@@ -26,11 +25,10 @@ fn up_elf_panic(_: &core::panic::PanicInfo) -> ! {
 
 pub(crate) fn fault_exit(tag: &[u8]) -> ! {
     arch::disable_interrupts();
-    if UP_ELF_IN_FAULT.load(Ordering::Relaxed) != 0 {
+    if UP_ELF_IN_FAULT.swap(1, Ordering::SeqCst) != 0 {
         arch::semi_exit(false);
         loop {}
     }
-    UP_ELF_IN_FAULT.store(1, Ordering::Relaxed);
     put_raw(b"UP_ELF_SMOKE_FAIL ");
     put_raw(tag);
     put_raw(b"\n");
@@ -133,7 +131,7 @@ pub extern "C" fn up_elf_entry() -> ! {
         }
     };
 
-    smoke::__UP_ELF_SMOKE_FN__(&mut check);
+    smoke::up_smoke(&mut check);
 
     put_raw(b"UP_ELF_SMOKE target=__UP_ELF_TARGET__ passed=");
     put_num(passed);

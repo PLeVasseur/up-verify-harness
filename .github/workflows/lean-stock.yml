@@ -16,6 +16,10 @@ on:
         type: string
         required: false
         default: ""
+      gen-prefix:
+        type: string
+        required: false
+        default: ""
       spec-dir:
         type: string
         required: false
@@ -27,15 +31,14 @@ on:
       run-paranoid:
         type: boolean
         required: false
-        default: false
+        default: true
       tools-repo:
         type: string
         required: false
         default: "eclipse-uprotocol/up-verify-harness"
       tools-ref:
         type: string
-        required: false
-        default: ""
+        required: true
 
 permissions:
   contents: read
@@ -60,33 +63,43 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - name: Validate pinned tools-ref and mode
+        shell: bash
+        env:
+          TOOLS_REF: "${{ inputs.tools-ref }}"
+          MODE: "${{ inputs.mode }}"
+        run: |
+          set -euo pipefail
+          if ! [[ "$TOOLS_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::tools-ref must be a pinned 40-hex commit SHA (never empty or mutable branch)"
+            exit 1
+          fi
+          if [ "$MODE" != "spec-audit" ] && [ "$MODE" != "proofs" ]; then
+            echo "::error::Invalid mode: $MODE (expected spec-audit or proofs)"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: repo
           persist-credentials: false
 
-      - if: inputs.tools-ref != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: "${{ inputs.tools-repo }}"
           ref: "${{ inputs.tools-ref }}"
           path: tools
           persist-credentials: false
 
+      # Cache elan toolchains only; omit restore-keys on .lake/build so stale .olean files never leak.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.elan
-            repo/.lake/build
+          path: ~/.elan
           key: >-
-            lean-stock-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('repo/**/lean-toolchain', 'repo/**/lakefile.*',
-            'repo/**/lake-manifest.json', 'repo/**/*.lean') }}
-          restore-keys: >-
-            lean-stock-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('repo/**/lean-toolchain') }}-
+            lean-stock-elan-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('repo/**/lean-toolchain', 'tools/UpLeanCheck/lean-toolchain') }}
 
-      - name: Install elan and project Lean toolchain
+      - name: Install elan and pinned Lean toolchains
         shell: bash
         env:
           PROJ_DIR: "${{ inputs.project-dir }}"
@@ -118,50 +131,113 @@ jobs:
             tar -xzf "$tmp/elan.tgz" -C "$tmp" --no-same-owner --no-same-permissions
             "$tmp/elan-init" -y --no-modify-path --default-toolchain none
           fi
-          tc="$(tr -d '[:space:]' <"repo/${PROJ_DIR}/lean-toolchain")"
-          elan toolchain install "$tc"
-          elan default "$tc"
+          proj_tc="$(tr -d '[:space:]' <"repo/${PROJ_DIR}/lean-toolchain")"
+          tools_tc="$(tr -d '[:space:]' <"tools/UpLeanCheck/lean-toolchain")"
+          elan toolchain install "$proj_tc"
+          if [ "$tools_tc" != "$proj_tc" ]; then
+            elan toolchain install "$tools_tc"
+          fi
+          elan default "$proj_tc"
           printf '%s\n' "$HOME/.elan/bin" >>"$GITHUB_PATH"
 
-      - name: Build with stock lake and run optional up-lean-check
+      - name: Build with stock lake, run up-lean-check, Nanoda replay, and paranoid check
         shell: bash
         env:
           PROJ_DIR: "${{ inputs.project-dir }}"
           MODE: "${{ inputs.mode }}"
           ROOT_MOD: "${{ inputs.root-module }}"
+          GEN_PREFIX: "${{ inputs.gen-prefix }}"
           SPEC_DIR: "${{ inputs.spec-dir }}"
           NON_NEUTRAL: "${{ inputs.non-neutral }}"
           RUN_PARANOID: "${{ inputs.run-paranoid }}"
-          TOOLS_REF: "${{ inputs.tools-ref }}"
         run: |
           set -euo pipefail
           (
             cd "repo/${PROJ_DIR}"
             lake --no-cache --wfail build
-            if [ "$RUN_PARANOID" = "true" ]; then
-              lake check --paranoid
-            fi
           )
-          if [ -n "$TOOLS_REF" ]; then
-            if [ "$MODE" != "spec-audit" ] && [ "$MODE" != "proofs" ]; then
-              echo "::error::Invalid mode: $MODE (expected spec-audit or proofs)"
-              exit 1
-            fi
+          (
+            cd tools/UpLeanCheck
+            lake --no-cache --wfail build
+          )
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          roots_file="$tmp/nanoda_roots.txt"
+          json_out="$tmp/audit.json"
+
+          # Always pass --spec ahead of --project so local vendored UPProtocol cannot shadow pinned spec.
+          args=("$MODE")
+          if [ -n "$SPEC_DIR" ]; then
+            args+=(--spec "repo/${SPEC_DIR}")
+          fi
+          args+=(--project "repo/${PROJ_DIR}")
+          if [ -n "$ROOT_MOD" ]; then
+            args+=(--root "$ROOT_MOD")
+          fi
+          if [ -n "$GEN_PREFIX" ]; then
+            args+=(--gen-prefix "$GEN_PREFIX")
+          fi
+          if [ "$NON_NEUTRAL" = "true" ]; then
+            args+=(--non-neutral)
+          fi
+          args+=(--export-roots "$roots_file" --json)
+
+          if ! tools/UpLeanCheck/.lake/build/bin/up-lean-check "${args[@]}" >"$json_out"; then
+            cat "$json_out" >&2
+            exit 1
+          fi
+          cat "$json_out"
+
+          mapfile -t mod_roots < <(jq -r '.roots[]' "$json_out")
+          mapfile -t decl_roots <"$roots_file"
+          if [ "${#mod_roots[@]}" -eq 0 ] || [ "${#decl_roots[@]}" -eq 0 ]; then
+            echo "::error::up-lean-check produced zero module or Nanoda declaration roots"
+            exit 1
+          fi
+
+          sysroot="$(cd "repo/${PROJ_DIR}" && lean --print-prefix)"
+          leanexport="${sysroot}/bin/leanexport"
+          nanoda_bin="${sysroot}/bin/nanoda_bin"
+          if [ ! -x "$leanexport" ] || [ ! -x "$nanoda_bin" ]; then
+            echo "::error::Missing leanexport or nanoda_bin in ${sysroot}/bin"
+            exit 1
+          fi
+
+          proj_lean_path="$(cd "repo/${PROJ_DIR}" && lake env printenv LEAN_PATH)"
+          if [ -n "$SPEC_DIR" ]; then
+            spec_olean="$(cd "repo/${SPEC_DIR}" && pwd)/.lake/build/lib/lean"
+            export_lean_path="${spec_olean}:${proj_lean_path}"
+          else
+            export_lean_path="${proj_lean_path}"
+          fi
+
+          export_ndjson="$tmp/export.ndjson"
+          LEAN_PATH="$export_lean_path" "$leanexport" "${mod_roots[@]}" -- "${decl_roots[@]}" >"$export_ndjson"
+
+          cat <<'EOF' >"$tmp/nanoda.json"
+          {
+            "use_stdin": true,
+            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "unpermitted_axiom_hard_error": true,
+            "nat_extension": true,
+            "string_extension": true,
+            "num_threads": 2,
+            "stack_size_bytes": 134217728,
+            "print_success_message": false
+          }
+          EOF
+          "$nanoda_bin" "$tmp/nanoda.json" <"$export_ndjson"
+
+          if [ "$RUN_PARANOID" = "true" ]; then
+            # GitHub ubuntu-24.04 AppArmor blocks unprivileged bwrap network loopback
+            # (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). Run
+            # `--inadvisably-no-sandbox` inside the ephemeral GitHub runner VM only;
+            # local runs keep default bwrap sandboxing.
             (
-              cd tools/UpLeanCheck
-              lake --no-cache --wfail build
+              cd "repo/${PROJ_DIR}"
+              lake check --from-export="$export_ndjson" --paranoid --inadvisably-no-sandbox
             )
-            args=("$MODE" --project "repo/${PROJ_DIR}")
-            if [ -n "$ROOT_MOD" ]; then
-              args+=(--root "$ROOT_MOD")
-            fi
-            if [ -n "$SPEC_DIR" ]; then
-              args+=(--spec "repo/${SPEC_DIR}")
-            fi
-            if [ "$NON_NEUTRAL" = "true" ]; then
-              args+=(--non-neutral)
-            fi
-            tools/UpLeanCheck/.lake/build/bin/up-lean-check "${args[@]}"
           fi
 
       - name: Record mandatory disclosures

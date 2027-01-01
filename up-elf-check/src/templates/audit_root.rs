@@ -12,5 +12,6 @@ fn up_elf_panic(_: &core::panic::PanicInfo) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() {
-    probe::__UP_ELF_PROBE_FN__();
+    let _: fn() = probe::up_audit_entry;
+    probe::up_audit_entry();
 }
