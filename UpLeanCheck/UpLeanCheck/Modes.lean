@@ -1313,20 +1313,73 @@ private def isConcreteWireDeclName (n : Name) : Bool :=
       (role == "Spec" || role == "Thm") && !neutralProfileWireSubs.contains sub
     | _ => false
 
-private partial def hasForeignDeclAncestor (pEnv : Environment) (mod : Name) : Name → Bool
+/-- Collect all modules transitively imported by module `idx` (excluding `idx` itself). -/
+private def transitiveImportsOf (pEnv : Environment) (idx : Nat) : Std.HashSet Name := Id.run do
+  let mut idxOf : Std.HashMap Name Nat := {}
+  for i in [:pEnv.header.moduleNames.size] do
+    idxOf := idxOf.insert pEnv.header.moduleNames[i]! i
+  let mut seen : Std.HashSet Name := {}
+  let mut stack : Array Name := #[]
+  for imp in pEnv.header.moduleData[idx]!.imports do
+    if !seen.contains imp.module then
+      seen := seen.insert imp.module
+      stack := stack.push imp.module
+  while !stack.isEmpty do
+    let cur := stack.back!
+    stack := stack.pop
+    if let some ci := idxOf.get? cur then
+      for imp in pEnv.header.moduleData[ci]!.imports do
+        if !seen.contains imp.module then
+          seen := seen.insert imp.module
+          stack := stack.push imp.module
+  return seen
+
+/-- True iff `n` is owned by `mod` itself or by a module transitively imported by `mod`.
+    Prevents unrelated modules loaded by other CLI roots from leaking into `mod`'s checks. -/
+private def isDeclInImportScope (pEnv : Environment) (mod : Name)
+    (importedMods : Std.HashSet Name) (n : Name) : Bool :=
+  match ownerMod? pEnv n with
+  | some om => om == mod || importedMods.contains om
+  | none => false
+
+/-- True iff `userNm` is a Lean compiler-generated auxiliary or congruence/splitter helper
+    anchored to a parent declaration owned by `mod` or transitively imported by `mod`.
+    Never consults declarations owned by unrelated sibling roots in the global environment. -/
+private partial def isScopedCompilerAuxName (pEnv : Environment) (mod : Name)
+    (importedMods : Std.HashSet Name) : Name → Bool
   | .anonymous => false
-  | .num p _ | .str p _ =>
-    match ownerMod? pEnv p with
-    | some om => om != mod
-    | none => hasForeignDeclAncestor pEnv mod p
+  | .num p _ => p != .anonymous && isScopedCompilerAuxName pEnv mod importedMods p
+  | .str p seg =>
+    if p == .anonymous then false
+    else if inductAuxSuffixes.contains seg then
+      isDeclInImportScope pEnv mod importedMods p && isInductDecl pEnv p
+    else if isEqAuxSeg seg || isMatchAuxSeg seg || seg == "sizeOf_spec" ||
+            seg == "_unsafe_rec" || seg == "_impl" then
+      (isDeclInImportScope pEnv mod importedMods p && isInductOrDef pEnv p) ||
+      isScopedCompilerAuxName pEnv mod importedMods p
+    else if seg == "congr_simp" || seg == "fun_cases" || seg == "induct" ||
+            seg == "elim" || seg == "splitter" then
+      (isDeclInImportScope pEnv mod importedMods p && pEnv.contains p) ||
+      isScopedCompilerAuxName pEnv mod importedMods p
+    else if seg.startsWith "_" then
+      (isDeclInImportScope pEnv mod importedMods p && pEnv.contains p) ||
+      isScopedCompilerAuxName pEnv mod importedMods p
+    else
+      isScopedCompilerAuxName pEnv mod importedMods p
 
 private def moduleDeclaresConcreteWire (pEnv : Environment) (idx : Nat) : Bool :=
   let mod := pEnv.header.moduleNames[idx]!
   if isStdlibMod mod then false
-  else pEnv.header.moduleData[idx]!.constants.any fun ci =>
-    let userNm := Lean.privateToUserName ci.name
-    !isCompilerAuxName pEnv userNm && !userNm.isInternal &&
-      !hasForeignDeclAncestor pEnv mod userNm && isConcreteWireDeclName userNm
+  else
+    let consts := pEnv.header.moduleData[idx]!.constants
+    if !(consts.any fun ci => isConcreteWireDeclName (Lean.privateToUserName ci.name)) then
+      false
+    else
+      let importedMods := transitiveImportsOf pEnv idx
+      consts.any fun ci =>
+        let userNm := Lean.privateToUserName ci.name
+        isConcreteWireDeclName userNm &&
+          !isScopedCompilerAuxName pEnv mod importedMods userNm
 
 private def isWiresUmbrellaMod (m : Name) : Bool :=
   if isStdlibMod m then false
@@ -2022,9 +2075,13 @@ def auditUpLayering (pEnv : Environment) (targetModIdxs : Array Nat) : Array Str
       if let some ciChain := ciChainOf.get? dst then
         let chainStr := " -> ".intercalate ((mod :: ciChain).map Name.toString)
         errs := errs.push s!"LAYERING_CI_LEAK({chainStr})"
-    if isNeutralSpecRoot mod && moduleDeclaresConcreteWire pEnv idx then
-      errs := errs.push <|
-        s!"LAYERING_WIRE_IN_NEUTRAL({mod}: neutral module declares concrete wire definitions)"
+    if isNeutralSpecRoot mod then
+      if moduleDeclaresConcreteWire pEnv idx then
+        errs := errs.push <|
+          s!"LAYERING_WIRE_IN_NEUTRAL({mod}: neutral module declares concrete wire definitions)"
+      else if isConcreteWireMod mod then
+        errs := errs.push <|
+          s!"LAYERING_WIRE_IN_NEUTRAL({mod}: neutral module path uses concrete wire codec name)"
     match classifyUpMod mod with
     | .error e =>
       if !seenClassErrs.contains e then

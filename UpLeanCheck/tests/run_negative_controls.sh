@@ -44,6 +44,7 @@ cp "$ULC_DIR/lean-toolchain" "$WORK/lean-toolchain"
 CASES=(
   Clean Unref NoBridge Wire WireE2E WireNeutral
   WireMovedPath WireMovedNs WireUnclassified
+  WireGenHelper WireGenHelperUser
   ExistsLegit WpRealPost WpFakePost WpConstTrue
   WpHaveTrue WpPrivateTrue WpConjTrue WpUncurryTrue
   WpNonempty WpSubtype WpNotFalse WpEm WpFalseImp
@@ -62,6 +63,7 @@ mkdir -p \
   "$WORK/UPProtocol/Spec/AltDomain" \
   "$WORK/UPProtocol/Spec/Profile/Wires" \
   "$WORK/UPProtocol/Spec/Safety" \
+  "$WORK/UPProtocol/Thm/Profile/Wires" \
   "$WORK/UPProtocol/Thm/Safety" \
   "$WORK/UPProtocolCI" \
   "$WORK/IsolatedSafety" \
@@ -143,12 +145,18 @@ roots = [
   "UPProtocol.Spec.L1.Wires.MovedProto",
   "UPProtocol.Spec.AltDomain.OpaqueCodec",
   "UPProtocol.Spec.Profile.Wires.Identity",
+  "UPProtocol.Spec.Profile.Wires.Native",
   "UPProtocol.Spec.Safety.NativeProtection",
+  "UPProtocol.Spec.Safety.NativeProtectionCollision",
+  "UPProtocol.Spec.Safety.NativeProtectionAuxCollision",
   "UPProtocol.Spec.Safety.WireLeak",
   "UPProtocol.Spec.Safety.E2ELeak",
   "UPProtocol.Spec.Safety.MovedWirePathLeak",
   "UPProtocol.Spec.Safety.MovedWireNsLeak",
+  "UPProtocol.Spec.Safety.MovedWireNsCollisionLeak",
   "UPProtocol.Spec.Safety.NeutralOk",
+  "UPProtocol.Spec.Safety.NeutralGenHelper",
+  "UPProtocol.Thm.Profile.Wires.Native",
   "UPProtocol.Thm.Safety.Target",
   "UPProtocol.Thm.Safety.BadSorry",
   "UPProtocol.Thm.Safety.BadVacuous",
@@ -370,6 +378,9 @@ EOF
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Wires/Profile.lean"
 namespace UPProtocol.Spec.Wires.Profile
 def profileTag : Nat := 1
+def profileBranch : Nat → Nat
+  | 0 => 1
+  | n + 1 => n + 2
 end UPProtocol.Spec.Wires.Profile
 EOF
 
@@ -398,6 +409,29 @@ import UPProtocol.Spec.Wires.Identity
 namespace UPProtocol.Spec.Profile.Wires.Identity
 def profIdTag : Nat := UPProtocol.Spec.Wires.Identity.idTag
 end UPProtocol.Spec.Profile.Wires.Identity
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Profile/Wires/Native.lean"
+namespace UPProtocol.Profile.Wires.Native
+structure Acquired where
+  slot : Nat
+def wireBranch (a : Acquired) : Nat :=
+  match a.slot with
+  | 0 => 1
+  | k + 1 => k + 2
+end UPProtocol.Profile.Wires.Native
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Thm/Profile/Wires/Native.lean"
+import UPProtocol.Spec.Profile.Wires.Native
+namespace UPProtocol.Thm.Profile.Wires.Native
+theorem wireBranch_pos (a : UPProtocol.Profile.Wires.Native.Acquired) :
+    0 < UPProtocol.Profile.Wires.Native.wireBranch a := by
+  unfold UPProtocol.Profile.Wires.Native.wireBranch
+  split
+  · decide
+  · omega
+end UPProtocol.Thm.Profile.Wires.Native
 EOF
 
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/WireLeak.lean"
@@ -432,6 +466,18 @@ def movedNativeTag : Nat := 7
 end UPProtocol.Profile.Wires.Native
 EOF
 
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/NativeProtectionCollision.lean"
+namespace UPProtocol.Profile.Wires.Native.Acquired
+def movedNativeTag : Nat := 7
+end UPProtocol.Profile.Wires.Native.Acquired
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/NativeProtectionAuxCollision.lean"
+namespace UPProtocol.Profile.Wires.Native.Acquired
+def eq_1 : Nat := 8
+end UPProtocol.Profile.Wires.Native.Acquired
+EOF
+
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/MovedWirePathLeak.lean"
 import UPProtocol.Spec.L1.Wires.MovedProto
 namespace UPProtocol.Spec.Safety.MovedWirePathLeak
@@ -444,6 +490,24 @@ import UPProtocol.Spec.Safety.NativeProtection
 namespace UPProtocol.Spec.Safety.MovedWireNsLeak
 def leakedMovedNs : Nat := UPProtocol.Profile.Wires.Native.movedNativeTag
 end UPProtocol.Spec.Safety.MovedWireNsLeak
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/MovedWireNsCollisionLeak.lean"
+import UPProtocol.Spec.Safety.NativeProtectionCollision
+namespace UPProtocol.Spec.Safety.MovedWireNsCollisionLeak
+def leakedCollision : Nat := UPProtocol.Profile.Wires.Native.Acquired.movedNativeTag
+end UPProtocol.Spec.Safety.MovedWireNsCollisionLeak
+EOF
+
+cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/NeutralGenHelper.lean"
+import UPProtocol.Spec.Wires.Profile
+namespace UPProtocol.Spec.Safety.NeutralGenHelper
+def neutralBranchCheck (n : Nat) : Nat := UPProtocol.Spec.Wires.Profile.profileBranch n
+theorem neutralBranch_pos (n : Nat) : 0 < UPProtocol.Spec.Wires.Profile.profileBranch n := by
+  cases n with
+  | zero => simp [UPProtocol.Spec.Wires.Profile.profileBranch]
+  | succ k => simp [UPProtocol.Spec.Wires.Profile.profileBranch]
+end UPProtocol.Spec.Safety.NeutralGenHelper
 EOF
 
 cat <<'EOF' >"$WORK/UPProtocol/Spec/Safety/NeutralOk.lean"
@@ -569,6 +633,34 @@ theorem double_wire_unclassified (n : Nat) :
 theorem pair_wire_unclassified (n : Nat) :
     ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
   ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWireGenHelper/Proof.lean"
+import ModA.Funs
+import UPProtocol.Spec.Basics.Core
+import UPProtocol.Spec.Profile.Wires.Native
+theorem wire_branch_pos (a : UPProtocol.Profile.Wires.Native.Acquired) :
+    0 < UPProtocol.Profile.Wires.Native.wireBranch a := by
+  unfold UPProtocol.Profile.Wires.Native.wireBranch
+  split
+  · decide
+  · omega
+theorem wire_branch_congr (s1 s2 : Nat) (h : s1 = s2) :
+    UPProtocol.Profile.Wires.Native.wireBranch { slot := s1 } =
+    UPProtocol.Profile.Wires.Native.wireBranch { slot := s2 } := by
+  simp [h]
+theorem double_wire_helper (n : Nat) :
+    ∃ r, ModA.double n = Except.ok r ∧ r = UPProtocol.Spec.Basics.Core.specDouble n := ⟨n + n, rfl, rfl⟩
+theorem pair_wire_helper (n : Nat) :
+    ∃ r, ModA.pairDouble n = Except.ok r ∧ r.1 = UPProtocol.Spec.Basics.Core.specDouble n :=
+  ⟨(n + n, n), rfl, rfl⟩
+EOF
+
+cat <<'EOF' >"$WORK/CaseWireGenHelperUser/Proof.lean"
+import CaseWireGenHelper.Proof
+theorem helper_user_pos (a : UPProtocol.Profile.Wires.Native.Acquired) :
+    0 < UPProtocol.Profile.Wires.Native.wireBranch a :=
+  wire_branch_pos a
 EOF
 
 cat <<'EOF' >"$WORK/CaseExistsLegit/Proof.lean"
@@ -957,6 +1049,19 @@ check_fail "wire_moved_ns" CaseWireMovedNs.Proof \
 check_pass "wire_moved_ns_non_neutral_ok" CaseWireMovedNs.Proof --non-neutral
 check_fail "wire_unclassified_up_mod" CaseWireUnclassified.Proof \
   "WIRE_NEUTRALITY_VIOLATION" "UPProtocol.Spec.AltDomain.OpaqueCodec"
+check_pass "wire_gen_helper_non_neutral_ok" CaseWireGenHelperUser.Proof --non-neutral
+if out="$("$ULC" proofs CaseWireGenHelperUser.Proof --olean-dir "$OLEAN_DIR" --json 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [wire_gen_helper_no_sibling_blame]: expected FAIL, got PASS:\n%s\n' "$out" >&2
+elif grep -Fq -- '"ok":false' <<<"$out" \
+    && grep -Fq -- 'CaseWireGenHelper.Proof -> UPProtocol.Spec.Profile.Wires.Native' <<<"$out" \
+    && ! grep -Fq -- 'CaseWireGenHelperUser.Proof -> CaseWireGenHelper.Proof' <<<"$out"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [wire_gen_helper_no_sibling_blame]: generated wire helpers exempted without blaming proof sibling\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [wire_gen_helper_no_sibling_blame]: unexpected JSON output:\n%s\n' "$out" >&2
+fi
 check_pass "exists_pred_ok" CaseExistsLegit.Proof
 check_pass "wp_real_post_ok" CaseWpRealPost.Proof
 check_fail "wp_fake_post" CaseWpFakePost.Proof "TRIVIAL_WP_POSTCONDITION" "UNREFERENCED_GEN_DEF"
@@ -1008,7 +1113,34 @@ ULC_MODE=spec-audit check_fail "spec_moved_wire_path_leak" UPProtocol.Spec.Safet
   "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.L1.Wires.MovedProto"
 ULC_MODE=spec-audit check_fail "spec_moved_wire_ns_leak" UPProtocol.Spec.Safety.MovedWireNsLeak \
   "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.Safety.NativeProtection"
+ULC_MODE=spec-audit check_fail "spec_moved_wire_collision_alone" UPProtocol.Spec.Safety.MovedWireNsCollisionLeak \
+  "LAYERING_WIRE_IN_NEUTRAL" "UPProtocol.Spec.Safety.NativeProtectionCollision"
+if out="$("$ULC" spec-audit UPProtocol.Spec.Safety.MovedWireNsCollisionLeak UPProtocol.Spec.Profile.Wires.Native --olean-dir "$OLEAN_DIR" --json 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_moved_wire_collision_with_native_root]: expected FAIL, got PASS:\n%s\n' "$out" >&2
+elif grep -Fq -- '"ok":false' <<<"$out" \
+    && grep -Fq -- 'LAYERING_WIRE_IN_NEUTRAL(UPProtocol.Spec.Safety.MovedWireNsCollisionLeak -> UPProtocol.Spec.Safety.NativeProtectionCollision)' <<<"$out" \
+    && grep -Fq -- 'LAYERING_WIRE_IN_NEUTRAL(UPProtocol.Spec.Safety.NativeProtectionCollision: neutral module declares concrete wire definitions)' <<<"$out"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [spec_moved_wire_collision_with_native_root]: foreign prefix owner in unimported root did not mask wire violation\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_moved_wire_collision_with_native_root]: unexpected JSON output:\n%s\n' "$out" >&2
+fi
+if out="$("$ULC" spec-audit UPProtocol.Spec.Safety.NativeProtectionAuxCollision UPProtocol.Spec.Profile.Wires.Native --olean-dir "$OLEAN_DIR" --json 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_moved_wire_aux_collision_with_native_root]: expected FAIL, got PASS:\n%s\n' "$out" >&2
+elif grep -Fq -- '"ok":false' <<<"$out" \
+    && grep -Fq -- 'LAYERING_WIRE_IN_NEUTRAL(UPProtocol.Spec.Safety.NativeProtectionAuxCollision: neutral module declares concrete wire definitions)' <<<"$out"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [spec_moved_wire_aux_collision_with_native_root]: unimported foreign parent did not trigger aux exemption\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_moved_wire_aux_collision_with_native_root]: unexpected JSON output:\n%s\n' "$out" >&2
+fi
 ULC_MODE=spec-audit check_pass "spec_neutral_ok" UPProtocol.Spec.Safety.NeutralOk
+ULC_MODE=spec-audit check_pass "spec_neutral_gen_helper_ok" UPProtocol.Spec.Safety.NeutralGenHelper
+ULC_MODE=spec-audit check_pass "spec_thm_native_gen_helper_ok" UPProtocol.Thm.Profile.Wires.Native
 ULC_MODE=spec-audit check_fail "spec_protocol_dir_l2_to_l3" UPProtocol.Spec.Execution.Rpc \
   "PROTOCOL_DIRECTION" "UPProtocol.Spec.Execution.Rpc -> UPProtocol.Spec.Execution.Twin"
 ULC_MODE=spec-audit check_fail "spec_protocol_dir_basics_to_l2" UPProtocol.Spec.Execution.Wire \
