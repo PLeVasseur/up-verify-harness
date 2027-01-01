@@ -11,7 +11,11 @@ on:
       toolchain:
         type: string
         required: false
-        default: "1.88.0"
+        default: "1.100.1"
+      msrv-toolchain:
+        type: string
+        required: false
+        default: ""
       all-features:
         type: boolean
         required: false
@@ -52,6 +56,18 @@ on:
         type: string
         required: false
         default: "4096"
+      elf-min-subject-symbols:
+        type: string
+        required: false
+        default: ""
+      elf-min-subject-insns:
+        type: string
+        required: false
+        default: ""
+      elf-required-symbols:
+        type: string
+        required: false
+        default: ""
       tools-repo:
         type: string
         required: false
@@ -87,10 +103,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain and cargo-deny
+      - name: Install Rust toolchain(s) and cargo-deny
         shell: bash
         env:
           TOOLCHAIN: "${{ inputs.toolchain }}"
+          MSRV_TOOLCHAIN: "${{ inputs.msrv-toolchain }}"
         run: |
           set -euo pipefail
           if ! [[ "$TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -99,6 +116,16 @@ jobs:
           fi
           rustup toolchain install "$TOOLCHAIN" --profile minimal \
             --component rustfmt --component clippy
+
+          if [ -n "$MSRV_TOOLCHAIN" ]; then
+            if ! [[ "$MSRV_TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid msrv-toolchain: $MSRV_TOOLCHAIN"
+              exit 1
+            fi
+            if [ "$MSRV_TOOLCHAIN" != "$TOOLCHAIN" ]; then
+              rustup toolchain install "$MSRV_TOOLCHAIN" --profile minimal
+            fi
+          fi
 
           case "$(uname -m)" in
             x86_64)
@@ -136,15 +163,16 @@ jobs:
             ~/.cargo/git/db
           key: >-
             rust-stock-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain }}-${{
-            hashFiles('**/Cargo.lock') }}
+            inputs.msrv-toolchain }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: >-
             rust-stock-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain }}-
 
-      - name: Run stock cargo fmt, clippy, test, deny, and doc
+      - name: Run stock cargo fmt, clippy, test, MSRV check, deny, and doc
         shell: bash
         env:
           MANIFEST: "${{ inputs.manifest-path }}"
           TOOLCHAIN: "${{ inputs.toolchain }}"
+          MSRV_TOOLCHAIN: "${{ inputs.msrv-toolchain }}"
           ALL_FEATURES: "${{ inputs.all-features }}"
           RUN_DOC: "${{ inputs.run-doc }}"
           DENY_CONFIG: "${{ inputs.deny-config }}"
@@ -167,6 +195,17 @@ jobs:
               --locked --all-targets --all-features -- -D warnings
             cargo "+${TOOLCHAIN}" test --manifest-path "$MANIFEST" \
               --locked --all-features
+          fi
+
+          if [ -n "$MSRV_TOOLCHAIN" ] && [ "$MSRV_TOOLCHAIN" != "$TOOLCHAIN" ]; then
+            cargo "+${MSRV_TOOLCHAIN}" check --manifest-path "$MANIFEST" \
+              --locked --all-targets --no-default-features
+            cargo "+${MSRV_TOOLCHAIN}" check --manifest-path "$MANIFEST" \
+              --locked --all-targets
+            if [ "$ALL_FEATURES" = "true" ]; then
+              cargo "+${MSRV_TOOLCHAIN}" check --manifest-path "$MANIFEST" \
+                --locked --all-targets --all-features
+            fi
           fi
 
           deny_args=(--manifest-path "$MANIFEST" --locked)
@@ -245,6 +284,9 @@ jobs:
           ELF_TARGETS: "${{ inputs.elf-targets }}"
           ELF_QEMU: "${{ inputs.elf-qemu }}"
           STACK_BUDGET: "${{ inputs.elf-stack-budget }}"
+          MIN_SUBJ_SYMS: "${{ inputs.elf-min-subject-symbols }}"
+          MIN_SUBJ_INSNS: "${{ inputs.elf-min-subject-insns }}"
+          REQ_SYMS: "${{ inputs.elf-required-symbols }}"
         run: |
           set -euo pipefail
           if [ -z "$CRATE_DIR" ]; then
@@ -260,6 +302,28 @@ jobs:
           fi
           if [ -n "$SMOKE_FILE" ]; then
             args+=(--smoke "repo/${SMOKE_FILE}")
+          fi
+          if [ -n "$MIN_SUBJ_SYMS" ]; then
+            if ! [[ "$MIN_SUBJ_SYMS" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::elf-min-subject-symbols must be a positive integer: $MIN_SUBJ_SYMS"
+              exit 1
+            fi
+            args+=(--min-subject-symbols "$MIN_SUBJ_SYMS")
+          fi
+          if [ -n "$MIN_SUBJ_INSNS" ]; then
+            if ! [[ "$MIN_SUBJ_INSNS" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::elf-min-subject-insns must be a positive integer: $MIN_SUBJ_INSNS"
+              exit 1
+            fi
+            args+=(--min-subject-insns "$MIN_SUBJ_INSNS")
+          fi
+          if [ -n "$REQ_SYMS" ]; then
+            while IFS= read -r tok; do
+              tok="$(printf '%s' "$tok" | xargs)"
+              if [ -n "$tok" ]; then
+                args+=(--required-symbol "$tok")
+              fi
+            done < <(tr ',' '\n' <<<"$REQ_SYMS")
           fi
           if [ "$ELF_QEMU" = "true" ]; then
             args+=(--qemu)

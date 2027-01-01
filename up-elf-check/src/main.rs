@@ -12,7 +12,10 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 
-use up_elf_check::binary::{self, BinaryAudit};
+use up_elf_check::binary::{
+    self, BinaryAudit, DEFAULT_MIN_SUBJECT_INSNS, DEFAULT_MIN_SUBJECT_SYMBOLS,
+    SubjectReachabilityPolicy,
+};
 use up_elf_check::build::{self, BuildCfg};
 use up_elf_check::qemu;
 use up_elf_check::stack;
@@ -58,6 +61,15 @@ struct AuditArgs {
     /// Worst-case stack + IRQ byte budget.
     #[arg(long, default_value_t = 4096, value_name = "BYTES")]
     stack_budget: u64,
+    /// Minimum distinct call-graph-reachable subject `.text*` functions required in audit.elf and smoke.elf.
+    #[arg(long, default_value_t = DEFAULT_MIN_SUBJECT_SYMBOLS, value_name = "N")]
+    min_subject_symbols: usize,
+    /// Minimum total non-nop decoded instructions across reachable subject `.text*` functions.
+    #[arg(long, default_value_t = DEFAULT_MIN_SUBJECT_INSNS, value_name = "N")]
+    min_subject_insns: usize,
+    /// Subject-crate symbol(s) that must be reachable from `_start` in audit.elf and smoke.elf (CSV/repeatable).
+    #[arg(long, value_delimiter = ',', value_name = "SYM")]
+    required_symbol: Vec<String>,
     /// Execute QEMU semihosting smoke tests (QEMU_EMULATED_ONLY).
     #[arg(long)]
     qemu: bool,
@@ -71,6 +83,18 @@ struct ScanArgs {
     /// Worst-case stack + IRQ byte budget.
     #[arg(long, default_value_t = 4096, value_name = "BYTES")]
     stack_budget: u64,
+    /// Optional subject crate/package name to enforce `_start` call-graph reachability during `scan`.
+    #[arg(long, value_name = "PKG")]
+    subject_crate: Option<String>,
+    /// Minimum distinct reachable subject `.text*` functions (requires `--subject-crate`).
+    #[arg(long, value_name = "N")]
+    min_subject_symbols: Option<usize>,
+    /// Minimum total non-nop decoded subject instructions (requires `--subject-crate`).
+    #[arg(long, value_name = "N")]
+    min_subject_insns: Option<usize>,
+    /// Subject-crate symbol(s) required to be reachable from `_start` (requires `--subject-crate`, CSV/repeatable).
+    #[arg(long, value_delimiter = ',', value_name = "SYM")]
+    required_symbol: Vec<String>,
     /// One or more ELF binary paths to audit.
     #[arg(required = true, value_name = "ELF")]
     elfs: Vec<PathBuf>,
@@ -99,6 +123,33 @@ fn check_budget(budget: u64, sub: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+fn check_reachability_args(
+    min_symbols: usize,
+    min_insns: usize,
+    required_symbols: &[String],
+    sub: &str,
+) -> Result<(), CliError> {
+    if min_symbols == 0 {
+        return Err(CliError::usage(
+            "`--min-subject-symbols` must be >= 1",
+            format!("up-elf-check {sub} --help"),
+        ));
+    }
+    if min_insns == 0 {
+        return Err(CliError::usage(
+            "`--min-subject-insns` must be >= 1",
+            format!("up-elf-check {sub} --help"),
+        ));
+    }
+    if required_symbols.iter().any(|s| s.trim().is_empty()) {
+        return Err(CliError::usage(
+            "`--required-symbol` entries must be non-empty",
+            format!("up-elf-check {sub} --help"),
+        ));
+    }
+    Ok(())
+}
+
 fn eval_static(
     elf: &Path,
     bin: &BinaryAudit,
@@ -106,12 +157,24 @@ fn eval_static(
     obj: &Path,
     base_ms: u64,
     id: String,
+    subject_check: Option<(&str, &str, &SubjectReachabilityPolicy<'_>)>,
 ) -> Result<(CheckLine, Vec<Failure>), CliError> {
     let t0 = Instant::now();
     let stk = stack::analyze_stack(elf, bin, bin.target, budget, obj)?;
     let duration_ms = base_ms.saturating_add(ms(t0));
     let mut errs = bin.errors.clone();
     errs.extend(stk.errors.clone());
+    if let Some((pkg, artifact, policy)) = subject_check {
+        let loc = elf.display().to_string();
+        errs.extend(binary::check_subject_reachability(
+            bin,
+            &stk.reachability,
+            pkg,
+            &loc,
+            artifact,
+            policy,
+        ));
+    }
     let (tot, call, irq) = (stk.total_bytes, stk.call_bytes, stk.irq_reserve);
     let (rom, data, bss) = (bin.rom_bytes, bin.data_bytes, bin.bss_bytes);
     let line = if errs.is_empty() {
@@ -140,6 +203,9 @@ fn eval_static(
 fn run_qemu(
     tgt: &'static TargetSpec,
     smoke: Option<&Path>,
+    obj: &Path,
+    subject_pkg: &str,
+    policy: &SubjectReachabilityPolicy<'_>,
 ) -> Result<(CheckLine, Vec<Failure>), CliError> {
     let id = format!("qemu/{}", tgt.triple);
     let Some(elf) = smoke else {
@@ -157,7 +223,17 @@ fn run_qemu(
             vec![Failure::new("QEMU_SMOKE_MISSING", msg).at(tgt.triple)],
         ));
     };
-    let sa = binary::audit_elf_file(elf, Some(tgt), true)?;
+    let mut sa = binary::audit_elf_file(elf, Some(tgt), true)?;
+    let reach = stack::analyze_call_graph_reachability(elf, &sa, tgt, obj)?;
+    let smoke_loc = elf.display().to_string();
+    sa.errors.extend(binary::check_subject_reachability(
+        &sa,
+        &reach,
+        subject_pkg,
+        &smoke_loc,
+        "smoke.elf",
+        policy,
+    ));
     if !sa.errors.is_empty() {
         return Ok((
             CheckLine {
@@ -197,7 +273,11 @@ fn run_qemu(
     }
 }
 
-fn audit_one(cfg: &BuildCfg<'_>, tgt: &'static TargetSpec) -> TargetOutcome {
+fn audit_one(
+    cfg: &BuildCfg<'_>,
+    tgt: &'static TargetSpec,
+    policy: &SubjectReachabilityPolicy<'_>,
+) -> TargetOutcome {
     let id = format!("elf/{}", tgt.triple);
     let built = match build::build_target(cfg, tgt)? {
         Ok(b) => b,
@@ -215,13 +295,7 @@ fn audit_one(cfg: &BuildCfg<'_>, tgt: &'static TargetSpec) -> TargetOutcome {
         }
     };
     let t0 = Instant::now();
-    let mut bin = binary::audit_elf_file(&built.audit_elf, Some(tgt), false)?;
-    let audit_loc = built.audit_elf.display().to_string();
-    if let Some(reach_err) =
-        binary::check_subject_reachability(&bin, &cfg.subject.package_name, &audit_loc)
-    {
-        bin.errors.push(reach_err);
-    }
+    let bin = binary::audit_elf_file(&built.audit_elf, Some(tgt), false)?;
     let dur = built.build_ms.saturating_add(ms(t0));
     let (chk, mut errs) = eval_static(
         &built.audit_elf,
@@ -230,10 +304,17 @@ fn audit_one(cfg: &BuildCfg<'_>, tgt: &'static TargetSpec) -> TargetOutcome {
         &cfg.tc.llvm_objdump,
         dur,
         id,
+        Some((&cfg.subject.package_name, "audit.elf", policy)),
     )?;
     let mut lines = vec![chk];
     if cfg.build_smoke {
-        let (qc, qe) = run_qemu(tgt, built.smoke_elf.as_deref())?;
+        let (qc, qe) = run_qemu(
+            tgt,
+            built.smoke_elf.as_deref(),
+            &cfg.tc.llvm_objdump,
+            &cfg.subject.package_name,
+            policy,
+        )?;
         lines.push(qc);
         errs.extend(qe);
     }
@@ -249,6 +330,17 @@ fn compute_worker_jobs(jobs: usize, target_count: usize) -> (usize, usize) {
 
 fn run_audit(args: &AuditArgs) -> Result<(Vec<CheckLine>, Vec<Failure>), CliError> {
     check_budget(args.stack_budget, "audit")?;
+    check_reachability_args(
+        args.min_subject_symbols,
+        args.min_subject_insns,
+        &args.required_symbol,
+        "audit",
+    )?;
+    let policy = SubjectReachabilityPolicy {
+        min_symbols: args.min_subject_symbols,
+        min_insns: args.min_subject_insns,
+        required_symbols: &args.required_symbol,
+    };
     let selected = targets::resolve_targets(&args.target)?;
     let tc = build::discover_toolchain()?;
     let subject = build::load_subject(
@@ -263,6 +355,7 @@ fn run_audit(args: &AuditArgs) -> Result<(Vec<CheckLine>, Vec<Failure>), CliErro
     let res = Mutex::new(BTreeMap::new());
     thread::scope(|s| {
         for _ in 0..workers {
+            let policy_ref = &policy;
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -277,7 +370,7 @@ fn run_audit(args: &AuditArgs) -> Result<(Vec<CheckLine>, Vec<Failure>), CliErro
                         build_smoke: args.qemu,
                         cargo_jobs,
                     };
-                    let out = audit_one(&cfg, tgt);
+                    let out = audit_one(&cfg, tgt, policy_ref);
                     if let Ok(mut g) = res.lock() {
                         g.insert(i, out);
                     }
@@ -294,15 +387,56 @@ fn run_audit(args: &AuditArgs) -> Result<(Vec<CheckLine>, Vec<Failure>), CliErro
     Ok((lines, errors))
 }
 
+fn validate_scan_subject<'a>(
+    args: &'a ScanArgs,
+) -> Result<Option<(&'a str, SubjectReachabilityPolicy<'a>)>, CliError> {
+    if let Some(pkg) = args.subject_crate.as_deref() {
+        let trimmed = pkg.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage(
+                "`--subject-crate` must be non-empty",
+                "up-elf-check scan --help",
+            ));
+        }
+        let min_symbols = args
+            .min_subject_symbols
+            .unwrap_or(DEFAULT_MIN_SUBJECT_SYMBOLS);
+        let min_insns = args.min_subject_insns.unwrap_or(DEFAULT_MIN_SUBJECT_INSNS);
+        check_reachability_args(min_symbols, min_insns, &args.required_symbol, "scan")?;
+        return Ok(Some((
+            trimmed,
+            SubjectReachabilityPolicy {
+                min_symbols,
+                min_insns,
+                required_symbols: &args.required_symbol,
+            },
+        )));
+    }
+    if args.min_subject_symbols.is_some()
+        || args.min_subject_insns.is_some()
+        || !args.required_symbol.is_empty()
+    {
+        return Err(CliError::usage(
+            "`--min-subject-symbols`, `--min-subject-insns`, and `--required-symbol` require `--subject-crate`",
+            "up-elf-check scan --help",
+        ));
+    }
+    Ok(None)
+}
+
 fn run_scan(args: &ScanArgs) -> Result<(Vec<CheckLine>, Vec<Failure>), CliError> {
     check_budget(args.stack_budget, "scan")?;
+    let subject_policy = validate_scan_subject(args)?;
     let obj = build::discover_llvm_objdump_only()?;
     let (mut lines, mut errors) = (Vec::new(), Vec::new());
     for path in &args.elfs {
         let t0 = Instant::now();
         let bin = binary::audit_elf_file(path, None, false)?;
         let id = format!("scan/{}", path.display());
-        let (chk, errs) = eval_static(path, &bin, args.stack_budget, &obj, ms(t0), id)?;
+        let check_arg = subject_policy
+            .as_ref()
+            .map(|(pkg, pol)| (*pkg, "scan.elf", pol));
+        let (chk, errs) = eval_static(path, &bin, args.stack_budget, &obj, ms(t0), id, check_arg)?;
         lines.push(chk);
         errors.extend(errs);
     }
@@ -366,6 +500,410 @@ mod tests {
         let f = Failure::new("QEMU_TIMEOUT", "QEMU timed out after 30s").with_exit_code(124);
         assert_eq!(exit_code_for_failures(&[f]), 124);
         assert_eq!(exit_code_for_failures(&[]), 0);
+    }
+
+    #[test]
+    fn reachability_cli_validation_rejects_invalid_args() {
+        let e1 = check_reachability_args(0, 8, &[], "audit").unwrap_err();
+        assert_eq!((e1.exit_code, e1.failure.code.as_str()), (2, "CLI_USAGE"));
+        let e2 = check_reachability_args(2, 0, &[], "audit").unwrap_err();
+        assert_eq!((e2.exit_code, e2.failure.code.as_str()), (2, "CLI_USAGE"));
+        let e3 = check_reachability_args(2, 8, &["  ".to_string()], "audit").unwrap_err();
+        assert_eq!((e3.exit_code, e3.failure.code.as_str()), (2, "CLI_USAGE"));
+        assert!(
+            check_reachability_args(2, 8, &["wire::encode_framed".to_string()], "audit").is_ok()
+        );
+
+        let scan_missing_pkg = ScanArgs {
+            stack_budget: 4096,
+            subject_crate: None,
+            min_subject_symbols: Some(2),
+            min_subject_insns: None,
+            required_symbol: vec![],
+            elfs: vec![PathBuf::from("a.elf")],
+        };
+        let e4 = validate_scan_subject(&scan_missing_pkg).unwrap_err();
+        assert_eq!((e4.exit_code, e4.failure.code.as_str()), (2, "CLI_USAGE"));
+
+        let scan_with_pkg = ScanArgs {
+            stack_budget: 4096,
+            subject_crate: Some("up-core".into()),
+            min_subject_symbols: None,
+            min_subject_insns: None,
+            required_symbol: vec!["hex::decode_byte".into()],
+            elfs: vec![PathBuf::from("a.elf")],
+        };
+        let (pkg, pol) = validate_scan_subject(&scan_with_pkg).unwrap().unwrap();
+        assert_eq!(pkg, "up-core");
+        assert_eq!(pol.min_symbols, DEFAULT_MIN_SUBJECT_SYMBOLS);
+        assert_eq!(pol.min_insns, DEFAULT_MIN_SUBJECT_INSNS);
+        assert_eq!(pol.required_symbols, &["hex::decode_byte".to_string()]);
+    }
+
+    fn build_thumb_elf_with_code(
+        text_bytes: &[u8],
+        syms: &[(&str, u32, u32)],
+        stack_sizes: &[(u32, u8)],
+    ) -> Vec<u8> {
+        use object::elf;
+        let add = |buf: &mut Vec<u8>, s: &str| -> u32 {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(0);
+            off
+        };
+        let mut shstr = vec![0u8];
+        let sn: Vec<u32> = [".text", ".stack_sizes", ".symtab", ".strtab", ".shstrtab"]
+            .into_iter()
+            .map(|s| add(&mut shstr, s))
+            .collect();
+        let (mut strtab, mut symtab) = (vec![0u8], vec![0u8; 16]);
+        // Emit Thumb mapping symbol `$t` at 0x100 (STB_LOCAL, STT_NOTYPE) so llvm-objdump
+        // disassembles `.text` as Thumb-2 rather than A32.
+        for w in [add(&mut strtab, "$t"), 0x100u32, 0u32] {
+            symtab.extend_from_slice(&w.to_le_bytes());
+        }
+        symtab.extend_from_slice(&[(elf::STB_LOCAL << 4) | elf::STT_NOTYPE, 0]);
+        symtab.extend_from_slice(&1u16.to_le_bytes());
+        for &(name, val, size) in syms {
+            for w in [add(&mut strtab, name), val, size] {
+                symtab.extend_from_slice(&w.to_le_bytes());
+            }
+            symtab.extend_from_slice(&[(elf::STB_GLOBAL << 4) | elf::STT_FUNC, 0]);
+            symtab.extend_from_slice(&1u16.to_le_bytes());
+        }
+        let mut ss = Vec::new();
+        for &(addr, frame) in stack_sizes {
+            ss.extend_from_slice(&addr.to_le_bytes());
+            ss.push(frame);
+        }
+        let text_len = text_bytes.len() as u32;
+        let text_off = 52u32 + 32u32;
+        let ss_off = text_off + text_len;
+        let sym_off = ss_off + ss.len() as u32;
+        let str_off = sym_off + symtab.len() as u32;
+        let shstr_off = str_off + strtab.len() as u32;
+        let raw_end = shstr_off + shstr.len() as u32;
+        let pad = (4 - (raw_end % 4)) % 4;
+        let shoff = raw_end + pad;
+        let mut out = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for w in [elf::ET_EXEC, targets::EM_ARM] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in [1u32, 0x101, 52, shoff, 0x0500_0400] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in [52u16, 32, 1, 40, 6, 5] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for w in [
+            elf::PT_LOAD,
+            text_off,
+            0x100,
+            0x100,
+            text_len,
+            text_len,
+            elf::PF_R | elf::PF_X,
+            4,
+        ] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for chunk in [text_bytes, &ss, &symtab, &strtab, &shstr] {
+            out.extend_from_slice(chunk);
+        }
+        out.resize(out.len() + pad as usize, 0);
+        let shs: [[u32; 10]; 6] = [
+            [0; 10],
+            [
+                sn[0],
+                elf::SHT_PROGBITS,
+                elf::SHF_ALLOC | elf::SHF_EXECINSTR,
+                0x100,
+                text_off,
+                text_len,
+                0,
+                0,
+                4,
+                0,
+            ],
+            [
+                sn[1],
+                elf::SHT_PROGBITS,
+                0,
+                0,
+                ss_off,
+                ss.len() as u32,
+                0,
+                0,
+                4,
+                0,
+            ],
+            [
+                sn[2],
+                elf::SHT_SYMTAB,
+                0,
+                0,
+                sym_off,
+                symtab.len() as u32,
+                4,
+                2,
+                4,
+                16,
+            ],
+            [
+                sn[3],
+                elf::SHT_STRTAB,
+                0,
+                0,
+                str_off,
+                strtab.len() as u32,
+                0,
+                0,
+                4,
+                0,
+            ],
+            [
+                sn[4],
+                elf::SHT_STRTAB,
+                0,
+                0,
+                shstr_off,
+                shstr.len() as u32,
+                0,
+                0,
+                4,
+                0,
+            ],
+        ];
+        for sh in shs {
+            for w in sh {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn planted_bug_break_test_end_to_end_real_elf_disasm_in_scan_and_run_qemu() {
+        let obj = build::discover_llvm_objdump_only()
+            .expect("llvm-objdump required for planted-bug ELF break-test");
+        let tgt = targets::find_target("thumbv7em-none-eabihf").unwrap();
+        let td = tempfile::tempdir().unwrap();
+
+        // Real Thumb machine code starting at 0x100 (42 bytes, zero padding):
+        //   0x100 (10B): _start -> bl 0x10a; bl 0x11a; bx lr
+        //   0x10a (16B): fn1 (8 non-nop insns)
+        //   0x11a (16B): fn2 (8 non-nop insns)
+        let fn1_body: [u8; 16] = [
+            0x01, 0x20, // movs r0, #1
+            0x02, 0x30, // adds r0, #2
+            0x40, 0x00, // lsls r0, r0, #1
+            0x03, 0x30, // adds r0, #3
+            0x48, 0x40, // eors r0, r1
+            0x40, 0x08, // lsrs r0, r0, #1
+            0x04, 0x30, // adds r0, #4
+            0x70, 0x47, // bx lr
+        ];
+        let fn2_body: [u8; 16] = [
+            0x04, 0x20, // movs r0, #4
+            0x05, 0x30, // adds r0, #5
+            0x80, 0x00, // lsls r0, r0, #2
+            0x06, 0x30, // adds r0, #6
+            0x48, 0x40, // eors r0, r1
+            0x40, 0x08, // lsrs r0, r0, #1
+            0x07, 0x30, // adds r0, #7
+            0x70, 0x47, // bx lr
+        ];
+        let mut real_code = Vec::new();
+        real_code.extend_from_slice(&[
+            0x00, 0xf0, 0x03, 0xf8, // bl 0x10a
+            0x00, 0xf0, 0x09, 0xf8, // bl 0x11a
+            0x70, 0x47, // bx lr
+        ]);
+        real_code.extend_from_slice(&fn1_body);
+        real_code.extend_from_slice(&fn2_body);
+        let real_syms = [
+            ("_start", 0x101, 10),
+            (
+                "_ZN7up_core3hex11decode_byte17h0123456789abcdefE",
+                0x10b,
+                16,
+            ),
+            (
+                "_ZN7up_core3hex11encode_byte17h0123456789abcdefE",
+                0x11b,
+                16,
+            ),
+        ];
+        let real_ss = [(0x101, 8), (0x10b, 0), (0x11b, 0)];
+
+        // Dummy trait impls (harness-owned) at the exact same call sites as real_code.
+        let dummy_trait_syms = [
+            ("_start", 0x101, 10),
+            (
+                "_ZN67_$LT$audit..probe..Dummy$u20$as$u20$up_core..UTransportCore$GT$4send17h0123456789abcdefE",
+                0x10b,
+                16,
+            ),
+            (
+                "_ZN67_$LT$up_core..status..UCode$u20$as$u20$audit..probe..DummyTrait$GT$4fake17h0123456789abcdefE",
+                0x11b,
+                16,
+            ),
+        ];
+
+        // Trivial-getter machine code: _start calls two 4-instruction frame-pointer getters (0x10a, 0x112).
+        let trivial_code: Vec<u8> = vec![
+            0x00, 0xf0, 0x03, 0xf8, // 0x100: bl 0x10a
+            0x00, 0xf0, 0x05, 0xf8, // 0x104: bl 0x112
+            0x70, 0x47, // 0x108: bx lr
+            0x01, 0x20, 0x01, 0x30, 0x40, 0x00, 0x70, 0x47, // 0x10a: 4 insns
+            0x02, 0x20, 0x01, 0x30, 0x40, 0x00, 0x70, 0x47, // 0x112: 4 insns
+        ];
+        let trivial_syms = [
+            ("_start", 0x101, 10),
+            ("_ZN7up_core3hex11decode_byte17h0123456789abcdefE", 0x10b, 8),
+            ("_ZN7up_core3hex11encode_byte17h0123456789abcdefE", 0x113, 8),
+        ];
+        let trivial_ss = [(0x101, 8), (0x10b, 0), (0x113, 0)];
+
+        // Dead-stub machine code: _start returns immediately; subject fns at 0x102 and 0x112 are unreferenced.
+        let mut dead_code = vec![0x70, 0x47];
+        dead_code.extend_from_slice(&fn1_body);
+        dead_code.extend_from_slice(&fn2_body);
+        let dead_syms = [
+            ("_start", 0x101, 2),
+            (
+                "_ZN7up_core3hex11decode_byte17h0123456789abcdefE",
+                0x103,
+                16,
+            ),
+            (
+                "_ZN7up_core3hex11encode_byte17h0123456789abcdefE",
+                0x113,
+                16,
+            ),
+        ];
+        let dead_ss = [(0x101, 8), (0x103, 0), (0x113, 0)];
+
+        // Break-test 1: dead unreferenced subject functions fail both scan and run_qemu.
+        let dead_path = td.path().join("dead.elf");
+        std::fs::write(
+            &dead_path,
+            build_thumb_elf_with_code(&dead_code, &dead_syms, &dead_ss),
+        )
+        .unwrap();
+        let (dead_q, dead_qe) = run_qemu(
+            tgt,
+            Some(&dead_path),
+            &obj,
+            "up-core",
+            &SubjectReachabilityPolicy::DEFAULT,
+        )
+        .unwrap();
+        assert!(!dead_q.passed);
+        assert_eq!(dead_qe[0].code, "SUBJECT_UNREACHABLE");
+
+        let (_, dead_se) = run_scan(&ScanArgs {
+            stack_budget: 4096,
+            subject_crate: Some("up-core".into()),
+            min_subject_symbols: None,
+            min_subject_insns: None,
+            required_symbol: vec![],
+            elfs: vec![dead_path],
+        })
+        .unwrap();
+        assert!(dead_se.iter().any(|f| f.code == "SUBJECT_UNREACHABLE"));
+
+        // Break-test 2: harness-owned dummy trait impls fail SUBJECT_UNREACHABLE.
+        let dummy_path = td.path().join("dummy_traits.elf");
+        std::fs::write(
+            &dummy_path,
+            build_thumb_elf_with_code(&real_code, &dummy_trait_syms, &real_ss),
+        )
+        .unwrap();
+        let (dum_q, dum_qe) = run_qemu(
+            tgt,
+            Some(&dummy_path),
+            &obj,
+            "up-core",
+            &SubjectReachabilityPolicy::DEFAULT,
+        )
+        .unwrap();
+        assert!(!dum_q.passed);
+        assert_eq!(dum_qe[0].code, "SUBJECT_UNREACHABLE");
+
+        let (_, dum_se) = run_scan(&ScanArgs {
+            stack_budget: 4096,
+            subject_crate: Some("up-core".into()),
+            min_subject_symbols: None,
+            min_subject_insns: None,
+            required_symbol: vec![],
+            elfs: vec![dummy_path],
+        })
+        .unwrap();
+        assert!(dum_se.iter().any(|f| f.code == "SUBJECT_UNREACHABLE"));
+
+        // Break-test 3: 2 trivial 2-instruction getters fail SUBJECT_TRIVIAL_CODE.
+        let triv_path = td.path().join("trivial_getters.elf");
+        std::fs::write(
+            &triv_path,
+            build_thumb_elf_with_code(&trivial_code, &trivial_syms, &trivial_ss),
+        )
+        .unwrap();
+        let (triv_q, triv_qe) = run_qemu(
+            tgt,
+            Some(&triv_path),
+            &obj,
+            "up-core",
+            &SubjectReachabilityPolicy::DEFAULT,
+        )
+        .unwrap();
+        assert!(!triv_q.passed);
+        assert_eq!(triv_qe[0].code, "SUBJECT_TRIVIAL_CODE");
+
+        let (_, triv_se) = run_scan(&ScanArgs {
+            stack_budget: 4096,
+            subject_crate: Some("up-core".into()),
+            min_subject_symbols: None,
+            min_subject_insns: None,
+            required_symbol: vec![],
+            elfs: vec![triv_path],
+        })
+        .unwrap();
+        assert!(triv_se.iter().any(|f| f.code == "SUBJECT_TRIVIAL_CODE"));
+
+        // Positive control: real 2-function non-trivial subject call PASSES scan with required symbols.
+        let real_path = td.path().join("real.elf");
+        std::fs::write(
+            &real_path,
+            build_thumb_elf_with_code(&real_code, &real_syms, &real_ss),
+        )
+        .unwrap();
+        let (ok_lines, ok_errs) = run_scan(&ScanArgs {
+            stack_budget: 4096,
+            subject_crate: Some("up-core".into()),
+            min_subject_symbols: None,
+            min_subject_insns: None,
+            required_symbol: vec!["hex::decode_byte".into(), "hex::encode_byte".into()],
+            elfs: vec![real_path.clone()],
+        })
+        .unwrap();
+        assert!(ok_errs.is_empty(), "unexpected errors: {ok_errs:?}");
+        assert!(ok_lines[0].passed);
+
+        // Break-test 4: missing required symbol fails SUBJECT_REQUIRED_SYMBOL_MISSING.
+        let (_, miss_errs) = run_scan(&ScanArgs {
+            stack_budget: 4096,
+            subject_crate: Some("up-core".into()),
+            min_subject_symbols: None,
+            min_subject_insns: None,
+            required_symbol: vec!["wire::encode_framed".into()],
+            elfs: vec![real_path],
+        })
+        .unwrap();
+        assert_eq!(miss_errs.len(), 1);
+        assert_eq!(miss_errs[0].code, "SUBJECT_REQUIRED_SYMBOL_MISSING");
     }
 
     #[test]

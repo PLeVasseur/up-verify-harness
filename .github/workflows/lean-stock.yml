@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO
+# QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
 name: Lean Stock CI
 
 on:
@@ -24,6 +26,14 @@ on:
         type: string
         required: false
         default: ""
+      contract-module:
+        type: string
+        required: false
+        default: ""
+      comparator-base-ref:
+        type: string
+        required: false
+        default: ""
       non-neutral:
         type: boolean
         required: false
@@ -32,6 +42,26 @@ on:
         type: boolean
         required: false
         default: true
+      paranoid-theorems:
+        type: string
+        required: false
+        default: ""
+      drt-target:
+        type: string
+        required: false
+        default: ""
+      drt-env-prefix:
+        type: string
+        required: false
+        default: ""
+      drt-manifest:
+        type: string
+        required: false
+        default: "verification/diagnostics/drt/Cargo.toml"
+      drt-toolchain:
+        type: string
+        required: false
+        default: "1.100.1"
       tools-repo:
         type: string
         required: false
@@ -48,11 +78,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # Pinned nanoda_bin 0.4.31 (PR #78 stack_size_bytes support; Lean 4.36.0 bundles
+  # nanoda_bin 0.4.17 which ignores stack_size_bytes and overflows module-wide replay).
+  NANODA_REPO: "ammkrn/nanoda_lib"
+  NANODA_REF: "8de7e0c4ed3052745a7f8725164efd9e76d84c56"
+  AENEAS_TAG: "nightly-2026.12.21-6aaefc2"
   LAKE_NO_CACHE: "1"
   LAKE_ARTIFACT_CACHE: "false"
   LAKE_RESTORE_ARTIFACTS: "false"
   ELAN_AUTO_INSTALL: "0"
   UV_USE_IO_URING: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: "never"
   UP_DISCLOSURES: >-
     PRODUCTION = NO-GO · SILICON_QUALIFICATION = NO-GO · ASIL-B = NO-GO ·
     QEMU_EMULATED_ONLY · PRODUCT_QUALIFICATION_PASS = false
@@ -61,27 +98,119 @@ jobs:
   lean:
     if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - name: Validate pinned tools-ref and mode
+      - name: Validate pinned inputs and resolve frozen comparator base
+        id: cfg
         shell: bash
         env:
           TOOLS_REF: "${{ inputs.tools-ref }}"
           MODE: "${{ inputs.mode }}"
+          PROJ_DIR: "${{ inputs.project-dir }}"
+          ROOT_MOD: "${{ inputs.root-module }}"
+          SPEC_DIR: "${{ inputs.spec-dir }}"
+          CONTRACT_MOD: "${{ inputs.contract-module }}"
+          INPUT_BASE_REF: "${{ inputs.comparator-base-ref }}"
+          EVENT_NAME: "${{ github.event_name }}"
+          PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}"
+          DRT_TARGET: "${{ inputs.drt-target }}"
+          DRT_ENV_PREFIX: "${{ inputs.drt-env-prefix }}"
+          DRT_MANIFEST: "${{ inputs.drt-manifest }}"
+          DRT_TOOLCHAIN: "${{ inputs.drt-toolchain }}"
         run: |
           set -euo pipefail
-          if ! [[ "$TOOLS_REF" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::tools-ref must be a pinned 40-hex commit SHA (never empty or mutable branch)"
+          zero_sha="0000000000000000000000000000000000000000"
+          if ! [[ "$TOOLS_REF" =~ ^[0-9a-f]{40}$ ]] || [ "$TOOLS_REF" = "$zero_sha" ]; then
+            echo "::error::tools-ref must be a pinned non-zero 40-hex commit SHA"
             exit 1
           fi
           if [ "$MODE" != "spec-audit" ] && [ "$MODE" != "proofs" ]; then
             echo "::error::Invalid mode: $MODE (expected spec-audit or proofs)"
             exit 1
           fi
+          if [ -z "$PROJ_DIR" ] || [[ "$PROJ_DIR" == /* ]] \
+              || [[ "$PROJ_DIR" == *".."* ]] \
+              || ! [[ "$PROJ_DIR" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::project-dir must be a safe repo-relative path: $PROJ_DIR"
+            exit 1
+          fi
+          if [ -n "$SPEC_DIR" ] && { [[ "$SPEC_DIR" == /* ]] \
+              || [[ "$SPEC_DIR" == *".."* ]] \
+              || ! [[ "$SPEC_DIR" =~ ^[A-Za-z0-9._/-]+$ ]]; }; then
+            echo "::error::spec-dir must be a safe repo-relative path: $SPEC_DIR"
+            exit 1
+          fi
+          if [ "$MODE" = "proofs" ] && [ -z "$ROOT_MOD" ]; then
+            echo "::error::root-module is required when mode=proofs (fail-closed)"
+            exit 1
+          fi
+          if [ -n "$DRT_TARGET" ]; then
+            if ! [[ "$DRT_TARGET" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid drt-target: $DRT_TARGET"
+              exit 1
+            fi
+            if ! [[ "$DRT_ENV_PREFIX" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+              echo "::error::drt-env-prefix must match ^[A-Z][A-Z0-9_]*$ when drt-target is set"
+              exit 1
+            fi
+            if [[ "$DRT_MANIFEST" == /* ]] || [[ "$DRT_MANIFEST" == *".."* ]]; then
+              echo "::error::drt-manifest must be a safe repo-relative path: $DRT_MANIFEST"
+              exit 1
+            fi
+            if ! [[ "$DRT_TOOLCHAIN" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid drt-toolchain: $DRT_TOOLCHAIN"
+              exit 1
+            fi
+          fi
+
+          base_ref=""
+          if [ -n "$INPUT_BASE_REF" ]; then
+            if ! [[ "$INPUT_BASE_REF" =~ ^[0-9a-f]{40}$ ]] || [ "$INPUT_BASE_REF" = "$zero_sha" ]; then
+              echo "::error::comparator-base-ref must be a pinned non-zero 40-hex commit SHA (got: $INPUT_BASE_REF)"
+              exit 1
+            fi
+            base_ref="$INPUT_BASE_REF"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$PR_BASE_SHA" = "$zero_sha" ]; then
+              echo "::error::pull_request event lacked a valid base commit SHA"
+              exit 1
+            fi
+            base_ref="$PR_BASE_SHA"
+          fi
+          if [ -n "$CONTRACT_MOD" ] && [ -z "$base_ref" ]; then
+            echo "::error::contract-module is set without a frozen base commit (pass pinned 40-hex comparator-base-ref on non-PR events)"
+            exit 1
+          fi
+
+          proj_norm="${PROJ_DIR#./}"
+          while [[ "$proj_norm" == */ ]]; do
+            proj_norm="${proj_norm%/}"
+          done
+          if [ "$proj_norm" = "." ]; then
+            proj_norm=""
+          fi
+          pfx=""
+          if [ -n "$proj_norm" ]; then
+            pfx="${proj_norm}/"
+          fi
+
+          {
+            printf 'base_ref=%s\n' "$base_ref"
+            printf 'proj_norm=%s\n' "$proj_norm"
+            printf 'sparse_paths<<EOF\n'
+            printf '/%scomparator.json\n' "$pfx"
+            printf '/%scontract/**\n' "$pfx"
+            printf '/%slakefile.toml\n' "$pfx"
+            printf '/%slake-manifest.json\n' "$pfx"
+            printf '/%slean-toolchain\n' "$pfx"
+            printf '/%sSPEC_PIN.json\n' "$pfx"
+            printf 'EOF\n'
+          } >>"$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: repo
+          fetch-depth: 1
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,38 +220,100 @@ jobs:
           path: tools
           persist-credentials: false
 
-      # Cache elan toolchains only; omit restore-keys on .lake/build so stale .olean files never leak.
+      - name: Checkout frozen base trust boundary for comparator air-gap
+        if: steps.cfg.outputs.base_ref != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: "${{ steps.cfg.outputs.base_ref }}"
+          path: base_repo
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: "${{ steps.cfg.outputs.sparse_paths }}"
+          persist-credentials: false
+
+      - name: Enable real bwrap AppArmor sandbox on Ubuntu 24.04 (fail-closed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          probe_bwrap() {
+            bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+              --unshare-all --die-with-parent --new-session -- true
+          }
+          if ! probe_bwrap 2>/dev/null; then
+            if command -v apparmor_parser >/dev/null 2>&1 && [ -d /etc/apparmor.d ]; then
+              sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            fi
+          fi
+          if ! probe_bwrap 2>/dev/null && command -v sysctl >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if ! probe_bwrap; then
+            echo "::error::bwrap sandbox probe failed; refusing unsandboxed Lake check"
+            exit 1
+          fi
+
+      # Cache elan, Aeneas backend, and fetched Lake packages only;
+      # omit .lake/build so stale .olean files never leak.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.elan
+          path: |
+            ~/.elan
+            aeneas
+            repo/${{ inputs.project-dir }}/.lake/packages
           key: >-
-            lean-stock-elan-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('repo/**/lean-toolchain', 'tools/UpLeanCheck/lean-toolchain') }}
+            lean-stock-${{ inputs.mode }}-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('repo/**/lean-toolchain', 'repo/**/lakefile.toml',
+            'repo/**/lake-manifest.json', 'repo/**/SPEC_PIN.json',
+            'tools/UpLeanCheck/lean-toolchain') }}
 
-      - name: Install elan and pinned Lean toolchains
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/nanoda-0.4.31
+          key: >-
+            nanoda-0.4.31-${{ runner.os }}-${{ runner.arch }}-${{ env.NANODA_REF }}
+
+      - name: Install elan, pinned Lean toolchains, and optional Aeneas backend
         shell: bash
         env:
           PROJ_DIR: "${{ inputs.project-dir }}"
+          MODE: "${{ inputs.mode }}"
         run: |
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
+          case "$(uname -m)" in
+            x86_64)
+              triple=x86_64-unknown-linux-gnu
+              aarch=x86_64
+              esha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+              asha=95f26748677273e24d451bc9e2e02367343121b0a6011b6f842f9f166b40ee97
+              ;;
+            aarch64 | arm64)
+              triple=aarch64-unknown-linux-gnu
+              aarch=aarch64
+              esha=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
+              asha=aef707d18c55927b5fc3f9bcf9b5f4d996827d8fbc97d18e3f446af4c4c7db77
+              ;;
+            *)
+              echo "::error::Unsupported arch: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
           if ! command -v elan >/dev/null 2>&1; then
-            case "$(uname -m)" in
-              x86_64)
-                triple=x86_64-unknown-linux-gnu
-                esha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
-                ;;
-              aarch64 | arm64)
-                triple=aarch64-unknown-linux-gnu
-                esha=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
-                ;;
-              *)
-                echo "::error::Unsupported arch: $(uname -m)"
-                exit 1
-                ;;
-            esac
-            tmp="$(mktemp -d)"
-            trap 'rm -rf -- "$tmp"' EXIT
             curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
               --connect-timeout 30 --max-time 300 --retry 2 \
               -fsSL -o "$tmp/elan.tgz" \
@@ -132,62 +323,246 @@ jobs:
             "$tmp/elan-init" -y --no-modify-path --default-toolchain none
           fi
           proj_tc="$(tr -d '[:space:]' <"repo/${PROJ_DIR}/lean-toolchain")"
-          tools_tc="$(tr -d '[:space:]' <"tools/UpLeanCheck/lean-toolchain")"
+          tools_tc="$(tr -d '[:space:]' <tools/UpLeanCheck/lean-toolchain)"
           elan toolchain install "$proj_tc"
           if [ "$tools_tc" != "$proj_tc" ]; then
             elan toolchain install "$tools_tc"
           fi
           elan default "$proj_tc"
           printf '%s\n' "$HOME/.elan/bin" >>"$GITHUB_PATH"
+          if [ "$MODE" = "proofs" ] && [ ! -f aeneas/backends/lean/lakefile.lean ]; then
+            mkdir -p aeneas
+            curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
+              --connect-timeout 30 --max-time 300 --retry 2 \
+              -fsSL -o "$tmp/aeneas.tgz" \
+              "https://github.com/AeneasVerif/aeneas/releases/download/${AENEAS_TAG}/aeneas-linux-${aarch}.tar.gz"
+            printf '%s  %s\n' "$asha" "$tmp/aeneas.tgz" | sha256sum -c --strict -
+            tar -xzf "$tmp/aeneas.tgz" -C aeneas --no-same-owner --no-same-permissions
+          fi
 
-      - name: Build with stock lake, run up-lean-check, Nanoda replay, and paranoid check
+      - name: Build pinned nanoda_bin 0.4.31 (not bundled 0.4.17)
+        shell: bash
+        run: |
+          set -euo pipefail
+          nanoda_dir="$HOME/.local/share/nanoda-0.4.31"
+          nanoda_bin="${nanoda_dir}/nanoda_bin"
+          if [ ! -x "$nanoda_bin" ]; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf -- "$tmp"' EXIT
+            git -C "$tmp" init -q
+            git -C "$tmp" fetch --depth 1 "https://github.com/${NANODA_REPO}.git" "$NANODA_REF"
+            git -C "$tmp" checkout --quiet --detach FETCH_HEAD
+            mkdir -p "$nanoda_dir"
+            cargo build --release --locked --bin nanoda_bin \
+              --manifest-path "$tmp/Cargo.toml"
+            install -m 0755 "$tmp/target/release/nanoda_bin" "$nanoda_bin"
+          fi
+          nanoda_help="$("$nanoda_bin" --help)"
+          grep -Fq "nanoda_bin 0.4.31" <<<"$nanoda_help"
+
+      - name: Build, UpLeanCheck, nanoda 0.4.31 replay, sandboxed paranoid & frozen-base comparator
         shell: bash
         env:
           PROJ_DIR: "${{ inputs.project-dir }}"
+          PROJ_NORM: "${{ steps.cfg.outputs.proj_norm }}"
+          BASE_REF: "${{ steps.cfg.outputs.base_ref }}"
           MODE: "${{ inputs.mode }}"
           ROOT_MOD: "${{ inputs.root-module }}"
           GEN_PREFIX: "${{ inputs.gen-prefix }}"
-          SPEC_DIR: "${{ inputs.spec-dir }}"
+          SPEC_DIR_IN: "${{ inputs.spec-dir }}"
+          CONTRACT_MOD: "${{ inputs.contract-module }}"
           NON_NEUTRAL: "${{ inputs.non-neutral }}"
           RUN_PARANOID: "${{ inputs.run-paranoid }}"
+          PARANOID_THEOREMS: "${{ inputs.paranoid-theorems }}"
         run: |
           set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+
+          clean_lake() {
+            env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+              -u LAKE_OVERRIDE_LEAN -u LEAN "$@"
+          }
+
+          proj_abs="$(cd "repo/${PROJ_DIR}" && pwd)"
+          tools_bin="$(pwd)/tools/UpLeanCheck/.lake/build/bin/up-lean-check"
+          base_proj=""
+          if [ -n "$BASE_REF" ]; then
+            if [ -n "$PROJ_NORM" ]; then
+              base_proj="$(pwd)/base_repo/${PROJ_NORM}"
+            else
+              base_proj="$(pwd)/base_repo"
+            fi
+          fi
+
+          # Fail closed before any build if a PR deleted or tampered with comparator trust boundary.
+          has_head_comp=0
+          has_base_comp=0
+          if [ -f "${proj_abs}/comparator.json" ]; then
+            has_head_comp=1
+          fi
+          if [ -n "$base_proj" ] && [ -f "${base_proj}/comparator.json" ]; then
+            has_base_comp=1
+          fi
+          if [ "$has_base_comp" -eq 1 ] && [ "$has_head_comp" -eq 0 ]; then
+            echo "::error::HEAD deleted comparator.json present in frozen base ${BASE_REF}"
+            exit 1
+          fi
+
+          run_comparator=0
+          if [ "$has_head_comp" -eq 1 ] || [ -n "$CONTRACT_MOD" ]; then
+            run_comparator=1
+            if [ -z "$BASE_REF" ] || [ ! -d base_repo/.git ]; then
+              echo "::error::comparator.json requires an independently checked-out frozen base commit (PR base SHA or pinned 40-hex comparator-base-ref); refusing HEAD-vs-HEAD self-comparison"
+              exit 1
+            fi
+            base_sha="$(git -C base_repo rev-parse HEAD)"
+            head_sha="$(git -C repo rev-parse HEAD)"
+            if [ "$base_sha" = "$head_sha" ]; then
+              echo "::error::comparator base commit (${base_sha}) equals HEAD; refusing HEAD-vs-HEAD self-comparison"
+              exit 1
+            fi
+            if [ ! -f "${base_proj}/comparator.json" ] \
+                || [ ! -d "${base_proj}/contract" ] \
+                || [ -z "$(find "${base_proj}/contract" -type f -name '*.lean' -print -quit)" ]; then
+              echo "::error::frozen base ${base_sha} lacks ${PROJ_DIR}/comparator.json or non-empty ${PROJ_DIR}/contract/; refusing silent self-comparison"
+              exit 1
+            fi
+            if [ ! -f "${base_proj}/lakefile.toml" ] || [ ! -f "${proj_abs}/lakefile.toml" ]; then
+              echo "::error::both frozen base and HEAD must contain lakefile.toml for comparator verification"
+              exit 1
+            fi
+            if ! cmp -s "${base_proj}/lakefile.toml" "${proj_abs}/lakefile.toml"; then
+              echo "::error::lakefile.toml differs from frozen base ${base_sha}; refusing unfrozen comparator build"
+              exit 1
+            fi
+            if [ ! -f "${base_proj}/lean-toolchain" ] \
+                || ! cmp -s "${base_proj}/lean-toolchain" "${proj_abs}/lean-toolchain"; then
+              echo "::error::lean-toolchain differs from frozen base ${base_sha}"
+              exit 1
+            fi
+            if [ -f "${base_proj}/SPEC_PIN.json" ] || [ -f "${proj_abs}/SPEC_PIN.json" ]; then
+              if [ ! -f "${base_proj}/SPEC_PIN.json" ] \
+                  || [ ! -f "${proj_abs}/SPEC_PIN.json" ] \
+                  || ! cmp -s "${base_proj}/SPEC_PIN.json" "${proj_abs}/SPEC_PIN.json"; then
+                echo "::error::SPEC_PIN.json differs from frozen base ${base_sha}; refusing unfrozen spec pin"
+                exit 1
+              fi
+            fi
+            if [ -f "${base_proj}/lake-manifest.json" ]; then
+              if [ ! -f "${proj_abs}/lake-manifest.json" ]; then
+                echo "::error::HEAD removed lake-manifest.json present in frozen base ${base_sha}"
+                exit 1
+              fi
+              if ! jq -e --slurpfile head_m "${proj_abs}/lake-manifest.json" '
+                def spec_pin:
+                  ((.packages // []) | map(select(.name == "up-spec-lean4")) | map({url, rev, subDir}));
+                (spec_pin) == ($head_m[0] | spec_pin)
+              ' "${base_proj}/lake-manifest.json" >/dev/null; then
+                echo "::error::lake-manifest.json up-spec-lean4 pin differs from frozen base ${base_sha}"
+                exit 1
+              fi
+            fi
+            if [ ! -d "${proj_abs}/contract" ] \
+                || ! diff -rq "${base_proj}/contract" "${proj_abs}/contract" >/dev/null; then
+              echo "::error::contract/ differs from frozen base ${base_sha}; refusing unfrozen challenge contract"
+              exit 1
+            fi
+            if ! jq -e \
+                --slurpfile head_cfg "${proj_abs}/comparator.json" \
+                --arg req_chal "$CONTRACT_MOD" \
+                --arg req_sol "$ROOT_MOD" '
+              def allowed_axioms: ["propext", "Classical.choice", "Quot.sound"];
+              def valid_cfg:
+                (.challenge_module | type == "string" and length > 0)
+                and (.solution_module | type == "string" and length > 0)
+                and (has("definition_names") and (.definition_names | type == "array") and (.definition_names | length == 0))
+                and (has("external_kernels") | not)
+                and (.theorem_names | type == "array" and length > 0 and all(type == "string" and length > 0))
+                and ((.theorem_names | unique | length) == (.theorem_names | length))
+                and (.permitted_axioms | type == "array" and length > 0 and all(. as $a | allowed_axioms | index($a) != null));
+              . as $base | $head_cfg[0] as $head |
+              ($base | valid_cfg)
+              and ($head | valid_cfg)
+              and ($base.challenge_module == $head.challenge_module)
+              and ($base.solution_module == $head.solution_module)
+              and (if $req_chal != "" then $base.challenge_module == $req_chal else true end)
+              and (if $req_sol != "" then $base.solution_module == $req_sol else true end)
+              and ((($base.theorem_names - $head.theorem_names) | length) == 0)
+            ' "${base_proj}/comparator.json" >/dev/null; then
+              echo "::error::comparator.json failed frozen-base invariants (requires empty definition_names, no dropped theorems, strict 3-axiom allowlist, and matching modules)"
+              exit 1
+            fi
+          fi
+
           (
-            cd "repo/${PROJ_DIR}"
-            lake --no-cache --wfail build
+            cd "$proj_abs"
+            if [ "$MODE" = "proofs" ] && [ -f lake-manifest.json ] \
+                && jq -e '(.packages // []) | any(.name == "mathlib")' lake-manifest.json >/dev/null; then
+              clean_lake env -u LAKE_NO_CACHE -u LAKE_ARTIFACT_CACHE -u LAKE_RESTORE_ARTIFACTS \
+                lake exe cache get
+            fi
+            clean_lake lake --no-cache --wfail build
           )
           (
             cd tools/UpLeanCheck
-            lake --no-cache --wfail build
+            clean_lake lake --no-cache --wfail build
           )
 
-          tmp="$(mktemp -d)"
-          trap 'rm -rf -- "$tmp"' EXIT
+          spec_dir=""
+          if [ -n "$SPEC_DIR_IN" ]; then
+            spec_dir="$(cd "repo/${SPEC_DIR_IN}" && pwd)"
+          elif [ "$MODE" = "proofs" ] && [ -d "${proj_abs}/.lake/packages/up-spec-lean4" ]; then
+            spec_dir="$(cd "${proj_abs}/.lake/packages/up-spec-lean4" && pwd)"
+          fi
+          if [ -n "$spec_dir" ] && [ -f "${proj_abs}/SPEC_PIN.json" ]; then
+            pinned_commit="$(jq -r '.commit' "${proj_abs}/SPEC_PIN.json")"
+            actual_commit="$(git -C "$spec_dir" rev-parse HEAD)"
+            if [ "$actual_commit" != "$pinned_commit" ]; then
+              echo "::error::up-spec-lean4 commit mismatch: expected $pinned_commit, got $actual_commit"
+              exit 1
+            fi
+          fi
+
           roots_file="$tmp/nanoda_roots.txt"
           json_out="$tmp/audit.json"
 
-          # Always pass --spec ahead of --project so local vendored UPProtocol cannot shadow pinned spec.
+          # Pass --spec ahead of --project so local files can never shadow pinned spec.
           args=("$MODE")
-          if [ -n "$SPEC_DIR" ]; then
-            args+=(--spec "repo/${SPEC_DIR}")
+          if [ -n "$spec_dir" ]; then
+            args+=(--spec "$spec_dir")
           fi
-          args+=(--project "repo/${PROJ_DIR}")
-          if [ -n "$ROOT_MOD" ]; then
-            args+=(--root "$ROOT_MOD")
+          args+=(--project "$proj_abs")
+          if [ "$NON_NEUTRAL" = "true" ]; then
+            args+=(--non-neutral)
           fi
           if [ -n "$GEN_PREFIX" ]; then
             args+=(--gen-prefix "$GEN_PREFIX")
           fi
-          if [ "$NON_NEUTRAL" = "true" ]; then
-            args+=(--non-neutral)
+          if [ -n "$ROOT_MOD" ]; then
+            args+=(--root "$ROOT_MOD")
           fi
           args+=(--export-roots "$roots_file" --json)
 
-          if ! tools/UpLeanCheck/.lake/build/bin/up-lean-check "${args[@]}" >"$json_out"; then
+          if ! (cd "$proj_abs" && clean_lake lake env "$tools_bin" "${args[@]}") >"$json_out"; then
             cat "$json_out" >&2
             exit 1
           fi
           cat "$json_out"
+
+          chal_exclude="$CONTRACT_MOD"
+          if [ "$run_comparator" -eq 1 ]; then
+            chal_exclude="$(jq -r '.challenge_module' "${base_proj}/comparator.json")"
+          fi
+
+          # Enforce zero errors and strict *Contract exclusion from roots and checked_modules.
+          jq -e --arg c "$chal_exclude" '
+            (.error_count == 0)
+            and ((.roots + .checked_modules) | all(endswith("Contract") | not))
+            and (if $c != "" then
+              ((.roots | index($c) == null) and (.checked_modules | index($c) == null))
+            else true end)
+          ' "$json_out" >/dev/null
 
           mapfile -t mod_roots < <(jq -r '.roots[]' "$json_out")
           mapfile -t decl_roots <"$roots_file"
@@ -196,24 +571,20 @@ jobs:
             exit 1
           fi
 
-          sysroot="$(cd "repo/${PROJ_DIR}" && lean --print-prefix)"
+          sysroot="$(cd "$proj_abs" && lean --print-prefix)"
           leanexport="${sysroot}/bin/leanexport"
-          nanoda_bin="${sysroot}/bin/nanoda_bin"
+          nanoda_bin="$HOME/.local/share/nanoda-0.4.31/nanoda_bin"
           if [ ! -x "$leanexport" ] || [ ! -x "$nanoda_bin" ]; then
-            echo "::error::Missing leanexport or nanoda_bin in ${sysroot}/bin"
+            echo "::error::Missing leanexport or pinned nanoda_bin 0.4.31"
             exit 1
           fi
 
-          proj_lean_path="$(cd "repo/${PROJ_DIR}" && lake env printenv LEAN_PATH)"
-          if [ -n "$SPEC_DIR" ]; then
-            spec_olean="$(cd "repo/${SPEC_DIR}" && pwd)/.lake/build/lib/lean"
-            export_lean_path="${spec_olean}:${proj_lean_path}"
+          proj_lean_path="$(cd "$proj_abs" && clean_lake lake env printenv LEAN_PATH)"
+          if [ -n "$spec_dir" ]; then
+            export_lean_path="${spec_dir}/.lake/build/lib/lean:${proj_lean_path}"
           else
             export_lean_path="${proj_lean_path}"
           fi
-
-          export_ndjson="$tmp/export.ndjson"
-          LEAN_PATH="$export_lean_path" "$leanexport" "${mod_roots[@]}" -- "${decl_roots[@]}" >"$export_ndjson"
 
           cat <<'EOF' >"$tmp/nanoda.json"
           {
@@ -222,23 +593,136 @@ jobs:
             "unpermitted_axiom_hard_error": true,
             "nat_extension": true,
             "string_extension": true,
-            "num_threads": 2,
+            "num_threads": 4,
             "stack_size_bytes": 134217728,
-            "print_success_message": false
+            "print_success_message": true
           }
           EOF
-          "$nanoda_bin" "$tmp/nanoda.json" <"$export_ndjson"
 
-          if [ "$RUN_PARANOID" = "true" ]; then
-            # GitHub ubuntu-24.04 AppArmor blocks unprivileged bwrap network loopback
-            # (`bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`). Run
-            # `--inadvisably-no-sandbox` inside the ephemeral GitHub runner VM only;
-            # local runs keep default bwrap sandboxing.
-            (
-              cd "repo/${PROJ_DIR}"
-              lake check --from-export="$export_ndjson" --paranoid --inadvisably-no-sandbox
-            )
+          # Module-wide nanoda_bin 0.4.31 replay with ARG_MAX batching.
+          batch=()
+          batch_bytes=0
+          max_bytes=1400000
+          run_nanoda_batch() {
+            LEAN_PATH="$export_lean_path" "$leanexport" "${mod_roots[@]}" -- "${batch[@]}" \
+              | "$nanoda_bin" "$tmp/nanoda.json"
+          }
+          for r in "${decl_roots[@]}"; do
+            r_bytes=$(( ${#r} + 9 ))
+            if [ "${#batch[@]}" -gt 0 ] && [ $(( batch_bytes + r_bytes )) -gt "$max_bytes" ]; then
+              run_nanoda_batch
+              batch=()
+              batch_bytes=0
+            fi
+            batch+=("$r")
+            batch_bytes=$(( batch_bytes + r_bytes ))
+          done
+          if [ "${#batch[@]}" -gt 0 ]; then
+            run_nanoda_batch
           fi
+
+          # Real bwrap-sandboxed 6-kernel lake check --paranoid (never unsandboxed).
+          if [ "$RUN_PARANOID" = "true" ] || [ "$run_comparator" -eq 1 ]; then
+            paranoid_export="$tmp/paranoid.ndjson"
+            if [ -n "$PARANOID_THEOREMS" ]; then
+              read -r -a scoped_thms <<<"$(tr '\n' ' ' <<<"$PARANOID_THEOREMS")"
+              LEAN_PATH="$export_lean_path" "$leanexport" "${mod_roots[@]}" -- "${scoped_thms[@]}" \
+                >"$paranoid_export"
+            else
+              LEAN_PATH="$export_lean_path" "$leanexport" "${mod_roots[@]}" -- "${decl_roots[@]}" \
+                >"$paranoid_export"
+            fi
+            (
+              cd "$proj_abs"
+              clean_lake lake check --from-export="$paranoid_export" --paranoid
+            )
+            rm -f "$paranoid_export"
+          fi
+
+          # Fail-closed frozen-base lake comparator --paranoid (real bwrap sandbox).
+          if [ "$run_comparator" -eq 1 ]; then
+            frozen_cfg="$tmp/comparator-frozen.json"
+            cp "${base_proj}/comparator.json" "$frozen_cfg"
+
+            cfg_chal="$(jq -r '.challenge_module' "$frozen_cfg")"
+            cfg_sol="$(jq -r '.solution_module' "$frozen_cfg")"
+
+            comparator_builtins=(
+              Quot Quot.mk Quot.lift Quot.ind
+              Nat.add Nat.sub Nat.mul Nat.pow Nat.gcd Nat.div Nat.mod Nat.beq Nat.ble
+              Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight
+              String.ofList Char.ofNat List eagerReduce Nat String String.mk Char
+              optParam autoParam semiOutParam outParam
+            )
+            mapfile -t comp_thms < <(jq -r '.theorem_names[]' "$frozen_cfg")
+            mapfile -t comp_axioms < <(jq -r '.permitted_axioms[]' "$frozen_cfg")
+
+            # Export solution from HEAD before overlaying frozen base contract/ and lakefile.toml.
+            LEAN_PATH="$export_lean_path" "$leanexport" "$cfg_sol" -- \
+              "${comparator_builtins[@]}" "${comp_axioms[@]}" "${comp_thms[@]}" \
+              >"$tmp/comparator-solution.ndjson"
+
+            rm -rf -- "${proj_abs}/contract"
+            cp -a "${base_proj}/contract" "${proj_abs}/contract"
+            cp "${base_proj}/lakefile.toml" "${proj_abs}/lakefile.toml"
+            if [ -f "${base_proj}/SPEC_PIN.json" ]; then
+              cp "${base_proj}/SPEC_PIN.json" "${proj_abs}/SPEC_PIN.json"
+            fi
+            rm -rf -- "${proj_abs}/.lake/build/lib/lean/${cfg_chal}"*
+            (
+              cd "$proj_abs"
+              clean_lake lake --no-cache --wfail build "$cfg_chal"
+            )
+
+            LEAN_PATH="$export_lean_path" "$leanexport" "$cfg_chal" -- \
+              "${comparator_builtins[@]}" "${comp_axioms[@]}" "${comp_thms[@]}" \
+              >"$tmp/comparator-challenge.ndjson"
+            (
+              cd "$proj_abs"
+              clean_lake lake comparator --config "$frozen_cfg" \
+                --challenge-from-export "$tmp/comparator-challenge.ndjson" \
+                --solution-from-export "$tmp/comparator-solution.ndjson" \
+                --paranoid
+            )
+            rm -f "$tmp/comparator-challenge.ndjson" "$tmp/comparator-solution.ndjson"
+          fi
+
+      - name: Build Lean DRT oracle and run fail-closed Rust-vs-Lean DRT cross-check
+        if: inputs.drt-target != ''
+        shell: bash
+        env:
+          PROJ_DIR: "${{ inputs.project-dir }}"
+          DRT_TARGET: "${{ inputs.drt-target }}"
+          DRT_ENV_PREFIX: "${{ inputs.drt-env-prefix }}"
+          DRT_MANIFEST: "${{ inputs.drt-manifest }}"
+          DRT_TOOLCHAIN: "${{ inputs.drt-toolchain }}"
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$DRT_TOOLCHAIN" --profile minimal \
+            --component rustfmt --component clippy
+
+          proj_abs="$(cd "repo/${PROJ_DIR}" && pwd)"
+          (
+            cd "$proj_abs"
+            env -u MIMALLOC_PURGE_DELAY -u LEAN_CC -u LEAN_AR -u LEAN_SYSROOT \
+              -u LAKE_OVERRIDE_LEAN -u LEAN \
+              lake --no-cache --wfail build "$DRT_TARGET"
+          )
+
+          drt_bin="${proj_abs}/.lake/build/bin/${DRT_TARGET}"
+          if [ ! -x "$drt_bin" ]; then
+            echo "::error::DRT oracle binary missing or not executable: $drt_bin"
+            exit 1
+          fi
+
+          manifest_path="repo/${DRT_MANIFEST}"
+          cargo "+${DRT_TOOLCHAIN}" fmt --manifest-path "$manifest_path" --check
+          cargo "+${DRT_TOOLCHAIN}" clippy --manifest-path "$manifest_path" \
+            --locked --all-targets -- \
+            -D dead_code -D unreachable_pub -D clippy::ignore_without_reason -D warnings
+          env "${DRT_ENV_PREFIX}_DRT_BIN=${drt_bin}" "${DRT_ENV_PREFIX}_DRT_REQUIRE=1" \
+            cargo "+${DRT_TOOLCHAIN}" test --manifest-path "$manifest_path" --locked -- --nocapture
+          cargo "+${DRT_TOOLCHAIN}" run --manifest-path "$manifest_path" --locked -- --oracle "$drt_bin"
 
       - name: Record mandatory disclosures
         if: always()

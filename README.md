@@ -19,11 +19,12 @@ This repository retains only the two domain-specific verification tools without 
 cargo +1.88.0 test --manifest-path up-elf-check/Cargo.toml --locked
 cargo +1.88.0 build --release --manifest-path up-elf-check/Cargo.toml --locked
 
-# Build and audit a bare-metal crate (+ optional QEMU smoke)
-up-elf-check audit --crate-dir path/to/crate --probe path/to/probe.rs [--smoke path/to/smoke.rs --qemu]
+# Build and audit a bare-metal crate (+ optional QEMU smoke; enforces `_start` call-graph reachability, non-trivial subject code, and optional `--required-symbol` on both `audit.elf` and `smoke.elf`)
+up-elf-check audit --crate-dir path/to/crate --probe path/to/probe.rs [--smoke path/to/smoke.rs --qemu] \
+  [--min-subject-symbols 2] [--min-subject-insns 16] [--required-symbol mod::entry]
 
-# Offline static ELF + call-graph stack audit
-up-elf-check scan --stack-budget 4096 path/to/audit.elf
+# Offline static ELF + call-graph stack audit (+ optional subject reachability verification)
+up-elf-check scan --stack-budget 4096 [--subject-crate my-core --required-symbol mod::entry] path/to/audit.elf
 ```
 
 ### `UpLeanCheck`

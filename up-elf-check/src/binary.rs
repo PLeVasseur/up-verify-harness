@@ -13,6 +13,7 @@ use object::{Endianness, Object, ObjectSection};
 use regex::Regex;
 use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 
+use crate::stack::CallGraphReachability;
 use crate::targets::{DEFAULT_RAM_LEN, DEFAULT_ROM_LEN, TargetSpec, infer_target_for_elf};
 use crate::{CliError, Failure};
 
@@ -111,11 +112,109 @@ fn check_forbidden_symbol(raw: &str, dem: &str) -> Option<&'static str> {
     None
 }
 
-/// True when `demangled` names a symbol owned by `crate_ident` (`<crate>::...`,
-/// `<<crate>::...`, or `<... as <crate>::...`), excluding spoofed inner modules such
-/// as `up_elf_harness::probe::<crate>::...`.
+/// Default minimum number of distinct call-graph-reachable subject-crate `.text*`
+/// functions required in `audit.elf` and `smoke.elf`.
+pub const DEFAULT_MIN_SUBJECT_SYMBOLS: usize = 2;
+
+/// Default minimum total non-nop decoded instructions across call-graph-reachable
+/// subject-crate `.text*` functions (rejects trivial getters even with frame-pointer prologues).
+pub const DEFAULT_MIN_SUBJECT_INSNS: usize = 16;
+
+/// Minimum non-nop decoded instructions required in at least one call-graph-reachable
+/// subject-crate function when `min_insns >= DEFAULT_MIN_NONTRIVIAL_FN_INSNS`
+/// (rejects stacking many trivial 2–5-instruction getters).
+pub const DEFAULT_MIN_NONTRIVIAL_FN_INSNS: usize = 8;
+
+const HARNESS_CRATE_IDENTS: [&str; 3] = ["up_elf_harness", "audit", "smoke"];
+
+/// Policy enforcing that an audited ELF (`audit.elf`, `smoke.elf`, or `scan.elf`)
+/// reaches genuine, non-trivial subject-crate `.text*` functions from `_start` rather
+/// than an empty stub, dead unreferenced symbol, harness dummy trait impl, or trivial getters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectReachabilityPolicy<'a> {
+    pub min_symbols: usize,
+    pub min_insns: usize,
+    pub required_symbols: &'a [String],
+}
+
+impl SubjectReachabilityPolicy<'static> {
+    pub const DEFAULT: Self = Self {
+        min_symbols: DEFAULT_MIN_SUBJECT_SYMBOLS,
+        min_insns: DEFAULT_MIN_SUBJECT_INSNS,
+        required_symbols: &[],
+    };
+}
+
+fn split_angle_impl_header(demangled: &str) -> Option<(&str, Option<&str>)> {
+    let bytes = demangled.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut as_pos: Option<usize> = None;
+    let mut end_pos: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'-' if bytes.get(i + 1) == Some(&b'>') => {
+                i += 2;
+                continue;
+            }
+            b'<' => depth += 1,
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end_pos = Some(i);
+                    break;
+                }
+            }
+            b' ' if depth == 1 && as_pos.is_none() && demangled[i..].starts_with(" as ") => {
+                as_pos = Some(i);
+                i += 4;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let end = end_pos?;
+    if !demangled[end + 1..].starts_with("::") {
+        return None;
+    }
+    let inner = &demangled[1..end];
+    match as_pos {
+        Some(pos) => Some((&demangled[1..pos], Some(&demangled[pos + 4..end]))),
+        None => Some((inner, None)),
+    }
+}
+
+fn contains_crate_path(text: &str, ident: &str) -> bool {
+    let needle = format!("{ident}::");
+    let mut start = 0usize;
+    while let Some(rel) = text[start..].find(&needle) {
+        let abs = start + rel;
+        let boundary = abs == 0
+            || (!text.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && text.as_bytes()[abs - 1] != b'_');
+        if boundary {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+/// True when `demangled` names a symbol genuinely owned by `crate_ident`:
+/// - `<crate_ident>::...` (free function, inherent method, or monomorphized subject fn)
+/// - `<<crate_ident>::...>::...` (inherent impl on a subject type)
+/// - `<<crate_ident>::... as <Trait>>::...` where `<Trait>` does not reference
+///   harness bin/package paths (`audit::`, `smoke::`, `up_elf_harness::`).
+///
+/// Explicitly rejects spoofed inner modules (`audit::probe::<crate_ident>::...`),
+/// harness-owned dummy trait impls of subject traits (`<... as <crate_ident>::Trait>::...`),
+/// and harness-defined traits implemented for subject types.
 pub fn is_subject_crate_symbol(demangled: &str, crate_ident: &str) -> bool {
-    if crate_ident.is_empty() {
+    if crate_ident.is_empty() || crate_ident == "up_elf_harness" {
         return false;
     }
     if let Some(rest) = demangled.strip_prefix(crate_ident)
@@ -123,37 +222,155 @@ pub fn is_subject_crate_symbol(demangled: &str, crate_ident: &str) -> bool {
     {
         return true;
     }
-    if let Some(after_lt) = demangled.strip_prefix('<')
-        && let Some(rest) = after_lt.strip_prefix(crate_ident)
-        && rest.starts_with("::")
-    {
+    if let Some((self_ty, trait_ty)) = split_angle_impl_header(demangled) {
+        let self_owned = self_ty
+            .strip_prefix(crate_ident)
+            .is_some_and(|rest| rest.starts_with("::"));
+        if !self_owned {
+            return false;
+        }
+        if let Some(tr) = trait_ty
+            && HARNESS_CRATE_IDENTS
+                .iter()
+                .filter(|&&h| h != crate_ident)
+                .any(|&h| contains_crate_path(tr, h))
+        {
+            return false;
+        }
         return true;
     }
-    let trait_pat = format!(" as {crate_ident}::");
-    demangled.contains(&trait_pat)
+    false
 }
 
-/// Fail closed if an audited ELF does not link at least one reachable `.text*` function
-/// belonging to `package_name` (rejects empty `up_audit_entry() {}` and unlinked subjects).
+/// True when a subject-crate `.text*` symbol `demangled` satisfies `required`
+/// (exact path, shorthand relative to `crate_ident`, or generic monomorphization).
+pub fn matches_required_symbol(demangled: &str, crate_ident: &str, required: &str) -> bool {
+    let req = required.trim();
+    if req.is_empty() || !is_subject_crate_symbol(demangled, crate_ident) {
+        return false;
+    }
+    if req.starts_with('<') {
+        return demangled == req
+            || demangled.starts_with(&format!("{req}::<"))
+            || demangled.starts_with(&format!("{req}<"));
+    }
+    let owned_prefix = format!("{crate_ident}::");
+    let full = if req.starts_with(&owned_prefix) {
+        req.to_string()
+    } else {
+        format!("{owned_prefix}{req}")
+    };
+    demangled == full
+        || demangled.starts_with(&format!("{full}::<"))
+        || demangled.starts_with(&format!("{full}<"))
+}
+
+/// Fail closed if an audited ELF (`audit.elf`, `smoke.elf`, or `scan.elf`) fails any
+/// subject reachability invariant:
+/// 1. Zero call-graph-reachable subject `.text*` functions from `_start` (`SUBJECT_UNREACHABLE`)
+/// 2. Fewer than `policy.min_symbols` distinct reachable functions, deduplicated by both
+///    demangled name and address (`SUBJECT_UNDERCOVERED`)
+/// 3. Trivial reachable subject code below `policy.min_insns` total non-nop instructions or
+///    lacking any single function with at least `min(min_insns, 4)` non-nop instructions
+///    (`SUBJECT_TRIVIAL_CODE`)
+/// 4. Any symbol in `policy.required_symbols` missing from the reachable set
+///    (`SUBJECT_REQUIRED_SYMBOL_MISSING`)
 pub fn check_subject_reachability(
     audit: &BinaryAudit,
+    reach: &CallGraphReachability,
     package_name: &str,
     loc: &str,
-) -> Option<Failure> {
+    artifact: &str,
+    policy: &SubjectReachabilityPolicy<'_>,
+) -> Vec<Failure> {
     let crate_ident = package_name.replace('-', "_");
-    let reached = audit.functions.iter().any(|f| {
-        (f.section == ".text" || f.section.starts_with(".text."))
-            && is_subject_crate_symbol(&f.demangled, &crate_ident)
-    });
-    if reached {
-        None
-    } else {
-        let msg = format!(
-            "audit.elf links 0 reachable `{crate_ident}::*` functions in .text \
-             (empty `up_audit_entry()` or unlinked subject crate `{package_name}`)"
-        );
-        Some(Failure::new("SUBJECT_UNREACHABLE", msg).at(loc))
+    let mut distinct_names: BTreeSet<&str> = BTreeSet::new();
+    let mut distinct_addrs: BTreeSet<u64> = BTreeSet::new();
+    let mut unreached_names: BTreeSet<&str> = BTreeSet::new();
+    let mut total_insns: usize = 0;
+    let mut max_fn_insns: usize = 0;
+
+    for f in &audit.functions {
+        if !(f.section == ".text" || f.section.starts_with(".text."))
+            || !is_subject_crate_symbol(&f.demangled, &crate_ident)
+        {
+            continue;
+        }
+        if !reach.reachable_addrs.contains(&f.addr) {
+            unreached_names.insert(f.demangled.as_str());
+            continue;
+        }
+        distinct_names.insert(f.demangled.as_str());
+        if distinct_addrs.insert(f.addr) {
+            let insns = reach.func_insn_counts.get(&f.addr).copied().unwrap_or(0);
+            total_insns = total_insns.saturating_add(insns);
+            max_fn_insns = max_fn_insns.max(insns);
+        }
     }
+
+    let reached = distinct_names.len().min(distinct_addrs.len());
+    let min_required = policy.min_symbols.max(1);
+    let min_insns = policy.min_insns.max(1);
+    let min_fn_insns = min_insns.min(DEFAULT_MIN_NONTRIVIAL_FN_INSNS);
+    let mut failures = Vec::new();
+
+    if reached == 0 {
+        let msg = if unreached_names.is_empty() {
+            format!(
+                "{artifact} reaches 0 `{crate_ident}::*` functions in .text from entry `_start` \
+                 (empty entry, harness-only dummy impl, or unlinked subject crate `{package_name}`)"
+            )
+        } else {
+            let preview: Vec<&str> = unreached_names.iter().copied().take(6).collect();
+            format!(
+                "{artifact} reaches 0 `{crate_ident}::*` functions in .text from entry `_start` \
+                 ({} unreferenced dead symbol(s) present: {})",
+                unreached_names.len(),
+                preview.join(", ")
+            )
+        };
+        failures.push(Failure::new("SUBJECT_UNREACHABLE", msg).at(loc));
+    } else {
+        if reached < min_required {
+            let preview: Vec<&str> = distinct_names.iter().copied().take(6).collect();
+            let msg = format!(
+                "{artifact} reaches only {reached} distinct `{crate_ident}::*` function(s) \
+                 from entry `_start` (minimum required: {min_required}; found: {})",
+                preview.join(", ")
+            );
+            failures.push(Failure::new("SUBJECT_UNDERCOVERED", msg).at(loc));
+        }
+        if total_insns < min_insns || max_fn_insns < min_fn_insns {
+            let preview: Vec<&str> = distinct_names.iter().copied().take(6).collect();
+            let msg = format!(
+                "{artifact} reaches only trivial `{crate_ident}` code from `_start` \
+                 (total={total_insns} insns < {min_insns} or max_fn={max_fn_insns} insns < {min_fn_insns}; \
+                 found: {})",
+                preview.join(", ")
+            );
+            failures.push(Failure::new("SUBJECT_TRIVIAL_CODE", msg).at(loc));
+        }
+    }
+
+    let missing: Vec<&str> = policy
+        .required_symbols
+        .iter()
+        .map(String::as_str)
+        .filter(|req| {
+            !distinct_names
+                .iter()
+                .any(|sym| matches_required_symbol(sym, &crate_ident, req))
+        })
+        .collect();
+    if !missing.is_empty() {
+        let msg = format!(
+            "{artifact} is missing {} required reachable `{crate_ident}` symbol(s) from `_start`: {}",
+            missing.len(),
+            missing.join(", ")
+        );
+        failures.push(Failure::new("SUBJECT_REQUIRED_SYMBOL_MISSING", msg).at(loc));
+    }
+    failures
 }
 
 pub fn decode_uleb128(data: &[u8], pos: &mut usize) -> Result<u64, String> {
@@ -882,8 +1099,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn subject_reachability_rejects_empty_entry_and_spoofed_modules() {
+    fn subject_reachability_enforces_call_graph_ownership_nontriviality_and_required_syms() {
         let tgt = find_target("thumbv7em-none-eabihf").unwrap();
+        let make_reach = |root: u64, pairs: &[(u64, usize)]| CallGraphReachability {
+            root_addr: Some(root),
+            reachable_addrs: std::iter::once(root)
+                .chain(pairs.iter().map(|&(a, _)| a))
+                .collect(),
+            func_insn_counts: std::iter::once((root, 4))
+                .chain(pairs.iter().copied())
+                .collect(),
+        };
+
+        // 1. Empty entry fails SUBJECT_UNREACHABLE.
         let empty = build_elf32(&Elf32Opts {
             entry: 0x100,
             text_vaddr: 0x100,
@@ -896,13 +1124,22 @@ pub(crate) mod tests {
             ss: &[],
         });
         let a_empty = audit_elf_bytes(&empty, Some(tgt), false, "empty.elf").unwrap();
-        let err = check_subject_reachability(&a_empty, "up-core", "empty.elf").unwrap();
-        assert_eq!(err.code, "SUBJECT_UNREACHABLE");
+        let errs_empty = check_subject_reachability(
+            &a_empty,
+            &make_reach(0x100, &[]),
+            "up-core",
+            "empty.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(errs_empty.len(), 1);
+        assert_eq!(errs_empty[0].code, "SUBJECT_UNREACHABLE");
 
+        // 2. Spoofed harness module + harness dummy trait impls fail SUBJECT_UNREACHABLE.
         let spoofed = build_elf32(&Elf32Opts {
             entry: 0x100,
             text_vaddr: 0x100,
-            text_size: 8,
+            text_size: 16,
             wx: false,
             interp: false,
             dynamic: false,
@@ -916,21 +1153,40 @@ pub(crate) mod tests {
                     elf::STT_FUNC,
                     false,
                 ),
+                (
+                    "_ZN76_$LT$up_elf_harness..probe..Dummy$u20$as$u20$up_core..UTransportCore$GT$4send17h0123456789abcdefE",
+                    0x109,
+                    4,
+                    elf::STT_FUNC,
+                    false,
+                ),
+                (
+                    "_ZN76_$LT$up_core..status..UCode$u20$as$u20$up_elf_harness..probe..DummyTrait$GT$4fake17h0123456789abcdefE",
+                    0x10d,
+                    4,
+                    elf::STT_FUNC,
+                    false,
+                ),
             ],
             ss: &[],
         });
         let a_spoof = audit_elf_bytes(&spoofed, Some(tgt), false, "spoof.elf").unwrap();
-        assert_eq!(
-            check_subject_reachability(&a_spoof, "up-core", "spoof.elf")
-                .unwrap()
-                .code,
-            "SUBJECT_UNREACHABLE"
+        let errs_spoof = check_subject_reachability(
+            &a_spoof,
+            &make_reach(0x100, &[(0x104, 10), (0x108, 10), (0x10c, 10)]),
+            "up-core",
+            "spoof.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
         );
+        assert_eq!(errs_spoof.len(), 1);
+        assert_eq!(errs_spoof[0].code, "SUBJECT_UNREACHABLE");
 
-        let linked = build_elf32(&Elf32Opts {
+        // 3. Dead unreferenced subject symbols in .text (not reachable from _start) fail.
+        let two_real = build_elf32(&Elf32Opts {
             entry: 0x100,
             text_vaddr: 0x100,
-            text_size: 8,
+            text_size: 16,
             wx: false,
             interp: false,
             dynamic: false,
@@ -940,6 +1196,87 @@ pub(crate) mod tests {
                 (
                     "_ZN7up_core3hex11decode_byte17h0123456789abcdefE",
                     0x105,
+                    16,
+                    elf::STT_FUNC,
+                    false,
+                ),
+                (
+                    "_ZN7up_core3hex11encode_byte17h0123456789abcdefE",
+                    0x115,
+                    16,
+                    elf::STT_FUNC,
+                    false,
+                ),
+            ],
+            ss: &[],
+        });
+        let a_two = audit_elf_bytes(&two_real, Some(tgt), false, "dead.elf").unwrap();
+        let errs_dead = check_subject_reachability(
+            &a_two,
+            &make_reach(0x100, &[]),
+            "up-core",
+            "dead.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(errs_dead.len(), 1);
+        assert_eq!(errs_dead[0].code, "SUBJECT_UNREACHABLE");
+        assert!(errs_dead[0].message.contains("unreferenced dead symbol"));
+
+        // 4. Two trivial frame-pointer getters (4+4=8 insns) fail SUBJECT_TRIVIAL_CODE.
+        let errs_triv = check_subject_reachability(
+            &a_two,
+            &make_reach(0x100, &[(0x104, 4), (0x114, 4)]),
+            "up-core",
+            "trivial.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(errs_triv.len(), 1);
+        assert_eq!(errs_triv[0].code, "SUBJECT_TRIVIAL_CODE");
+
+        // 5. Stacking 5 trivial 4-instruction getters (total=20 >= 16, max_fn=4 < 8) STILL fails.
+        let five_getters = build_elf32(&Elf32Opts {
+            entry: 0x100,
+            text_vaddr: 0x100,
+            text_size: 32,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[
+                ("_start", 0x101, 4, elf::STT_FUNC, false),
+                (
+                    "_ZN7up_core2g117h0123456789abcdefE",
+                    0x105,
+                    4,
+                    elf::STT_FUNC,
+                    false,
+                ),
+                (
+                    "_ZN7up_core2g217h0123456789abcdefE",
+                    0x109,
+                    4,
+                    elf::STT_FUNC,
+                    false,
+                ),
+                (
+                    "_ZN7up_core2g317h0123456789abcdefE",
+                    0x10d,
+                    4,
+                    elf::STT_FUNC,
+                    false,
+                ),
+                (
+                    "_ZN7up_core2g417h0123456789abcdefE",
+                    0x111,
+                    4,
+                    elf::STT_FUNC,
+                    false,
+                ),
+                (
+                    "_ZN7up_core2g517h0123456789abcdefE",
+                    0x115,
                     4,
                     elf::STT_FUNC,
                     false,
@@ -947,14 +1284,150 @@ pub(crate) mod tests {
             ],
             ss: &[],
         });
-        let a_linked = audit_elf_bytes(&linked, Some(tgt), false, "linked.elf").unwrap();
-        assert!(check_subject_reachability(&a_linked, "up-core", "linked.elf").is_none());
+        let a_five = audit_elf_bytes(&five_getters, Some(tgt), false, "five.elf").unwrap();
+        let errs_five = check_subject_reachability(
+            &a_five,
+            &make_reach(
+                0x100,
+                &[(0x104, 4), (0x108, 4), (0x10c, 4), (0x110, 4), (0x114, 4)],
+            ),
+            "up-core",
+            "five.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(errs_five.len(), 1);
+        assert_eq!(errs_five[0].code, "SUBJECT_TRIVIAL_CODE");
+
+        // 6. Symbol alias inflation (2 distinct names at the SAME address) fails SUBJECT_UNDERCOVERED.
+        let aliased = build_elf32(&Elf32Opts {
+            entry: 0x100,
+            text_vaddr: 0x100,
+            text_size: 16,
+            wx: false,
+            interp: false,
+            dynamic: false,
+            data: &[],
+            syms: &[
+                ("_start", 0x101, 4, elf::STT_FUNC, false),
+                (
+                    "_ZN7up_core3hex11decode_byte17h0123456789abcdefE",
+                    0x105,
+                    16,
+                    elf::STT_FUNC,
+                    false,
+                ),
+                (
+                    "_ZN7up_core3hex11encode_byte17h0123456789abcdefE",
+                    0x105,
+                    16,
+                    elf::STT_FUNC,
+                    false,
+                ),
+            ],
+            ss: &[],
+        });
+        let a_alias = audit_elf_bytes(&aliased, Some(tgt), false, "alias.elf").unwrap();
+        let errs_alias = check_subject_reachability(
+            &a_alias,
+            &make_reach(0x100, &[(0x104, 20)]),
+            "up-core",
+            "alias.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(errs_alias.len(), 1);
+        assert_eq!(errs_alias[0].code, "SUBJECT_UNDERCOVERED");
+
+        // 7. Two distinct reachable non-trivial subject functions PASS default + matching required.
+        let good_reach = make_reach(0x100, &[(0x104, 10), (0x114, 8)]);
+        assert!(
+            check_subject_reachability(
+                &a_two,
+                &good_reach,
+                "up-core",
+                "good.elf",
+                "audit.elf",
+                &SubjectReachabilityPolicy::DEFAULT,
+            )
+            .is_empty()
+        );
+        let req_ok = [
+            "hex::decode_byte".to_string(),
+            "up_core::hex::encode_byte".to_string(),
+        ];
+        let pol_ok = SubjectReachabilityPolicy {
+            min_symbols: 2,
+            min_insns: 16,
+            required_symbols: &req_ok,
+        };
+        assert!(
+            check_subject_reachability(
+                &a_two,
+                &good_reach,
+                "up-core",
+                "good.elf",
+                "audit.elf",
+                &pol_ok
+            )
+            .is_empty()
+        );
+        let req_miss = ["wire::encode_framed".to_string()];
+        let pol_miss = SubjectReachabilityPolicy {
+            min_symbols: 2,
+            min_insns: 16,
+            required_symbols: &req_miss,
+        };
+        let errs_miss = check_subject_reachability(
+            &a_two,
+            &good_reach,
+            "up-core",
+            "good.elf",
+            "audit.elf",
+            &pol_miss,
+        );
+        assert_eq!(errs_miss.len(), 1);
+        assert_eq!(errs_miss[0].code, "SUBJECT_REQUIRED_SYMBOL_MISSING");
+
+        // 8. Symbol ownership unit checks (positive + all red-team bypasses).
         assert!(is_subject_crate_symbol(
             "<up_core::UUri as core::cmp::PartialEq>::eq",
             "up_core"
         ));
         assert!(is_subject_crate_symbol(
+            "<up_core::Foo<fn(u8) -> u8> as core::clone::Clone>::clone",
+            "up_core"
+        ));
+        assert!(is_subject_crate_symbol(
+            "up_core::wire::encode_framed::<up_elf_harness::probe::MyCodec>",
+            "up_core"
+        ));
+        assert!(!is_subject_crate_symbol(
             "<local::Wrap as up_core::UTransportCore>::send",
+            "up_core"
+        ));
+        assert!(!is_subject_crate_symbol(
+            "<up_elf_harness::probe::Dummy as up_core::UTransportCore>::send",
+            "up_core"
+        ));
+        assert!(!is_subject_crate_symbol(
+            "<up_core::UCode as up_elf_harness::probe::DummyTrait>::fake",
+            "up_core"
+        ));
+        assert!(!is_subject_crate_symbol(
+            "<up_core::UCode as audit::probe::HarnessLocalTrait>::spoof",
+            "up_core"
+        ));
+        assert!(!is_subject_crate_symbol(
+            "<up_core::UCode as smoke::smoke::HarnessLocalTrait>::spoof",
+            "up_core"
+        ));
+        assert!(!is_subject_crate_symbol(
+            "<up_core::UCode as core::ops::Add<audit::probe::Dummy>>::add",
+            "up_core"
+        ));
+        assert!(!is_subject_crate_symbol(
+            "<up_core::UCode as core::ops::Add<up_elf_harness::probe::Dummy>>::add",
             "up_core"
         ));
         assert!(!is_subject_crate_symbol(

@@ -873,6 +873,89 @@ else
   printf 'FAIL [poison_spec_rejected]: unexpected error:\n%s\n' "$out" >&2
 fi
 
+# Verify that adding an out-of-defaultTargets `[[lean_exe]] up-spec-oracle` outside
+# `UPProtocol.*` passes `up-lean-check spec-audit --project` untouched, while importing
+# that oracle back into `UPProtocol.Spec.*` is still rejected fail-closed.
+ORACLE_PROJ="$WORK/oracle-proj"
+mkdir -p "$ORACLE_PROJ/UPProtocol/Spec/Basics"
+cp "$ULC_DIR/lean-toolchain" "$ORACLE_PROJ/lean-toolchain"
+cat <<'EOF' >"$ORACLE_PROJ/lakefile.toml"
+name = "oracle-proj"
+version = "0.1.0"
+defaultTargets = ["UPProtocol"]
+[[lean_lib]]
+name = "UPProtocol"
+roots = ["UPProtocol.Spec.Basics.Core"]
+[[lean_exe]]
+name = "up-spec-oracle"
+root = "UpSpecOracle"
+EOF
+cat <<'EOF' >"$ORACLE_PROJ/UPProtocol/Spec/Basics/Core.lean"
+namespace UPProtocol.Spec.Basics.Core
+def evalDouble (n : Nat) : Nat := n + n
+end UPProtocol.Spec.Basics.Core
+EOF
+cat <<'EOF' >"$ORACLE_PROJ/UpSpecOracle.lean"
+import UPProtocol.Spec.Basics.Core
+partial def loopEval (n : Nat) : Nat :=
+  if n == 0 then 0 else UPProtocol.Spec.Basics.Core.evalDouble n
+def main : IO Unit :=
+  IO.println (toString (loopEval 3))
+EOF
+if ! (cd "$ORACLE_PROJ" && lake --no-cache --wfail build && lake --no-cache --wfail build up-spec-oracle) \
+    >"$ORACLE_PROJ/lake.log" 2>&1; then
+  printf 'FAIL [setup-oracle]: lake build of oracle fixture failed:\n' >&2
+  cat "$ORACLE_PROJ/lake.log" >&2
+  exit 1
+fi
+if out="$("$ULC" spec-audit --project "$ORACLE_PROJ" --json 2>&1)"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [spec_audit_with_external_up_spec_oracle]: %s\n' "$out"
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_audit_with_external_up_spec_oracle]: unexpected failure:\n%s\n' "$out" >&2
+fi
+
+ORACLE_LEAK="$WORK/oracle-leak"
+mkdir -p "$ORACLE_LEAK/UPProtocol/Spec/Basics"
+cp "$ULC_DIR/lean-toolchain" "$ORACLE_LEAK/lean-toolchain"
+cat <<'EOF' >"$ORACLE_LEAK/lakefile.toml"
+name = "oracle-leak"
+version = "0.1.0"
+defaultTargets = ["UPProtocol"]
+[[lean_lib]]
+name = "UpSpecOracle"
+roots = ["UpSpecOracle"]
+[[lean_lib]]
+name = "UPProtocol"
+roots = ["UPProtocol.Spec.Basics.Leak"]
+EOF
+cat <<'EOF' >"$ORACLE_LEAK/UpSpecOracle.lean"
+partial def oraclePartial (n : Nat) : Nat := oraclePartial n
+EOF
+cat <<'EOF' >"$ORACLE_LEAK/UPProtocol/Spec/Basics/Leak.lean"
+import UpSpecOracle
+namespace UPProtocol.Spec.Basics.Leak
+def leaked (n : Nat) : Nat := oraclePartial n
+end UPProtocol.Spec.Basics.Leak
+EOF
+if ! (cd "$ORACLE_LEAK" && lake --no-cache --wfail build) >"$ORACLE_LEAK/lake.log" 2>&1; then
+  printf 'FAIL [setup-oracle-leak]: lake build failed:\n' >&2
+  cat "$ORACLE_LEAK/lake.log" >&2
+  exit 1
+fi
+if out="$("$ULC" spec-audit --project "$ORACLE_LEAK" 2>&1)"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_audit_rejects_oracle_back_import]: expected FAIL, got PASS:\n%s\n' "$out" >&2
+elif grep -Fq -- "TRANSITIVE_FORBIDDEN_OPAQUE" <<<"$out" \
+    && grep -Fq -- "SPEC_NONEXECUTABLE_DEP" <<<"$out"; then
+  PASS=$((PASS + 1))
+  printf 'PASS [spec_audit_rejects_oracle_back_import]: rejected partial/opaque oracle import into UPProtocol.Spec\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL [spec_audit_rejects_oracle_back_import]: unexpected error:\n%s\n' "$out" >&2
+fi
+
 # Verify minimal Nanoda CLI roots export + real leanexport | nanoda_bin replay.
 ROOTS_FILE="$WORK/nanoda_roots.txt"
 roots_out="$("$ULC" proofs CaseClean.Proof --olean-dir "$OLEAN_DIR" --emit-nanoda-roots --export-roots "$ROOTS_FILE" 2>&1)"
@@ -914,10 +997,10 @@ EOF
     printf 'FAIL [nanoda_replay_clean]: leanexport/nanoda_bin failed:\n%s\n%s\n' \
       "$(cat "$WORK/exp.err")" "$(cat "$WORK/nan.err")" >&2
   fi
-  if (cd "$WORK" && lake check --from-export="$WORK/clean.ndjson" --paranoid --inadvisably-no-sandbox) \
+  if (cd "$WORK" && lake check --from-export="$WORK/clean.ndjson" --paranoid) \
       >"$WORK/paranoid.out" 2>"$WORK/paranoid.err"; then
     PASS=$((PASS + 1))
-    printf 'PASS [lake_check_paranoid_from_export]: lake check --from-export --paranoid accepted CaseClean.Proof\n'
+    printf 'PASS [lake_check_paranoid_from_export]: sandboxed lake check --from-export --paranoid accepted CaseClean.Proof\n'
   else
     FAIL=$((FAIL + 1))
     printf 'FAIL [lake_check_paranoid_from_export]: lake check --from-export --paranoid failed:\n%s\n%s\n' \

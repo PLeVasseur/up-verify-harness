@@ -18,6 +18,13 @@ pub struct StackFrameStep {
     pub aligned_frame: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallGraphReachability {
+    pub root_addr: Option<u64>,
+    pub reachable_addrs: BTreeSet<u64>,
+    pub func_insn_counts: BTreeMap<u64, usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StackReport {
     pub ok: bool,
@@ -26,6 +33,7 @@ pub struct StackReport {
     pub total_bytes: u64,
     pub budget: u64,
     pub worst_chain: Vec<StackFrameStep>,
+    pub reachability: CallGraphReachability,
     pub errors: Vec<Failure>,
 }
 
@@ -105,6 +113,22 @@ pub fn analyze_stack(
     Ok(analyze_stack_from_disasm(audit, &disasm, tgt, budget, &loc))
 }
 
+/// Disassemble `elf` with `llvm-objdump` and compute the direct call-graph reachability
+/// from the ELF entry point (`_start`) plus per-function non-nop decoded instruction counts.
+/// Used by `smoke.elf` reachability enforcement without forbidding semihosting traps or
+/// `dyn FnMut` test-callback indirect calls.
+pub fn analyze_call_graph_reachability(
+    elf: &Path,
+    audit: &BinaryAudit,
+    tgt: &TargetSpec,
+    obj: &Path,
+) -> Result<CallGraphReachability, CliError> {
+    let (disasm, loc) = (run_llvm_objdump(obj, elf)?, elf.display().to_string());
+    Ok(analyze_call_graph_reachability_from_disasm(
+        audit, &disasm, tgt, &loc,
+    ))
+}
+
 struct Insn<'a> {
     addr: u64,
     mn: String,
@@ -115,9 +139,9 @@ struct Insn<'a> {
 type TextSec<'a> = (&'a str, Vec<(u64, String)>, Vec<Insn<'a>>);
 type NodeMap = BTreeMap<u64, (u64, String, BTreeSet<u64>)>;
 
-fn is_mapping_symbol(raw: &str) -> bool {
+fn is_non_function_label(raw: &str) -> bool {
     let head = raw.split('.').next().unwrap_or(raw);
-    matches!(head, "$d" | "$t" | "$a" | "$x") || raw.starts_with("$xrv")
+    matches!(head, "$d" | "$t" | "$a" | "$x") || raw.starts_with("$xrv") || raw.starts_with(".L")
 }
 
 fn parse_text_disasm(text: &str, isa: Isa) -> Vec<TextSec<'_>> {
@@ -141,7 +165,7 @@ fn parse_text_disasm(text: &str, isa: Isa) -> Vec<TextSec<'_>> {
         if let Some((a_s, nm)) = t.strip_suffix(">:").and_then(|r| r.split_once(" <"))
             && let Ok(a) = u64::from_str_radix(a_s, 16)
         {
-            if !is_mapping_symbol(nm) {
+            if !is_non_function_label(nm) {
                 let a = if isa.is_arm_family() { a & !1 } else { a };
                 labels.push((a, demangle_symbol(nm)));
             }
@@ -733,6 +757,7 @@ struct Graph<'a> {
     names: BTreeMap<String, u64>,
     spans: Vec<(u64, u64)>,
     realign: BTreeMap<u64, u64>,
+    func_insn_counts: BTreeMap<u64, usize>,
     errors: Vec<Failure>,
 }
 
@@ -758,10 +783,17 @@ impl Graph<'_> {
             e.1 = "_start".into();
         }
     }
-    fn edge(&mut self, tgt: Option<u64>, call: bool, span: (u64, u64), i: &Insn<'_>) {
+    fn edge_inner(
+        &mut self,
+        tgt: Option<u64>,
+        call: bool,
+        span: (u64, u64),
+        i: &Insn<'_>,
+        strict: bool,
+    ) {
         let annot = i.annot.as_deref().and_then(|a| self.names.get(a).copied());
         let Some(t) = tgt.or(annot) else {
-            if call {
+            if strict && call {
                 self.ierr("UNRESOLVED_CALL_TARGET", "unresolved call", span.0, i);
             }
             return;
@@ -776,9 +808,64 @@ impl Graph<'_> {
             {
                 n.2.insert(c);
             }
-        } else {
+        } else if strict {
             let w = format!("unresolved 0x{t:x}");
             self.ierr("UNRESOLVED_CALL_TARGET", &w, span.0, i);
+        }
+    }
+    fn edge(&mut self, tgt: Option<u64>, call: bool, span: (u64, u64), i: &Insn<'_>) {
+        self.edge_inner(tgt, call, span, i, true);
+    }
+    fn count_insn(&mut self, owner: u64, mn: &str) {
+        if !matches!(mn, "nop" | "nop.w" | "c.nop") {
+            *self.func_insn_counts.entry(owner).or_insert(0) += 1;
+        }
+    }
+    fn trace_insn_for_reachability(
+        &mut self,
+        isa: Isa,
+        insns: &[Insn<'_>],
+        idx: usize,
+        span: (u64, u64),
+    ) {
+        let (i, o) = (&insns[idx], span.0);
+        self.count_insn(o, &i.mn);
+        let t = branch_target(i.rest, isa);
+        match isa {
+            Isa::Thumb2 | Isa::Arm => {
+                let (st, _) = arm_stem(&i.mn);
+                let f = i.rest.split(',').next().unwrap_or("").trim();
+                match st {
+                    "bl" => self.edge_inner(t, true, span, i, false),
+                    "blx" if arm_reg(f).is_none() => self.edge_inner(t, true, span, i, false),
+                    "b" | "cbz" | "cbnz" => self.edge_inner(t, false, span, i, false),
+                    _ => {}
+                }
+            }
+            Isa::AArch64 => match i.mn.as_str() {
+                "bl" => self.edge_inner(t, true, span, i, false),
+                m if is_a64_branch(m) => self.edge_inner(t, false, span, i, false),
+                _ => {}
+            },
+            Isa::Rv32Imac => match i.mn.as_str() {
+                "call" | "c.jal" => self.edge_inner(t, true, span, i, false),
+                "jal" => {
+                    let j = i
+                        .rest
+                        .split_once(',')
+                        .is_some_and(|(d, _)| rv_reg(d) == Some(0));
+                    self.edge_inner(t, !j, span, i, false);
+                }
+                m if matches!(m, "j" | "c.j" | "tail") || has(RV32_BR, m) => {
+                    self.edge_inner(t, false, span, i, false);
+                }
+                "jalr" | "c.jalr" | "jr" | "c.jr" => {
+                    if let Some(Some((dt, call))) = resolve_rv32_jalr(insns, idx, &self.nodes) {
+                        self.edge_inner(Some(dt), call, span, i, false);
+                    }
+                }
+                _ => {}
+            },
         }
     }
     fn audit_insn(
@@ -792,6 +879,7 @@ impl Graph<'_> {
         const ICT: &str = "INDIRECT_CONTROL_TRANSFER";
         const IC: &str = "INDIRECT_CALL";
         let (i, o) = (&insns[idx], span.0);
+        self.count_insn(o, &i.mn);
         if is_trap(isa, &i.mn) {
             self.ierr("FORBIDDEN_TRAP_INSN", "trap", o, i);
         }
@@ -877,19 +965,19 @@ impl Graph<'_> {
     }
 }
 
-pub fn analyze_stack_from_disasm(
+fn populate_graph_from_disasm<'a>(
     audit: &BinaryAudit,
     disasm: &str,
     tgt: &TargetSpec,
-    budget: u64,
-    loc: &str,
-) -> StackReport {
+    loc: &'a str,
+    strict: bool,
+) -> (Graph<'a>, Option<u64>, u64) {
     let isa = tgt.isa;
     let mut g = Graph {
         loc,
         ..Default::default()
     };
-    if !audit.stack_sizes_present {
+    if strict && !audit.stack_sizes_present {
         let m = format!("{} missing `.stack_sizes`", tgt.triple);
         g.err("MISSING_STACK_SIZES_SECTION", m);
     }
@@ -907,7 +995,7 @@ pub fn analyze_stack_from_disasm(
             .map_syms
             .keys()
             .any(|s| s == ".text" || s.starts_with(".text."));
-    if expect_disasm && (text_secs.is_empty() || total_insns == 0) {
+    if strict && expect_disasm && (text_secs.is_empty() || total_insns == 0) {
         let m = format!(
             "{} llvm-objdump yielded {} `.text` section(s) and {} instruction(s)",
             tgt.triple,
@@ -942,16 +1030,18 @@ pub fn analyze_stack_from_disasm(
             })
         };
         let mut fn_targets: BTreeMap<u64, HashSet<u64>> = BTreeMap::new();
-        for i in insns {
-            if is_data(i.addr) || is_undecoded_insn(&i.mn) || !is_direct_branch(isa, &i.mn) {
-                continue;
-            }
-            if let Some(span) = owner_of(&g.spans, i.addr)
-                && let Some(t) = branch_target(i.rest, isa)
-                && t >= span.0
-                && t < span.1
-            {
-                fn_targets.entry(span.0).or_default().insert(t);
+        if strict {
+            for i in insns {
+                if is_data(i.addr) || is_undecoded_insn(&i.mn) || !is_direct_branch(isa, &i.mn) {
+                    continue;
+                }
+                if let Some(span) = owner_of(&g.spans, i.addr)
+                    && let Some(t) = branch_target(i.rest, isa)
+                    && t >= span.0
+                    && t < span.1
+                {
+                    fn_targets.entry(span.0).or_default().insert(t);
+                }
             }
         }
         let empty_targets = HashSet::new();
@@ -960,26 +1050,32 @@ pub fn analyze_stack_from_disasm(
                 continue;
             }
             if is_undecoded_insn(&i.mn) {
-                match owner_of(&g.spans, i.addr) {
-                    Some(span) => g.ierr(
-                        "UNDECODED_TEXT_INSN",
-                        "undecoded insn outside $d",
-                        span.0,
-                        i,
-                    ),
-                    None => g.err(
-                        "UNDECODED_TEXT_INSN",
-                        format!("undecoded insn in `{sec_name}` @ 0x{:x}: {}", i.addr, i.raw),
-                    ),
+                if strict {
+                    match owner_of(&g.spans, i.addr) {
+                        Some(span) => g.ierr(
+                            "UNDECODED_TEXT_INSN",
+                            "undecoded insn outside $d",
+                            span.0,
+                            i,
+                        ),
+                        None => g.err(
+                            "UNDECODED_TEXT_INSN",
+                            format!("undecoded insn in `{sec_name}` @ 0x{:x}: {}", i.addr, i.raw),
+                        ),
+                    }
                 }
                 continue;
             }
             match owner_of(&g.spans, i.addr) {
                 Some(span) => {
-                    let targets = fn_targets.get(&span.0).unwrap_or(&empty_targets);
-                    g.audit_insn(isa, insns, idx, span, targets);
+                    if strict {
+                        let targets = fn_targets.get(&span.0).unwrap_or(&empty_targets);
+                        g.audit_insn(isa, insns, idx, span, targets);
+                    } else {
+                        g.trace_insn_for_reachability(isa, insns, idx, span);
+                    }
                 }
-                None if !matches!(i.mn.as_str(), "nop" | "nop.w" | "c.nop") => {
+                None if strict && !matches!(i.mn.as_str(), "nop" | "nop.w" | "c.nop") => {
                     g.err(
                         "UNMAPPED_TEXT_INSN",
                         format!("unmapped insn in `{sec_name}` @ 0x{:x}: {}", i.addr, i.raw),
@@ -1002,7 +1098,50 @@ pub fn analyze_stack_from_disasm(
     } else {
         g.names.get("_start").copied()
     };
-    let (mut call_bytes, mut worst_chain) = (0u64, Vec::new());
+    (g, root, entry_addr)
+}
+
+pub fn analyze_call_graph_reachability_from_disasm(
+    audit: &BinaryAudit,
+    disasm: &str,
+    tgt: &TargetSpec,
+    loc: &str,
+) -> CallGraphReachability {
+    let (g, root, _) = populate_graph_from_disasm(audit, disasm, tgt, loc, false);
+    let mut reachable_addrs = BTreeSet::new();
+    if let Some(root_addr) = root {
+        let mut work = vec![root_addr];
+        while let Some(u) = work.pop() {
+            if !reachable_addrs.insert(u) {
+                continue;
+            }
+            if let Some((_, _, callees)) = g.nodes.get(&u) {
+                for &v in callees {
+                    if !reachable_addrs.contains(&v) {
+                        work.push(v);
+                    }
+                }
+            }
+        }
+    }
+    CallGraphReachability {
+        root_addr: root,
+        reachable_addrs,
+        func_insn_counts: g.func_insn_counts,
+    }
+}
+
+pub fn analyze_stack_from_disasm(
+    audit: &BinaryAudit,
+    disasm: &str,
+    tgt: &TargetSpec,
+    budget: u64,
+    loc: &str,
+) -> StackReport {
+    let isa = tgt.isa;
+    let (mut g, root, entry_addr) = populate_graph_from_disasm(audit, disasm, tgt, loc, true);
+    let (mut call_bytes, mut worst_chain, mut reachable_addrs) =
+        (0u64, Vec::new(), BTreeSet::new());
     if let Some(root_addr) = root {
         let align = isa.abi_align();
         let realign = std::mem::take(&mut g.realign);
@@ -1085,6 +1224,7 @@ pub fn analyze_stack_from_disasm(
                 );
             }
         }
+        reachable_addrs = visit.keys().copied().collect();
 
         if !cyclic {
             if let Some(Visit::Done(peak, _)) = visit.get(&root_addr).copied() {
@@ -1129,6 +1269,11 @@ pub fn analyze_stack_from_disasm(
         );
         g.err("STACK_BUDGET_EXCEEDED", m);
     }
+    let reachability = CallGraphReachability {
+        root_addr: root,
+        reachable_addrs,
+        func_insn_counts: g.func_insn_counts,
+    };
     StackReport {
         ok: g.errors.is_empty(),
         call_bytes,
@@ -1136,6 +1281,7 @@ pub fn analyze_stack_from_disasm(
         total_bytes,
         budget,
         worst_chain,
+        reachability,
         errors: g.errors,
     }
 }
@@ -2370,5 +2516,250 @@ mod tests {
                 bad_rep.errors
             );
         }
+    }
+
+    #[test]
+    fn planted_bug_call_graph_reachability_rejects_dead_stubs_nop_padding_and_trivial_getters() {
+        use crate::binary::{SubjectReachabilityPolicy, check_subject_reachability};
+
+        let thumb = find_target("thumbv7em-none-eabihf").unwrap();
+        let audit = make_audit(
+            thumb,
+            0x100,
+            &[
+                ("_start", 0x100, 0x10, Some(8)),
+                ("up_core::hex::real_decode", 0x110, 0x14, Some(8)),
+                ("up_core::hex::real_encode", 0x130, 0x14, Some(8)),
+                ("up_core::hex::dead_unreferenced", 0x150, 0x14, Some(8)),
+                ("up_core::hex::nop_padded_getter", 0x170, 0x18, Some(0)),
+                ("up_core::hex::tiny_getter", 0x190, 0x04, Some(0)),
+            ],
+        );
+
+        // Case A (planted bug): _start never calls any subject function; dead_unreferenced sits in .text.
+        let disasm_dead = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	bx lr
+00000150 <up_core::hex::dead_unreferenced>:
+ 150:	movs r0, #1
+ 152:	adds r0, #2
+ 154:	lsls r0, r0, #1
+ 156:	adds r0, #3
+ 158:	bx lr
+"#;
+        let rep_dead = analyze_stack_from_disasm(&audit, disasm_dead, thumb, 4096, "dead.elf");
+        assert!(rep_dead.ok);
+        assert!(!rep_dead.reachability.reachable_addrs.contains(&0x150));
+        let errs_dead = check_subject_reachability(
+            &audit,
+            &rep_dead.reachability,
+            "up-core",
+            "dead.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(errs_dead.len(), 1);
+        assert_eq!(errs_dead[0].code, "SUBJECT_UNREACHABLE");
+
+        // Case B (planted bug): _start calls 2 trivial getters (one padded with NOPs).
+        let disasm_getters = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	bl 0x170 <up_core::hex::nop_padded_getter>
+ 104:	bl 0x190 <up_core::hex::tiny_getter>
+ 108:	bx lr
+00000170 <up_core::hex::nop_padded_getter>:
+ 170:	nop
+ 172:	nop
+ 174:	nop.w
+ 178:	nop
+ 17a:	movs r0, #1
+ 17c:	bx lr
+00000190 <up_core::hex::tiny_getter>:
+ 190:	movs r0, #2
+ 192:	bx lr
+"#;
+        let rep_triv = analyze_stack_from_disasm(&audit, disasm_getters, thumb, 4096, "triv.elf");
+        assert!(rep_triv.ok);
+        assert_eq!(rep_triv.reachability.func_insn_counts.get(&0x170), Some(&2));
+        assert_eq!(rep_triv.reachability.func_insn_counts.get(&0x190), Some(&2));
+        let errs_triv = check_subject_reachability(
+            &audit,
+            &rep_triv.reachability,
+            "up-core",
+            "triv.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(errs_triv.len(), 1);
+        assert_eq!(errs_triv[0].code, "SUBJECT_TRIVIAL_CODE");
+
+        // Case C (real probe): _start calls 2 real non-trivial subject functions (>= 16 total, >= 8 max_fn).
+        let disasm_real = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	bl 0x110 <up_core::hex::real_decode>
+ 104:	bl 0x130 <up_core::hex::real_encode>
+ 108:	bx lr
+00000110 <up_core::hex::real_decode>:
+ 110:	movs r0, #1
+ 112:	adds r0, #2
+ 114:	lsls r0, r0, #1
+ 116:	adds r0, #3
+ 118:	eors r0, r1
+ 11a:	lsrs r0, r0, #1
+ 11c:	adds r0, #4
+ 11e:	bx lr
+00000130 <up_core::hex::real_encode>:
+ 130:	movs r0, #4
+ 132:	adds r0, #5
+ 134:	lsls r0, r0, #2
+ 136:	adds r0, #6
+ 138:	eors r0, r1
+ 13a:	lsrs r0, r0, #1
+ 13c:	adds r0, #7
+ 13e:	bx lr
+"#;
+        let rep_real = analyze_stack_from_disasm(&audit, disasm_real, thumb, 4096, "real.elf");
+        assert!(rep_real.ok);
+        assert!(rep_real.reachability.reachable_addrs.contains(&0x110));
+        assert!(rep_real.reachability.reachable_addrs.contains(&0x130));
+        assert!(!rep_real.reachability.reachable_addrs.contains(&0x150));
+        assert!(
+            check_subject_reachability(
+                &audit,
+                &rep_real.reachability,
+                "up-core",
+                "real.elf",
+                "audit.elf",
+                &SubjectReachabilityPolicy::DEFAULT,
+            )
+            .is_empty()
+        );
+
+        // Case D (smoke.elf reachability): tolerates semihosting bkpt + indirect dyn FnMut call
+        // while still tracing _start -> up_elf_entry -> smoke::up_smoke -> up_core::*.
+        let smoke_audit = make_audit(
+            thumb,
+            0x100,
+            &[
+                ("_start", 0x100, 0x08, None),
+                ("up_elf_entry", 0x108, 0x10, None),
+                ("up_core::hex::real_decode", 0x120, 0x10, None),
+                ("up_core::hex::real_encode", 0x130, 0x10, None),
+            ],
+        );
+        let smoke_disasm = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	bl 0x108 <up_elf_entry>
+ 104:	b 0x104
+00000108 <up_elf_entry>:
+ 108:	bl 0x120 <up_core::hex::real_decode>
+ 10c:	bl 0x130 <up_core::hex::real_encode>
+ 110:	blx r3
+ 112:	bkpt #0xab
+ 114:	b 0x114
+00000120 <up_core::hex::real_decode>:
+ 120:	movs r0, #1
+ 122:	adds r0, #2
+ 124:	lsls r0, r0, #1
+ 126:	adds r0, #3
+ 128:	eors r0, r1
+ 12a:	lsrs r0, r0, #1
+ 12c:	adds r0, #4
+ 12e:	bx lr
+00000130 <up_core::hex::real_encode>:
+ 130:	movs r0, #4
+ 132:	adds r0, #5
+ 134:	lsls r0, r0, #2
+ 136:	adds r0, #6
+ 138:	eors r0, r1
+ 13a:	lsrs r0, r0, #1
+ 13c:	adds r0, #7
+ 13e:	bx lr
+"#;
+        let smoke_reach = analyze_call_graph_reachability_from_disasm(
+            &smoke_audit,
+            smoke_disasm,
+            thumb,
+            "smoke.elf",
+        );
+        assert!(smoke_reach.reachable_addrs.contains(&0x120));
+        assert!(smoke_reach.reachable_addrs.contains(&0x130));
+        assert!(
+            check_subject_reachability(
+                &smoke_audit,
+                &smoke_reach,
+                "up-core",
+                "smoke.elf",
+                "smoke.elf",
+                &SubjectReachabilityPolicy::DEFAULT,
+            )
+            .is_empty()
+        );
+
+        // Case E (RV32 smoke.elf): assembler-local `.Lpcrel_hi*` labels inside `_start` must not
+        // split `_start` or sever the `_start -> up_elf_entry -> subject` call chain.
+        let rv32 = find_target("riscv32imac-unknown-none-elf").unwrap();
+        let rv32_audit = make_audit(
+            rv32,
+            0x8000_0000,
+            &[
+                ("_start", 0x8000_0000, 0x20, None),
+                ("up_elf_entry", 0x8000_0100, 0x10, None),
+                ("up_core::hex::real_decode", 0x8000_0200, 0x20, None),
+                ("up_core::hex::real_encode", 0x8000_0220, 0x20, None),
+            ],
+        );
+        let rv32_disasm = r#"Disassembly of section .text:
+80000000 <_start>:
+80000000:	csrw	mie, zero
+80000008 <.Lpcrel_hi0>:
+80000008:	auipc	sp, 0x500
+8000000c:	addi	sp, sp, -0x8
+80000010 <.Lpcrel_hi1>:
+80000010:	auipc	ra, 0x0
+80000014:	jalr	0xf0(ra) <up_elf_entry>
+80000018:	j	0x80000018
+80000100 <up_elf_entry>:
+80000100:	jal	ra, 0x80000200 <up_core::hex::real_decode>
+80000104:	jal	ra, 0x80000220 <up_core::hex::real_encode>
+80000108:	ret
+80000200 <up_core::hex::real_decode>:
+80000200:	li	a0, 1
+80000204:	addi	a0, a0, 2
+80000208:	slli	a0, a0, 1
+8000020c:	addi	a0, a0, 3
+80000210:	xor	a0, a0, a1
+80000214:	srli	a0, a0, 1
+80000218:	addi	a0, a0, 4
+8000021c:	ret
+80000220 <up_core::hex::real_encode>:
+80000220:	li	a0, 4
+80000224:	addi	a0, a0, 5
+80000228:	slli	a0, a0, 2
+8000022c:	addi	a0, a0, 6
+80000230:	xor	a0, a0, a1
+80000234:	srli	a0, a0, 1
+80000238:	addi	a0, a0, 7
+8000023c:	ret
+"#;
+        let rv32_reach = analyze_call_graph_reachability_from_disasm(
+            &rv32_audit,
+            rv32_disasm,
+            rv32,
+            "smoke_rv32.elf",
+        );
+        assert!(rv32_reach.reachable_addrs.contains(&0x8000_0200));
+        assert!(rv32_reach.reachable_addrs.contains(&0x8000_0220));
+        assert!(
+            check_subject_reachability(
+                &rv32_audit,
+                &rv32_reach,
+                "up-core",
+                "smoke_rv32.elf",
+                "smoke.elf",
+                &SubjectReachabilityPolicy::DEFAULT,
+            )
+            .is_empty()
+        );
     }
 }

@@ -117,7 +117,7 @@ jobs:
           done
           cargo deny --manifest-path up-elf-check/Cargo.toml --locked check
 
-      - name: Verify 5-ISA bare-metal templates, reachability rejection, and QEMU smoke
+      - name: Verify 5-ISA bare-metal templates, reachability break-tests, and QEMU smoke
         shell: bash
         run: |
           set -euo pipefail
@@ -135,36 +135,136 @@ jobs:
           EOF
           cat <<'EOF' >"$tmp/fixture/src/lib.rs"
           #![no_std]
+          pub trait DemoCodec {
+              fn tag(&self) -> u32;
+          }
+          pub struct DemoToken(pub u32);
           #[inline(never)]
-          pub fn add_checked(a: u32, b: u32) -> u32 {
-              a.wrapping_add(b)
+          pub fn getter_a() -> u32 {
+              1
+          }
+          #[inline(never)]
+          pub fn getter_b(x: u32) -> u32 {
+              x.wrapping_add(1)
+          }
+          #[inline(never)]
+          pub fn fnv1a_step_slice(mut acc: u32, bytes: &[u8]) -> u32 {
+              for &b in bytes {
+                  acc ^= u32::from(b);
+                  acc = acc.wrapping_mul(0x0100_0193);
+              }
+              acc
+          }
+          #[inline(never)]
+          pub fn crc16_ccitt_step(mut crc: u16, bytes: &[u8]) -> u16 {
+              for &b in bytes {
+                  crc ^= u16::from(b) << 8;
+                  let mut bit = 0u8;
+                  while bit < 8 {
+                      crc = if (crc & 0x8000) != 0 {
+                          (crc << 1) ^ 0x1021
+                      } else {
+                          crc << 1
+                      };
+                      bit += 1;
+                  }
+              }
+              crc
           }
           EOF
           cat <<'EOF' >"$tmp/fixture/elf_probe.rs"
           use core::hint::black_box;
           pub fn up_audit_entry() {
-              let _ = black_box(ci_demo_core::add_checked(black_box(1), black_box(2)));
+              let data = black_box(b"uprotocol");
+              let _ = black_box(ci_demo_core::fnv1a_step_slice(black_box(0x811c_9dc5), data));
+              let _ = black_box(ci_demo_core::crc16_ccitt_step(black_box(0xffff), data));
           }
           EOF
           cat <<'EOF' >"$tmp/fixture/elf_smoke.rs"
+          use core::hint::black_box;
           pub fn up_smoke(check: &mut dyn FnMut(&'static str, bool)) {
-              check("add_checked", ci_demo_core::add_checked(2, 3) == 5);
+              let data = black_box(b"123456789");
+              let h = ci_demo_core::fnv1a_step_slice(0x811c_9dc5, data);
+              let c = ci_demo_core::crc16_ccitt_step(0xffff, data);
+              check("fnv1a_nonzero", h != 0);
+              check("crc16_ccitt_check", c == 0x29b1);
           }
           EOF
           cat <<'EOF' >"$tmp/fixture/empty_probe.rs"
           pub fn up_audit_entry() {}
           EOF
-          "$bin" audit --crate-dir "$tmp/fixture" --target-dir "$tmp/cache" --qemu
-          if out="$("$bin" audit --crate-dir "$tmp/fixture" \
-              --probe "$tmp/fixture/empty_probe.rs" \
-              --target thumbv7em-none-eabihf \
-              --target-dir "$tmp/cache" 2>&1)"; then
-            echo "::error::Empty up_audit_entry() unexpectedly passed"
-            exit 1
-          elif ! grep -Fq -- "SUBJECT_UNREACHABLE" <<<"$out"; then
-            printf '::error::Expected SUBJECT_UNREACHABLE, got:\n%s\n' "$out"
-            exit 1
-          fi
+          cat <<'EOF' >"$tmp/fixture/dummy_trait_probe.rs"
+          use core::hint::black_box;
+          struct HarnessDummy(u32);
+          impl ci_demo_core::DemoCodec for HarnessDummy {
+              #[inline(never)]
+              fn tag(&self) -> u32 {
+                  let mut v = self.0.wrapping_add(7);
+                  v ^= v.rotate_left(3);
+                  v.wrapping_mul(17)
+              }
+          }
+          trait HarnessLocalTrait {
+              fn spoof(&self) -> u32;
+          }
+          impl HarnessLocalTrait for ci_demo_core::DemoToken {
+              #[inline(never)]
+              fn spoof(&self) -> u32 {
+                  let mut v = self.0.wrapping_add(11);
+                  v ^= v.rotate_right(5);
+                  v.wrapping_mul(31)
+              }
+          }
+          pub fn up_audit_entry() {
+              let d = black_box(HarnessDummy(3));
+              let t = black_box(ci_demo_core::DemoToken(5));
+              let _ = black_box(ci_demo_core::DemoCodec::tag(&d));
+              let _ = black_box(HarnessLocalTrait::spoof(&t));
+          }
+          EOF
+          cat <<'EOF' >"$tmp/fixture/trivial_getters_probe.rs"
+          use core::hint::black_box;
+          pub fn up_audit_entry() {
+              let a = black_box(ci_demo_core::getter_a());
+              let _ = black_box(ci_demo_core::getter_b(a));
+          }
+          EOF
+          cat <<'EOF' >"$tmp/fixture/empty_smoke.rs"
+          pub fn up_smoke(check: &mut dyn FnMut(&'static str, bool)) {
+              check("fake_pass", true);
+          }
+          EOF
+          "$bin" audit --crate-dir "$tmp/fixture" --target-dir "$tmp/cache" \
+            --required-symbol fnv1a_step_slice,crc16_ccitt_step --qemu
+          audit_elf="$(find "$tmp/cache" -path '*/thumbv7em-none-eabihf/release/audit' | head -n 1)"
+          "$bin" scan --subject-crate ci-demo-core \
+            --required-symbol fnv1a_step_slice,crc16_ccitt_step "$audit_elf"
+          expect_fail() {
+            local label="$1" marker="$2"
+            shift 2
+            local out
+            if out="$("$bin" "$@" 2>&1)"; then
+              printf '::error::%s unexpectedly passed\n' "$label"
+              exit 1
+            elif ! grep -Fq -- "$marker" <<<"$out"; then
+              printf '::error::%s expected %s, got:\n%s\n' "$label" "$marker" "$out"
+              exit 1
+            fi
+          }
+          expect_fail "empty probe" "SUBJECT_UNREACHABLE" \
+            audit --crate-dir "$tmp/fixture" --probe "$tmp/fixture/empty_probe.rs" \
+            --target thumbv7em-none-eabihf --target-dir "$tmp/cache"
+          expect_fail "dummy trait impl probe" "SUBJECT_UNREACHABLE" \
+            audit --crate-dir "$tmp/fixture" --probe "$tmp/fixture/dummy_trait_probe.rs" \
+            --target thumbv7em-none-eabihf --target-dir "$tmp/cache"
+          expect_fail "trivial getters probe" "SUBJECT_TRIVIAL_CODE" \
+            audit --crate-dir "$tmp/fixture" --probe "$tmp/fixture/trivial_getters_probe.rs" \
+            --target thumbv7em-none-eabihf --target-dir "$tmp/cache"
+          expect_fail "empty smoke.elf" "SUBJECT_UNREACHABLE" \
+            audit --crate-dir "$tmp/fixture" --smoke "$tmp/fixture/empty_smoke.rs" \
+            --target thumbv7em-none-eabihf --target-dir "$tmp/cache" --qemu
+          expect_fail "scan missing required symbol" "SUBJECT_REQUIRED_SYMBOL_MISSING" \
+            scan --subject-crate ci-demo-core --required-symbol nonexistent_fn "$audit_elf"
 
       - name: Record mandatory disclosures
         if: always()
@@ -223,6 +323,40 @@ jobs:
           elan toolchain install "$tc"
           elan default "$tc"
           printf '%s\n' "$HOME/.elan/bin" >>"$GITHUB_PATH"
+
+      - name: Enable real bwrap AppArmor sandbox on Ubuntu 24.04 (fail-closed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          probe_bwrap() {
+            bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+              --unshare-all --die-with-parent --new-session -- true
+          }
+          if ! probe_bwrap 2>/dev/null; then
+            if command -v apparmor_parser >/dev/null 2>&1 && [ -d /etc/apparmor.d ]; then
+              sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            fi
+          fi
+          if ! probe_bwrap 2>/dev/null && command -v sysctl >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if ! probe_bwrap; then
+            echo "::error::bwrap sandbox probe failed; refusing unsandboxed Lake check"
+            exit 1
+          fi
 
       - name: Build UpLeanCheck and run negative controls + Nanoda replay
         shell: bash
