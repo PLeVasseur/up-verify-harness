@@ -71,7 +71,7 @@ on:
       tools-repo:
         type: string
         required: false
-        default: "eclipse-uprotocol/up-verify-harness"
+        default: "PLeVasseur/up-verify-harness"
       tools-ref:
         type: string
         required: false
