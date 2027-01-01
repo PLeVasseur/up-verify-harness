@@ -12,10 +12,7 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 
-use up_elf_check::binary::{
-    self, BinaryAudit, DEFAULT_MIN_SUBJECT_INSNS, DEFAULT_MIN_SUBJECT_SYMBOLS,
-    SubjectReachabilityPolicy,
-};
+use up_elf_check::binary::{self, BinaryAudit, SubjectReachabilityPolicy};
 use up_elf_check::build::{self, BuildCfg};
 use up_elf_check::qemu;
 use up_elf_check::stack;
@@ -61,14 +58,17 @@ struct AuditArgs {
     /// Worst-case stack + IRQ byte budget.
     #[arg(long, default_value_t = 4096, value_name = "BYTES")]
     stack_budget: u64,
-    /// Minimum distinct call-graph-reachable subject `.text*` functions required in audit.elf and smoke.elf.
-    #[arg(long, default_value_t = DEFAULT_MIN_SUBJECT_SYMBOLS, value_name = "N")]
-    min_subject_symbols: usize,
-    /// Minimum total non-nop decoded instructions across reachable subject `.text*` functions.
-    #[arg(long, default_value_t = DEFAULT_MIN_SUBJECT_INSNS, value_name = "N")]
-    min_subject_insns: usize,
-    /// Subject-crate symbol(s) that must be reachable from `_start` in audit.elf and smoke.elf (CSV/repeatable).
-    #[arg(long, value_delimiter = ',', value_name = "SYM")]
+    /// Minimum distinct call-graph-reachable subject `.text*` functions required in audit.elf and smoke.elf
+    /// (default: 2, or 1 when `--required-symbol` is provided).
+    #[arg(long, value_name = "N")]
+    min_subject_symbols: Option<usize>,
+    /// Minimum total non-nop decoded instructions across reachable subject `.text*` functions
+    /// (default: 16, or 8 when `--required-symbol` is provided).
+    #[arg(long, value_name = "N")]
+    min_subject_insns: Option<usize>,
+    /// Subject-crate symbol(s) that must be reachable from `_start` in audit.elf and smoke.elf
+    /// (repeatable; intact generic names with `<...>` and commas are preserved).
+    #[arg(long, value_name = "SYM")]
     required_symbol: Vec<String>,
     /// Execute QEMU semihosting smoke tests (QEMU_EMULATED_ONLY).
     #[arg(long)]
@@ -92,8 +92,9 @@ struct ScanArgs {
     /// Minimum total non-nop decoded subject instructions (requires `--subject-crate`).
     #[arg(long, value_name = "N")]
     min_subject_insns: Option<usize>,
-    /// Subject-crate symbol(s) required to be reachable from `_start` (requires `--subject-crate`, CSV/repeatable).
-    #[arg(long, value_delimiter = ',', value_name = "SYM")]
+    /// Subject-crate symbol(s) required to be reachable from `_start` (requires `--subject-crate`,
+    /// repeatable; intact generic names with `<...>` and commas are preserved).
+    #[arg(long, value_name = "SYM")]
     required_symbol: Vec<String>,
     /// One or more ELF binary paths to audit.
     #[arg(required = true, value_name = "ELF")]
@@ -123,31 +124,53 @@ fn check_budget(budget: u64, sub: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+fn parse_required_symbols(raw: &[String], sub: &str) -> Result<Vec<String>, CliError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        if entry.contains('<') || entry.contains('>') {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "`--required-symbol` entries must be non-empty",
+                    format!("up-elf-check {sub} --help"),
+                ));
+            }
+            out.push(trimmed.to_string());
+        } else {
+            for part in entry.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    return Err(CliError::usage(
+                        "`--required-symbol` entries must be non-empty",
+                        format!("up-elf-check {sub} --help"),
+                    ));
+                }
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn check_reachability_args(
-    min_symbols: usize,
-    min_insns: usize,
-    required_symbols: &[String],
+    min_symbols: Option<usize>,
+    min_insns: Option<usize>,
+    raw_required: &[String],
     sub: &str,
-) -> Result<(), CliError> {
-    if min_symbols == 0 {
+) -> Result<Vec<String>, CliError> {
+    if min_symbols == Some(0) {
         return Err(CliError::usage(
             "`--min-subject-symbols` must be >= 1",
             format!("up-elf-check {sub} --help"),
         ));
     }
-    if min_insns == 0 {
+    if min_insns == Some(0) {
         return Err(CliError::usage(
             "`--min-subject-insns` must be >= 1",
             format!("up-elf-check {sub} --help"),
         ));
     }
-    if required_symbols.iter().any(|s| s.trim().is_empty()) {
-        return Err(CliError::usage(
-            "`--required-symbol` entries must be non-empty",
-            format!("up-elf-check {sub} --help"),
-        ));
-    }
-    Ok(())
+    parse_required_symbols(raw_required, sub)
 }
 
 fn eval_static(
@@ -330,17 +353,17 @@ fn compute_worker_jobs(jobs: usize, target_count: usize) -> (usize, usize) {
 
 fn run_audit(args: &AuditArgs) -> Result<(Vec<CheckLine>, Vec<Failure>), CliError> {
     check_budget(args.stack_budget, "audit")?;
-    check_reachability_args(
+    let required_symbols = check_reachability_args(
         args.min_subject_symbols,
         args.min_subject_insns,
         &args.required_symbol,
         "audit",
     )?;
-    let policy = SubjectReachabilityPolicy {
-        min_symbols: args.min_subject_symbols,
-        min_insns: args.min_subject_insns,
-        required_symbols: &args.required_symbol,
-    };
+    let policy = SubjectReachabilityPolicy::resolve(
+        args.min_subject_symbols,
+        args.min_subject_insns,
+        &required_symbols,
+    );
     let selected = targets::resolve_targets(&args.target)?;
     let tc = build::discover_toolchain()?;
     let subject = build::load_subject(
@@ -387,9 +410,15 @@ fn run_audit(args: &AuditArgs) -> Result<(Vec<CheckLine>, Vec<Failure>), CliErro
     Ok((lines, errors))
 }
 
-fn validate_scan_subject<'a>(
-    args: &'a ScanArgs,
-) -> Result<Option<(&'a str, SubjectReachabilityPolicy<'a>)>, CliError> {
+#[derive(Debug)]
+struct ScanSubjectCfg {
+    package_name: String,
+    min_symbols: Option<usize>,
+    min_insns: Option<usize>,
+    required_symbols: Vec<String>,
+}
+
+fn validate_scan_subject(args: &ScanArgs) -> Result<Option<ScanSubjectCfg>, CliError> {
     if let Some(pkg) = args.subject_crate.as_deref() {
         let trimmed = pkg.trim();
         if trimmed.is_empty() {
@@ -398,19 +427,18 @@ fn validate_scan_subject<'a>(
                 "up-elf-check scan --help",
             ));
         }
-        let min_symbols = args
-            .min_subject_symbols
-            .unwrap_or(DEFAULT_MIN_SUBJECT_SYMBOLS);
-        let min_insns = args.min_subject_insns.unwrap_or(DEFAULT_MIN_SUBJECT_INSNS);
-        check_reachability_args(min_symbols, min_insns, &args.required_symbol, "scan")?;
-        return Ok(Some((
-            trimmed,
-            SubjectReachabilityPolicy {
-                min_symbols,
-                min_insns,
-                required_symbols: &args.required_symbol,
-            },
-        )));
+        let required_symbols = check_reachability_args(
+            args.min_subject_symbols,
+            args.min_subject_insns,
+            &args.required_symbol,
+            "scan",
+        )?;
+        return Ok(Some(ScanSubjectCfg {
+            package_name: trimmed.to_string(),
+            min_symbols: args.min_subject_symbols,
+            min_insns: args.min_subject_insns,
+            required_symbols,
+        }));
     }
     if args.min_subject_symbols.is_some()
         || args.min_subject_insns.is_some()
@@ -426,16 +454,24 @@ fn validate_scan_subject<'a>(
 
 fn run_scan(args: &ScanArgs) -> Result<(Vec<CheckLine>, Vec<Failure>), CliError> {
     check_budget(args.stack_budget, "scan")?;
-    let subject_policy = validate_scan_subject(args)?;
+    let subject_cfg = validate_scan_subject(args)?;
     let obj = build::discover_llvm_objdump_only()?;
     let (mut lines, mut errors) = (Vec::new(), Vec::new());
     for path in &args.elfs {
         let t0 = Instant::now();
         let bin = binary::audit_elf_file(path, None, false)?;
         let id = format!("scan/{}", path.display());
-        let check_arg = subject_policy
+        let policy = subject_cfg.as_ref().map(|cfg| {
+            SubjectReachabilityPolicy::resolve(
+                cfg.min_symbols,
+                cfg.min_insns,
+                &cfg.required_symbols,
+            )
+        });
+        let check_arg = subject_cfg
             .as_ref()
-            .map(|(pkg, pol)| (*pkg, "scan.elf", pol));
+            .zip(policy.as_ref())
+            .map(|(cfg, pol)| (cfg.package_name.as_str(), "scan.elf", pol));
         let (chk, errs) = eval_static(path, &bin, args.stack_budget, &obj, ms(t0), id, check_arg)?;
         lines.push(chk);
         errors.extend(errs);
@@ -503,15 +539,51 @@ mod tests {
     }
 
     #[test]
-    fn reachability_cli_validation_rejects_invalid_args() {
-        let e1 = check_reachability_args(0, 8, &[], "audit").unwrap_err();
+    fn reachability_cli_validation_and_generic_required_symbols_work() {
+        let e1 = check_reachability_args(Some(0), Some(8), &[], "audit").unwrap_err();
         assert_eq!((e1.exit_code, e1.failure.code.as_str()), (2, "CLI_USAGE"));
-        let e2 = check_reachability_args(2, 0, &[], "audit").unwrap_err();
+        let e2 = check_reachability_args(Some(2), Some(0), &[], "audit").unwrap_err();
         assert_eq!((e2.exit_code, e2.failure.code.as_str()), (2, "CLI_USAGE"));
-        let e3 = check_reachability_args(2, 8, &["  ".to_string()], "audit").unwrap_err();
+        let e3 =
+            check_reachability_args(Some(2), Some(8), &["  ".to_string()], "audit").unwrap_err();
         assert_eq!((e3.exit_code, e3.failure.code.as_str()), (2, "CLI_USAGE"));
-        assert!(
-            check_reachability_args(2, 8, &["wire::encode_framed".to_string()], "audit").is_ok()
+        let e_csv =
+            check_reachability_args(None, None, &["a,,b".to_string()], "audit").unwrap_err();
+        assert_eq!(
+            (e_csv.exit_code, e_csv.failure.code.as_str()),
+            (2, "CLI_USAGE")
+        );
+        assert_eq!(
+            check_reachability_args(None, None, &["hex::a,hex::b".to_string()], "audit").unwrap(),
+            vec!["hex::a".to_string(), "hex::b".to_string()]
+        );
+
+        // Multi-argument generic method and trait impl names with commas stay intact via CLI.
+        let cli = Cli::try_parse_from([
+            "up-elf-check",
+            "audit",
+            "--required-symbol",
+            "up_core::codec::encode_pair::<u8, u16>",
+            "--required-symbol",
+            "<up_core::FixedBuf<u8, 16> as core::cmp::PartialEq>::eq",
+        ])
+        .unwrap();
+        let Command::Audit(audit_args) = cli.command else {
+            panic!("expected Audit command");
+        };
+        let parsed = check_reachability_args(
+            audit_args.min_subject_symbols,
+            audit_args.min_subject_insns,
+            &audit_args.required_symbol,
+            "audit",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "up_core::codec::encode_pair::<u8, u16>".to_string(),
+                "<up_core::FixedBuf<u8, 16> as core::cmp::PartialEq>::eq".to_string(),
+            ]
         );
 
         let scan_missing_pkg = ScanArgs {
@@ -530,14 +602,22 @@ mod tests {
             subject_crate: Some("up-core".into()),
             min_subject_symbols: None,
             min_subject_insns: None,
-            required_symbol: vec!["hex::decode_byte".into()],
+            required_symbol: vec!["codec::encode_pair::<u8, u16>".into()],
             elfs: vec![PathBuf::from("a.elf")],
         };
-        let (pkg, pol) = validate_scan_subject(&scan_with_pkg).unwrap().unwrap();
-        assert_eq!(pkg, "up-core");
-        assert_eq!(pol.min_symbols, DEFAULT_MIN_SUBJECT_SYMBOLS);
-        assert_eq!(pol.min_insns, DEFAULT_MIN_SUBJECT_INSNS);
-        assert_eq!(pol.required_symbols, &["hex::decode_byte".to_string()]);
+        let cfg = validate_scan_subject(&scan_with_pkg).unwrap().unwrap();
+        let pol = SubjectReachabilityPolicy::resolve(
+            cfg.min_symbols,
+            cfg.min_insns,
+            &cfg.required_symbols,
+        );
+        assert_eq!(cfg.package_name, "up-core");
+        assert_eq!(pol.min_symbols, 1);
+        assert_eq!(pol.min_insns, binary::DEFAULT_MIN_NONTRIVIAL_FN_INSNS);
+        assert_eq!(
+            pol.required_symbols,
+            &["codec::encode_pair::<u8, u16>".to_string()]
+        );
     }
 
     fn build_thumb_elf_with_code(

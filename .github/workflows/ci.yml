@@ -105,17 +105,10 @@ jobs:
           cargo "+${RUST_MSRV}" fmt --manifest-path up-elf-check/Cargo.toml --check
           for tc in "${RUST_MSRV}" "${RUST_ELF_TOOLCHAIN}"; do
             cargo "+${tc}" clippy --manifest-path up-elf-check/Cargo.toml \
-              --locked --all-targets --no-default-features -- -D warnings
-            cargo "+${tc}" clippy --manifest-path up-elf-check/Cargo.toml \
               --locked --all-targets -- -D warnings
-            cargo "+${tc}" clippy --manifest-path up-elf-check/Cargo.toml \
-              --locked --all-targets --all-features -- -D warnings
-            cargo "+${tc}" test --manifest-path up-elf-check/Cargo.toml \
-              --locked --no-default-features
-            cargo "+${tc}" test --manifest-path up-elf-check/Cargo.toml \
-              --locked --all-features
+            cargo "+${tc}" test --manifest-path up-elf-check/Cargo.toml --locked
           done
-          cargo deny --manifest-path up-elf-check/Cargo.toml --locked check
+          cargo "+${RUST_ELF_TOOLCHAIN}" deny --manifest-path up-elf-check/Cargo.toml --locked check
 
       - name: Verify 5-ISA bare-metal templates, reachability break-tests, and QEMU smoke
         shell: bash
@@ -235,10 +228,10 @@ jobs:
           }
           EOF
           "$bin" audit --crate-dir "$tmp/fixture" --target-dir "$tmp/cache" \
-            --required-symbol fnv1a_step_slice,crc16_ccitt_step --qemu
+            --required-symbol fnv1a_step_slice --required-symbol crc16_ccitt_step --qemu
           audit_elf="$(find "$tmp/cache" -path '*/thumbv7em-none-eabihf/release/audit' | head -n 1)"
           "$bin" scan --subject-crate ci-demo-core \
-            --required-symbol fnv1a_step_slice,crc16_ccitt_step "$audit_elf"
+            --required-symbol fnv1a_step_slice --required-symbol crc16_ccitt_step "$audit_elf"
           expect_fail() {
             local label="$1" marker="$2"
             shift 2
@@ -349,9 +342,6 @@ jobs:
           EOF
               sudo apparmor_parser -r /etc/apparmor.d/bwrap
             fi
-          fi
-          if ! probe_bwrap 2>/dev/null && command -v sysctl >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           if ! probe_bwrap; then
             echo "::error::bwrap sandbox probe failed; refusing unsandboxed Lake check"

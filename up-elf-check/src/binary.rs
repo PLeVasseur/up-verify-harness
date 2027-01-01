@@ -145,6 +145,35 @@ impl SubjectReachabilityPolicy<'static> {
     };
 }
 
+impl<'a> SubjectReachabilityPolicy<'a> {
+    /// Resolve effective floor heuristics for CLI arguments. When the consumer names
+    /// explicit `--required-symbol` entries without explicitly overriding the generic
+    /// symbol/instruction floors, relax the floors to `1` symbol / `DEFAULT_MIN_NONTRIVIAL_FN_INSNS`
+    /// (`8`) instructions so heavily-inlined crates do not false-fail while trivial getters
+    /// and missing required symbols still fail closed.
+    pub fn resolve(
+        min_symbols: Option<usize>,
+        min_insns: Option<usize>,
+        required_symbols: &'a [String],
+    ) -> Self {
+        let default_syms = if required_symbols.is_empty() {
+            DEFAULT_MIN_SUBJECT_SYMBOLS
+        } else {
+            1
+        };
+        let default_insns = if required_symbols.is_empty() {
+            DEFAULT_MIN_SUBJECT_INSNS
+        } else {
+            DEFAULT_MIN_NONTRIVIAL_FN_INSNS
+        };
+        Self {
+            min_symbols: min_symbols.unwrap_or(default_syms),
+            min_insns: min_insns.unwrap_or(default_insns),
+            required_symbols,
+        }
+    }
+}
+
 fn split_angle_impl_header(demangled: &str) -> Option<(&str, Option<&str>)> {
     let bytes = demangled.as_bytes();
     if bytes.first() != Some(&b'<') {
@@ -204,15 +233,17 @@ fn contains_crate_path(text: &str, ident: &str) -> bool {
     false
 }
 
-/// True when `demangled` names a symbol genuinely owned by `crate_ident`:
+/// Heuristic identifying symbols owned by `crate_ident`:
 /// - `<crate_ident>::...` (free function, inherent method, or monomorphized subject fn)
 /// - `<<crate_ident>::...>::...` (inherent impl on a subject type)
 /// - `<<crate_ident>::... as <Trait>>::...` where `<Trait>` does not reference
-///   harness bin/package paths (`audit::`, `smoke::`, `up_elf_harness::`).
+///   the three harness bin/package paths (`audit::`, `smoke::`, `up_elf_harness::`).
 ///
 /// Explicitly rejects spoofed inner modules (`audit::probe::<crate_ident>::...`),
 /// harness-owned dummy trait impls of subject traits (`<... as <crate_ident>::Trait>::...`),
-/// and harness-defined traits implemented for subject types.
+/// and harness-defined or orphan-rule foreign traits parameterized by harness types.
+/// Limitation: checking the three harness crate names in `<Trait>` is conservative and
+/// can also exclude genuine blanket impls instantiated with harness adapter type arguments.
 pub fn is_subject_crate_symbol(demangled: &str, crate_ident: &str) -> bool {
     if crate_ident.is_empty() || crate_ident == "up_elf_harness" {
         return false;
@@ -267,11 +298,12 @@ pub fn matches_required_symbol(demangled: &str, crate_ident: &str, required: &st
 
 /// Fail closed if an audited ELF (`audit.elf`, `smoke.elf`, or `scan.elf`) fails any
 /// subject reachability invariant:
+/// 0. ELF entry node does not resolve to `_start` (`SUBJECT_ENTRY_MISMATCH`)
 /// 1. Zero call-graph-reachable subject `.text*` functions from `_start` (`SUBJECT_UNREACHABLE`)
 /// 2. Fewer than `policy.min_symbols` distinct reachable functions, deduplicated by both
 ///    demangled name and address (`SUBJECT_UNDERCOVERED`)
 /// 3. Trivial reachable subject code below `policy.min_insns` total non-nop instructions or
-///    lacking any single function with at least `min(min_insns, 4)` non-nop instructions
+///    lacking any single function with at least `min(min_insns, 8)` non-nop instructions
 ///    (`SUBJECT_TRIVIAL_CODE`)
 /// 4. Any symbol in `policy.required_symbols` missing from the reachable set
 ///    (`SUBJECT_REQUIRED_SYMBOL_MISSING`)
@@ -283,6 +315,23 @@ pub fn check_subject_reachability(
     artifact: &str,
     policy: &SubjectReachabilityPolicy<'_>,
 ) -> Vec<Failure> {
+    if !reach.entry_matches_start {
+        let got = match (reach.root_name.as_deref(), reach.root_addr) {
+            (Some(name), Some(addr)) => format!("`{name}` @ 0x{addr:x}"),
+            (None, Some(addr)) => format!("0x{addr:x}"),
+            _ => "<unresolved>".to_string(),
+        };
+        return vec![
+            Failure::new(
+                "SUBJECT_ENTRY_MISMATCH",
+                format!(
+                    "{artifact} ELF entry ({got}, raw e_entry=0x{:x}) does not match `_start`",
+                    audit.entry
+                ),
+            )
+            .at(loc),
+        ];
+    }
     let crate_ident = package_name.replace('-', "_");
     let mut distinct_names: BTreeSet<&str> = BTreeSet::new();
     let mut distinct_addrs: BTreeSet<u64> = BTreeSet::new();
@@ -1103,6 +1152,8 @@ pub(crate) mod tests {
         let tgt = find_target("thumbv7em-none-eabihf").unwrap();
         let make_reach = |root: u64, pairs: &[(u64, usize)]| CallGraphReachability {
             root_addr: Some(root),
+            root_name: Some("_start".to_string()),
+            entry_matches_start: true,
             reachable_addrs: std::iter::once(root)
                 .chain(pairs.iter().map(|&(a, _)| a))
                 .collect(),
@@ -1434,5 +1485,63 @@ pub(crate) mod tests {
             "up_elf_harness::probe::up_core::fake",
             "up_core"
         ));
+
+        // 9. Multi-arg generic required symbols and heavily-inlined single-symbol policy.
+        assert!(matches_required_symbol(
+            "up_core::codec::encode_pair::<u8, u16>",
+            "up_core",
+            "codec::encode_pair::<u8, u16>"
+        ));
+        assert!(matches_required_symbol(
+            "<up_core::FixedBuf<u8, 16> as core::cmp::PartialEq>::eq",
+            "up_core",
+            "<up_core::FixedBuf<u8, 16> as core::cmp::PartialEq>::eq"
+        ));
+        let inlined_req = ["hex::decode_byte".to_string()];
+        let inlined_pol = SubjectReachabilityPolicy::resolve(None, None, &inlined_req);
+        assert_eq!(inlined_pol.min_symbols, 1);
+        assert_eq!(inlined_pol.min_insns, DEFAULT_MIN_NONTRIVIAL_FN_INSNS);
+        // Single non-trivial 10-insn inlined subject fn passes when explicitly required.
+        assert!(
+            check_subject_reachability(
+                &a_two,
+                &make_reach(0x100, &[(0x104, 10)]),
+                "up-core",
+                "inlined.elf",
+                "audit.elf",
+                &inlined_pol,
+            )
+            .is_empty()
+        );
+        // Trivial 4-insn getter still fails SUBJECT_TRIVIAL_CODE even when explicitly required.
+        let triv_req_errs = check_subject_reachability(
+            &a_two,
+            &make_reach(0x100, &[(0x104, 4)]),
+            "up-core",
+            "triv_req.elf",
+            "audit.elf",
+            &inlined_pol,
+        );
+        assert_eq!(triv_req_errs.len(), 1);
+        assert_eq!(triv_req_errs[0].code, "SUBJECT_TRIVIAL_CODE");
+
+        // Non-_start entry fails closed with SUBJECT_ENTRY_MISMATCH.
+        let non_start_reach = CallGraphReachability {
+            root_addr: Some(0x104),
+            root_name: Some("up_core::hex::decode_byte".to_string()),
+            entry_matches_start: false,
+            reachable_addrs: [0x104, 0x114].into_iter().collect(),
+            func_insn_counts: [(0x104, 10), (0x114, 10)].into_iter().collect(),
+        };
+        let entry_errs = check_subject_reachability(
+            &a_two,
+            &non_start_reach,
+            "up-core",
+            "bad_entry.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(entry_errs.len(), 1);
+        assert_eq!(entry_errs[0].code, "SUBJECT_ENTRY_MISMATCH");
     }
 }

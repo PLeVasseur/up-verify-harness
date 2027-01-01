@@ -13,19 +13,30 @@ This repository retains only the two domain-specific verification tools without 
 
 ## Usage
 
+### Prerequisites
+
+- **Rust toolchains:** `1.88.0` (MSRV for building `up-elf-check`) and `1.100.1` with `--component rust-src --component llvm-tools` (for bare-metal `-Z build-std=core` builds and `llvm-objdump` disassembly). Note: bare-metal `core` builds use `RUSTC_BOOTSTRAP=1` + `-Z build-std=core` and QEMU emulation (`QEMU_EMULATED_ONLY`), which do not qualify as production or silicon evidence.
+- **QEMU (for `--qemu` smoke execution):** `qemu-system-arm` (provides `qemu-system-arm` and `qemu-system-aarch64`) and `qemu-system-misc` (`qemu-system-riscv32`).
+- **Lean & sandbox:** `elan` with Lean `v4.36.0` and working `bwrap` (bubblewrap) with a scoped AppArmor profile (no host-wide userns relaxation and no unsandboxed fallback).
+
 ### `up-elf-check`
 
 ```sh
 cargo +1.88.0 test --manifest-path up-elf-check/Cargo.toml --locked
-cargo +1.88.0 build --release --manifest-path up-elf-check/Cargo.toml --locked
+cargo +1.100.1 build --release --manifest-path up-elf-check/Cargo.toml --locked
 
-# Build and audit a bare-metal crate (+ optional QEMU smoke; enforces `_start` call-graph reachability, non-trivial subject code, and optional `--required-symbol` on both `audit.elf` and `smoke.elf`)
+# Build and audit a bare-metal crate (+ optional QEMU smoke; verifies `_start` entry identity,
+# call-graph reachability, non-trivial subject code, and repeated `--required-symbol <SYM>` on
+# both `audit.elf` and `smoke.elf` without comma-mangling generic Rust paths)
 up-elf-check audit --crate-dir path/to/crate --probe path/to/probe.rs [--smoke path/to/smoke.rs --qemu] \
-  [--min-subject-symbols 2] [--min-subject-insns 16] [--required-symbol mod::entry]
+  [--required-symbol mod::entry_a --required-symbol 'mod::encode::<u8, u16>'] \
+  [--min-subject-symbols N] [--min-subject-insns N]
 
 # Offline static ELF + call-graph stack audit (+ optional subject reachability verification)
 up-elf-check scan --stack-budget 4096 [--subject-crate my-core --required-symbol mod::entry] path/to/audit.elf
 ```
+
+When explicit `--required-symbol` entries are supplied without overriding `--min-subject-symbols` or `--min-subject-insns`, generic symbol/instruction floors relax (`1` symbol / `8` non-nop instructions) so heavily-inlined crates with a single required entry point do not false-fail while trivial getters and missing required operations still fail closed.
 
 ### `UpLeanCheck`
 
@@ -39,6 +50,12 @@ UpLeanCheck/.lake/build/bin/up-lean-check spec-audit --project path/to/up-spec-l
 # Audit Aeneas <Gen>.Funs coverage, spec bridges, and TRIVIAL_WP_POSTCONDITION
 UpLeanCheck/.lake/build/bin/up-lean-check proofs --root MyProofs --project path/to/proofs --spec path/to/up-spec-lean4
 ```
+
+### Reusable CI & Rule 4 Repo-Local Enforcement
+
+- [`.github/workflows/rust-stock.yml`](.github/workflows/rust-stock.yml) runs stock `cargo fmt`, `clippy`, `test`, optional locked MSRV check, toolchain-pinned `cargo deny`, `doc`, and optional `up-elf-check` (supporting newline-separated `elf-required-symbols` so generic names with commas pass intact).
+- **Rule 4 enforcement stays repo-local in each consumer repository:** `safety-core/` and shared `safety-bindings/` must remain Edition 2021 `no_std` with zero external dependencies (normal, dev, and build; `forbid(unsafe_code)` in `safety-core/`). The only permitted exception is the single-middleware SHM `safety-bindings/` boundary in `up-transport-iceoryx2-rust` (`iceoryx2 = "=0.11.0"`, `default-features = false`, exact toolchain >= `1.89`) and `up-transport-lola-rust` (pinned Eclipse S-CORE `LoLa` C++ FFI at one full commit SHA, `default-features = false`, repo-local C++/LoLa build setup) behind a documented AoU/SEooC boundary, never re-exported and never reachable from `safety-core/` or `up-binding-core`. Public API isolation (`cargo public-api` diff review and offline pinned nightly `rustdoc` JSON diff across `default`, `cfg(test)`, and `cfg(loom)`) also remains repo-local.
+- [`.github/workflows/lean-stock.yml`](.github/workflows/lean-stock.yml) enforces frozen-base `lake comparator --paranoid` against a complete independent base checkout (always prioritizing `github.event.pull_request.base.sha` on `pull_request`, never overlaying into `HEAD`), guillemet-normalized `lake-manifest.json` `up-spec-lean4` pin verification against `SPEC_PIN.json`, pinned `nanoda_bin 0.4.31` replay, and scoped `bwrap` sandboxing.
 
 ## License
 

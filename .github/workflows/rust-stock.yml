@@ -81,7 +81,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: "rust-stock-${{ github.workflow }}-${{ github.ref }}"
+  group: "rust-stock-${{ github.workflow }}-${{ github.ref }}-${{ inputs.manifest-path }}-${{ inputs.elf-crate-dir }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -212,7 +212,7 @@ jobs:
           if [ -n "$DENY_CONFIG" ]; then
             deny_args+=(--config "$DENY_CONFIG")
           fi
-          cargo deny "${deny_args[@]}" check
+          cargo "+${TOOLCHAIN}" deny "${deny_args[@]}" check
 
           if [ "$RUN_DOC" = "true" ]; then
             RUSTDOCFLAGS="-D warnings" cargo "+${TOOLCHAIN}" doc \
@@ -318,12 +318,38 @@ jobs:
             args+=(--min-subject-insns "$MIN_SUBJ_INSNS")
           fi
           if [ -n "$REQ_SYMS" ]; then
-            while IFS= read -r tok; do
-              tok="$(printf '%s' "$tok" | xargs)"
-              if [ -n "$tok" ]; then
-                args+=(--required-symbol "$tok")
+            req_added=0
+            if [[ "$REQ_SYMS" == *$'\n'* ]] || [[ "$REQ_SYMS" == *'<'* ]] || [[ "$REQ_SYMS" == *'>'* ]]; then
+              while IFS= read -r line || [ -n "$line" ]; do
+                line="${line#"${line%%[![:space:]]*}"}"
+                line="${line%"${line##*[![:space:]]}"}"
+                if [ -z "$line" ]; then
+                  continue
+                fi
+                args+=(--required-symbol "$line")
+                req_added=$((req_added + 1))
+              done <<<"$REQ_SYMS"
+            else
+              if [[ "$REQ_SYMS" == *, ]]; then
+                echo "::error::elf-required-symbols has a trailing comma: $REQ_SYMS"
+                exit 1
               fi
-            done < <(tr ',' '\n' <<<"$REQ_SYMS")
+              IFS=',' read -r -a req_parts <<<"$REQ_SYMS"
+              for tok in "${req_parts[@]}"; do
+                tok="${tok#"${tok%%[![:space:]]*}"}"
+                tok="${tok%"${tok##*[![:space:]]}"}"
+                if [ -z "$tok" ]; then
+                  echo "::error::elf-required-symbols contains an empty entry: $REQ_SYMS"
+                  exit 1
+                fi
+                args+=(--required-symbol "$tok")
+                req_added=$((req_added + 1))
+              done
+            fi
+            if [ "$req_added" -eq 0 ]; then
+              echo "::error::elf-required-symbols resolved to zero symbols"
+              exit 1
+            fi
           fi
           if [ "$ELF_QEMU" = "true" ]; then
             args+=(--qemu)

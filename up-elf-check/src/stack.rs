@@ -21,6 +21,8 @@ pub struct StackFrameStep {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallGraphReachability {
     pub root_addr: Option<u64>,
+    pub root_name: Option<String>,
+    pub entry_matches_start: bool,
     pub reachable_addrs: BTreeSet<u64>,
     pub func_insn_counts: BTreeMap<u64, usize>,
 }
@@ -144,6 +146,39 @@ fn is_non_function_label(raw: &str) -> bool {
     matches!(head, "$d" | "$t" | "$a" | "$x") || raw.starts_with("$xrv") || raw.starts_with(".L")
 }
 
+/// Split a trailing `llvm-objdump` symbol annotation (` <sym>`) using balanced
+/// angle brackets so nested demangled generics like `foo<u8, <A as B>::C>` or
+/// `fn(u8) -> u8` never split inside the symbol name.
+fn split_trailing_angle_annot(code: &str) -> (&str, Option<&str>) {
+    let bytes = code.as_bytes();
+    if bytes.last() != Some(&b'>') {
+        return (code, None);
+    }
+    let mut depth = 0usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'>' && i > 0 && bytes[i - 1] == b'-' {
+            i -= 1;
+            continue;
+        }
+        match bytes[i] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if i > 0 && bytes[i - 1].is_ascii_whitespace() {
+                        return (code[..i].trim_end(), Some(&code[i + 1..bytes.len() - 1]));
+                    }
+                    return (code, None);
+                }
+            }
+            _ => {}
+        }
+    }
+    (code, None)
+}
+
 fn parse_text_disasm(text: &str, isa: Isa) -> Vec<TextSec<'_>> {
     let (mut secs, mut cur): (Vec<TextSec<'_>>, Option<TextSec<'_>>) = (Vec::new(), None);
     let cmt = match isa {
@@ -187,9 +222,9 @@ fn parse_text_disasm(text: &str, isa: Isa) -> Vec<TextSec<'_>> {
                 && (b[i] == b';' || b[i] == cmt || b.get(i..i + 2) == Some(b"//"))
         };
         let code = raw[..(1..b.len()).find(|&i| is_c(i)).unwrap_or(b.len())].trim();
-        let (no_a, annot) = match code.strip_suffix('>').and_then(|c| c.rsplit_once(" <")) {
-            Some((l, r)) => (l.trim(), Some(demangle_symbol(r))),
-            None => (code, None),
+        let (no_a, annot) = match split_trailing_angle_annot(code) {
+            (l, Some(r)) => (l, Some(demangle_symbol(r))),
+            (l, None) => (l, None),
         };
         let (mn, rest) = no_a.split_once(char::is_whitespace).unwrap_or((no_a, ""));
         if !mn.is_empty() {
@@ -750,10 +785,117 @@ struct DfsFrame {
     best: Option<(u64, u64)>,
 }
 
+enum BranchDecode {
+    Direct { target: Option<u64>, is_call: bool },
+    IndirectCall(&'static str),
+    IndirectTransfer(&'static str),
+    Return,
+    Other,
+}
+
+fn decode_branch(isa: Isa, insns: &[Insn<'_>], idx: usize, nodes: &NodeMap) -> BranchDecode {
+    let i = &insns[idx];
+    let t = branch_target(i.rest, isa);
+    match isa {
+        Isa::Thumb2 | Isa::Arm => {
+            let (st, cond) = arm_stem(&i.mn);
+            let f = i.rest.split(',').next().unwrap_or("").trim();
+            match st {
+                "tbb" | "tbh" | "bxj" => BranchDecode::IndirectTransfer("table branch"),
+                s if s.starts_with("rfe") => BranchDecode::IndirectTransfer("rfe"),
+                "bx" if arm_reg(f) != Some(14) => BranchDecode::IndirectTransfer("indirect bx"),
+                "blx" if arm_reg(f).is_some() => BranchDecode::IndirectCall("indirect blx"),
+                "bl" | "blx" => BranchDecode::Direct {
+                    target: t,
+                    is_call: true,
+                },
+                "b" | "cbz" | "cbnz" => BranchDecode::Direct {
+                    target: t,
+                    is_call: false,
+                },
+                "pop" | "bx" => BranchDecode::Return,
+                s if s.starts_with("ldm") => {
+                    let pop = !cond
+                        && matches!(st, "ldm" | "ldmia" | "ldmfd")
+                        && f.ends_with('!')
+                        && arm_reg(f) == Some(13);
+                    if arm_reglist_has(i.rest, 15) && !pop {
+                        BranchDecode::IndirectTransfer("indirect PC load")
+                    } else {
+                        BranchDecode::Other
+                    }
+                }
+                "ldr" if arm_reg(f) == Some(15) => {
+                    if cond || !is_arm_pc_pop(i.rest) {
+                        BranchDecode::IndirectTransfer("indirect PC ldr")
+                    } else {
+                        BranchDecode::Return
+                    }
+                }
+                _ if !has(ARM_NO_DST, st) && arm_reg(f) == Some(15) => {
+                    BranchDecode::IndirectTransfer("indirect PC write")
+                }
+                _ => BranchDecode::Other,
+            }
+        }
+        Isa::AArch64 => match i.mn.as_str() {
+            m if has(A64_IND, m) => BranchDecode::IndirectCall("indirect AArch64 call"),
+            "ret" => {
+                let op = i.rest.trim().to_ascii_lowercase();
+                if !op.is_empty() && !matches!(op.as_str(), "lr" | "x30") {
+                    BranchDecode::IndirectTransfer("non-LR ret")
+                } else {
+                    BranchDecode::Return
+                }
+            }
+            "bl" => BranchDecode::Direct {
+                target: t,
+                is_call: true,
+            },
+            m if is_a64_branch(m) => BranchDecode::Direct {
+                target: t,
+                is_call: false,
+            },
+            _ => BranchDecode::Other,
+        },
+        Isa::Rv32Imac => match i.mn.as_str() {
+            "ret" => BranchDecode::Return,
+            "call" | "c.jal" => BranchDecode::Direct {
+                target: t,
+                is_call: true,
+            },
+            "jal" => {
+                let j = i
+                    .rest
+                    .split_once(',')
+                    .is_some_and(|(d, _)| rv_reg(d) == Some(0));
+                BranchDecode::Direct {
+                    target: t,
+                    is_call: !j,
+                }
+            }
+            m if matches!(m, "j" | "c.j" | "tail") || has(RV32_BR, m) => BranchDecode::Direct {
+                target: t,
+                is_call: false,
+            },
+            "jalr" | "c.jalr" | "jr" | "c.jr" => match resolve_rv32_jalr(insns, idx, nodes) {
+                Some(None) => BranchDecode::Return,
+                Some(Some((dt, is_call))) => BranchDecode::Direct {
+                    target: Some(dt),
+                    is_call,
+                },
+                None => BranchDecode::IndirectCall("indirect RV32"),
+            },
+            _ => BranchDecode::Other,
+        },
+    }
+}
+
 #[derive(Default)]
 struct Graph<'a> {
     loc: &'a str,
     nodes: NodeMap,
+    sized_nodes: BTreeSet<u64>,
     names: BTreeMap<String, u64>,
     spans: Vec<(u64, u64)>,
     realign: BTreeMap<u64, u64>,
@@ -770,13 +912,19 @@ impl Graph<'_> {
         let m = format!("{w} in `{fnm}` @ 0x{:x}: {}", i.addr, i.raw);
         self.errors.push(Failure::new(c, m).at(self.loc));
     }
-    fn add_node(&mut self, addr: u64, end: u64, name: &str) {
+    fn add_node(&mut self, addr: u64, end: u64, name: &str, elf_sized: bool) {
         self.names.entry(name.into()).or_insert(addr);
+        let already_sized = self.sized_nodes.contains(&addr);
         let e = self
             .nodes
             .entry(addr)
             .or_insert_with(|| (end, name.into(), BTreeSet::new()));
-        if e.0 <= addr || end > e.0 {
+        if elf_sized {
+            if !already_sized || end > e.0 {
+                e.0 = end;
+            }
+            self.sized_nodes.insert(addr);
+        } else if !already_sized && (e.0 <= addr || end > e.0) {
             e.0 = end;
         }
         if name == "_start" {
@@ -830,42 +978,10 @@ impl Graph<'_> {
     ) {
         let (i, o) = (&insns[idx], span.0);
         self.count_insn(o, &i.mn);
-        let t = branch_target(i.rest, isa);
-        match isa {
-            Isa::Thumb2 | Isa::Arm => {
-                let (st, _) = arm_stem(&i.mn);
-                let f = i.rest.split(',').next().unwrap_or("").trim();
-                match st {
-                    "bl" => self.edge_inner(t, true, span, i, false),
-                    "blx" if arm_reg(f).is_none() => self.edge_inner(t, true, span, i, false),
-                    "b" | "cbz" | "cbnz" => self.edge_inner(t, false, span, i, false),
-                    _ => {}
-                }
-            }
-            Isa::AArch64 => match i.mn.as_str() {
-                "bl" => self.edge_inner(t, true, span, i, false),
-                m if is_a64_branch(m) => self.edge_inner(t, false, span, i, false),
-                _ => {}
-            },
-            Isa::Rv32Imac => match i.mn.as_str() {
-                "call" | "c.jal" => self.edge_inner(t, true, span, i, false),
-                "jal" => {
-                    let j = i
-                        .rest
-                        .split_once(',')
-                        .is_some_and(|(d, _)| rv_reg(d) == Some(0));
-                    self.edge_inner(t, !j, span, i, false);
-                }
-                m if matches!(m, "j" | "c.j" | "tail") || has(RV32_BR, m) => {
-                    self.edge_inner(t, false, span, i, false);
-                }
-                "jalr" | "c.jalr" | "jr" | "c.jr" => {
-                    if let Some(Some((dt, call))) = resolve_rv32_jalr(insns, idx, &self.nodes) {
-                        self.edge_inner(Some(dt), call, span, i, false);
-                    }
-                }
-                _ => {}
-            },
+        if let BranchDecode::Direct { target, is_call } =
+            decode_branch(isa, insns, idx, &self.nodes)
+        {
+            self.edge_inner(target, is_call, span, i, false);
         }
     }
     fn audit_insn(
@@ -876,8 +992,6 @@ impl Graph<'_> {
         span: (u64, u64),
         branch_targets: &HashSet<u64>,
     ) {
-        const ICT: &str = "INDIRECT_CONTROL_TRANSFER";
-        const IC: &str = "INDIRECT_CALL";
         let (i, o) = (&insns[idx], span.0);
         self.count_insn(o, &i.mn);
         if is_trap(isa, &i.mn) {
@@ -894,75 +1008,20 @@ impl Graph<'_> {
             Some(_) => {}
             None => self.ierr("DYNAMIC_SP_ADJUSTMENT", "dynamic SP", o, i),
         }
-        let t = branch_target(i.rest, isa);
-        match isa {
-            Isa::Thumb2 | Isa::Arm => {
-                let (st, cond) = arm_stem(&i.mn);
-                let f = i.rest.split(',').next().unwrap_or("").trim();
-                match st {
-                    "tbb" | "tbh" | "bxj" => self.ierr(ICT, "table branch", o, i),
-                    s if s.starts_with("rfe") => self.ierr(ICT, "rfe", o, i),
-                    "bx" if arm_reg(f) != Some(14) => self.ierr(ICT, "indirect bx", o, i),
-                    "blx" if arm_reg(f).is_some() => self.ierr(IC, "indirect blx", o, i),
-                    "bl" | "blx" => self.edge(t, true, span, i),
-                    "b" | "cbz" | "cbnz" => self.edge(t, false, span, i),
-                    "pop" | "bx" => {}
-                    s if s.starts_with("ldm") => {
-                        let pop = !cond
-                            && matches!(st, "ldm" | "ldmia" | "ldmfd")
-                            && f.ends_with('!')
-                            && arm_reg(f) == Some(13);
-                        if arm_reglist_has(i.rest, 15) && !pop {
-                            self.ierr(ICT, "indirect PC load", o, i);
-                        }
-                    }
-                    "ldr" if arm_reg(f) == Some(15) => {
-                        if cond || !is_arm_pc_pop(i.rest) {
-                            self.ierr(ICT, "indirect PC ldr", o, i);
-                        }
-                    }
-                    _ if !has(ARM_NO_DST, st) && arm_reg(f) == Some(15) => {
-                        self.ierr(ICT, "indirect PC write", o, i);
-                    }
-                    _ => {}
-                }
-            }
-            Isa::AArch64 => match i.mn.as_str() {
-                m if has(A64_IND, m) => self.ierr(IC, "indirect AArch64 call", o, i),
-                "ret" => {
-                    let op = i.rest.trim().to_ascii_lowercase();
-                    if !op.is_empty() && !matches!(op.as_str(), "lr" | "x30") {
-                        self.ierr(ICT, "non-LR ret", o, i);
-                    }
-                }
-                "bl" => self.edge(t, true, span, i),
-                m if is_a64_branch(m) => self.edge(t, false, span, i),
-                _ => {}
-            },
-            Isa::Rv32Imac => match i.mn.as_str() {
-                "ret" => {}
-                "call" | "c.jal" => self.edge(t, true, span, i),
-                "jal" => {
-                    let j = i
-                        .rest
-                        .split_once(',')
-                        .is_some_and(|(d, _)| rv_reg(d) == Some(0));
-                    self.edge(t, !j, span, i);
-                }
-                m if matches!(m, "j" | "c.j" | "tail") || has(RV32_BR, m) => {
-                    self.edge(t, false, span, i);
-                }
-                "jalr" | "c.jalr" | "jr" | "c.jr" => {
-                    match resolve_rv32_jalr(insns, idx, &self.nodes) {
-                        Some(None) => {}
-                        Some(Some((dt, call))) => self.edge(Some(dt), call, span, i),
-                        None => self.ierr(IC, "indirect RV32", o, i),
-                    }
-                }
-                _ => {}
-            },
+        match decode_branch(isa, insns, idx, &self.nodes) {
+            BranchDecode::Direct { target, is_call } => self.edge(target, is_call, span, i),
+            BranchDecode::IndirectCall(w) => self.ierr("INDIRECT_CALL", w, o, i),
+            BranchDecode::IndirectTransfer(w) => self.ierr("INDIRECT_CONTROL_TRANSFER", w, o, i),
+            BranchDecode::Return | BranchDecode::Other => {}
         }
     }
+}
+
+struct EntryResolution {
+    root: Option<u64>,
+    root_name: Option<String>,
+    entry_addr: u64,
+    entry_matches_start: bool,
 }
 
 fn populate_graph_from_disasm<'a>(
@@ -971,7 +1030,7 @@ fn populate_graph_from_disasm<'a>(
     tgt: &TargetSpec,
     loc: &'a str,
     strict: bool,
-) -> (Graph<'a>, Option<u64>, u64) {
+) -> (Graph<'a>, EntryResolution) {
     let isa = tgt.isa;
     let mut g = Graph {
         loc,
@@ -983,7 +1042,12 @@ fn populate_graph_from_disasm<'a>(
     }
     for f in &audit.functions {
         if f.section == ".text" || f.section.starts_with(".text.") {
-            g.add_node(f.addr, f.addr.saturating_add(f.size), &f.demangled);
+            g.add_node(
+                f.addr,
+                f.addr.saturating_add(f.size),
+                &f.demangled,
+                f.size > 0,
+            );
         }
     }
     let text_secs = parse_text_disasm(disasm, isa);
@@ -1008,7 +1072,7 @@ fn populate_graph_from_disasm<'a>(
         let sec_end = insns.last().map(|x| x.addr.saturating_add(4));
         for (i, (addr, name)) in labels.iter().enumerate() {
             let next = labels.get(i + 1).map(|(a, _)| *a).or(sec_end);
-            g.add_node(*addr, next.unwrap_or(addr.saturating_add(4)), name);
+            g.add_node(*addr, next.unwrap_or(addr.saturating_add(4)), name, false);
         }
     }
     let sorted: Vec<u64> = g.nodes.keys().copied().collect();
@@ -1098,7 +1162,20 @@ fn populate_graph_from_disasm<'a>(
     } else {
         g.names.get("_start").copied()
     };
-    (g, root, entry_addr)
+    let root_name = root.and_then(|a| g.nodes.get(&a).map(|n| n.1.clone()));
+    let entry_matches_start = root.is_some_and(|a| {
+        g.nodes.get(&a).is_some_and(|n| n.1 == "_start")
+            && g.names.get("_start").copied() == Some(a)
+    });
+    (
+        g,
+        EntryResolution {
+            root,
+            root_name,
+            entry_addr,
+            entry_matches_start,
+        },
+    )
 }
 
 pub fn analyze_call_graph_reachability_from_disasm(
@@ -1107,9 +1184,11 @@ pub fn analyze_call_graph_reachability_from_disasm(
     tgt: &TargetSpec,
     loc: &str,
 ) -> CallGraphReachability {
-    let (g, root, _) = populate_graph_from_disasm(audit, disasm, tgt, loc, false);
+    let (g, entry) = populate_graph_from_disasm(audit, disasm, tgt, loc, false);
     let mut reachable_addrs = BTreeSet::new();
-    if let Some(root_addr) = root {
+    if entry.entry_matches_start
+        && let Some(root_addr) = entry.root
+    {
         let mut work = vec![root_addr];
         while let Some(u) = work.pop() {
             if !reachable_addrs.insert(u) {
@@ -1125,7 +1204,9 @@ pub fn analyze_call_graph_reachability_from_disasm(
         }
     }
     CallGraphReachability {
-        root_addr: root,
+        root_addr: entry.root,
+        root_name: entry.root_name,
+        entry_matches_start: entry.entry_matches_start,
         reachable_addrs,
         func_insn_counts: g.func_insn_counts,
     }
@@ -1139,7 +1220,9 @@ pub fn analyze_stack_from_disasm(
     loc: &str,
 ) -> StackReport {
     let isa = tgt.isa;
-    let (mut g, root, entry_addr) = populate_graph_from_disasm(audit, disasm, tgt, loc, true);
+    let (mut g, entry) = populate_graph_from_disasm(audit, disasm, tgt, loc, true);
+    let root = entry.root;
+    let entry_addr = entry.entry_addr;
     let (mut call_bytes, mut worst_chain, mut reachable_addrs) =
         (0u64, Vec::new(), BTreeSet::new());
     if let Some(root_addr) = root {
@@ -1271,6 +1354,8 @@ pub fn analyze_stack_from_disasm(
     }
     let reachability = CallGraphReachability {
         root_addr: root,
+        root_name: entry.root_name,
+        entry_matches_start: entry.entry_matches_start,
         reachable_addrs,
         func_insn_counts: g.func_insn_counts,
     };
@@ -2761,5 +2846,177 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn entry_identity_sized_spans_and_nested_demangled_annotations_enforced() {
+        use crate::binary::{SubjectReachabilityPolicy, check_subject_reachability};
+
+        let thumb = find_target("thumbv7em-none-eabihf").unwrap();
+        let arm = find_target("armv7r-none-eabihf").unwrap();
+
+        // 1. Valid _start at address 0x0 with Thumb bit (e_entry = 1) and ARM (e_entry = 0).
+        let zero_thumb = make_audit(
+            thumb,
+            0x1,
+            &[
+                ("_start", 0x0, 0x0c, Some(8)),
+                (
+                    "up_core::codec::encode_pair<u8, <up_core::A as core::fmt::Debug>::B>",
+                    0x10,
+                    0x14,
+                    Some(8),
+                ),
+            ],
+        );
+        let zero_disasm = r#"Disassembly of section .text:
+00000000 <_start>:
+   0:	bl 0x10 <up_core::codec::encode_pair<u8, <up_core::A as core::fmt::Debug>::B>>
+   4:	bx lr
+00000010 <up_core::codec::encode_pair<u8, <up_core::A as core::fmt::Debug>::B>>:
+  10:	movs r0, #1
+  12:	adds r0, #2
+  14:	lsls r0, r0, #1
+  16:	adds r0, #3
+  18:	eors r0, r1
+  1a:	lsrs r0, r0, #1
+  1c:	adds r0, #4
+  1e:	bx lr
+"#;
+        let rep_z = analyze_stack_from_disasm(&zero_thumb, zero_disasm, thumb, 4096, "z.elf");
+        assert!(rep_z.ok, "unexpected errors: {:?}", rep_z.errors);
+        assert!(rep_z.reachability.entry_matches_start);
+        assert!(rep_z.reachability.reachable_addrs.contains(&0x10));
+        let req =
+            ["up_core::codec::encode_pair<u8, <up_core::A as core::fmt::Debug>::B>".to_string()];
+        let pol = SubjectReachabilityPolicy::resolve(None, None, &req);
+        assert!(
+            check_subject_reachability(
+                &zero_thumb,
+                &rep_z.reachability,
+                "up-core",
+                "z.elf",
+                "audit.elf",
+                &pol
+            )
+            .is_empty()
+        );
+
+        let zero_arm = make_audit(
+            arm,
+            0x0,
+            &[
+                ("_start", 0x0, 0x0c, Some(8)),
+                (
+                    "up_core::codec::encode_pair<u8, <up_core::A as core::fmt::Debug>::B>",
+                    0x10,
+                    0x20,
+                    Some(8),
+                ),
+            ],
+        );
+        let rep_arm_z = analyze_stack_from_disasm(&zero_arm, zero_disasm, arm, 4096, "z_arm.elf");
+        assert!(rep_arm_z.ok, "unexpected errors: {:?}", rep_arm_z.errors);
+        assert!(rep_arm_z.reachability.entry_matches_start);
+
+        // 2. Non-_start ELF entry (e.g. e_entry pointing directly to a subject fn or Reset)
+        // must fail SUBJECT_ENTRY_MISMATCH in both audit and smoke reachability.
+        let fake_entry = make_audit(
+            thumb,
+            0x11,
+            &[
+                ("not_start", 0x10, 0x0c, Some(8)),
+                ("up_core::hex::real_decode", 0x20, 0x14, Some(8)),
+            ],
+        );
+        let fake_disasm = r#"Disassembly of section .text:
+00000010 <not_start>:
+  10:	bl 0x20 <up_core::hex::real_decode>
+  14:	bx lr
+00000020 <up_core::hex::real_decode>:
+  20:	movs r0, #1
+  22:	adds r0, #2
+  24:	lsls r0, r0, #1
+  26:	adds r0, #3
+  28:	eors r0, r1
+  2a:	lsrs r0, r0, #1
+  2c:	adds r0, #4
+  2e:	bx lr
+"#;
+        let fake_rep = analyze_stack_from_disasm(&fake_entry, fake_disasm, thumb, 4096, "fake.elf");
+        assert!(!fake_rep.reachability.entry_matches_start);
+        let fake_errs = check_subject_reachability(
+            &fake_entry,
+            &fake_rep.reachability,
+            "up-core",
+            "fake.elf",
+            "audit.elf",
+            &SubjectReachabilityPolicy::DEFAULT,
+        );
+        assert_eq!(fake_errs.len(), 1);
+        assert_eq!(fake_errs[0].code, "SUBJECT_ENTRY_MISMATCH");
+
+        let fake_smoke = analyze_call_graph_reachability_from_disasm(
+            &fake_entry,
+            fake_disasm,
+            thumb,
+            "fake.elf",
+        );
+        assert!(!fake_smoke.entry_matches_start);
+        assert!(fake_smoke.reachable_addrs.is_empty());
+
+        // 3. Respect ELF st_size bounds: sized function must not absorb trailing non-NOP
+        // instructions before the next label (caught as UNMAPPED_TEXT_INSN & excluded from insn count),
+        // while inter-function NOP padding outside st_size is cleanly ignored.
+        let sized_audit = make_audit(
+            thumb,
+            0x101,
+            &[
+                ("_start", 0x100, 0x08, Some(8)),
+                ("up_core::tiny", 0x110, 0x04, Some(0)),
+                ("up_core::next_fn", 0x120, 0x04, Some(0)),
+            ],
+        );
+        let padded_ok = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	bl 0x110 <up_core::tiny>
+ 104:	bx lr
+ 108:	nop
+ 10a:	nop
+00000110 <up_core::tiny>:
+ 110:	movs r0, #1
+ 112:	bx lr
+ 114:	nop
+ 116:	nop
+00000120 <up_core::next_fn>:
+ 120:	movs r0, #2
+ 122:	bx lr
+"#;
+        let pad_rep = analyze_stack_from_disasm(&sized_audit, padded_ok, thumb, 4096, "pad.elf");
+        assert!(pad_rep.ok, "unexpected errors: {:?}", pad_rep.errors);
+        assert_eq!(pad_rep.reachability.func_insn_counts.get(&0x110), Some(&2));
+
+        let trailing_unmapped = r#"Disassembly of section .text:
+00000100 <_start>:
+ 100:	bl 0x110 <up_core::tiny>
+ 104:	bx lr
+00000110 <up_core::tiny>:
+ 110:	movs r0, #1
+ 112:	bx lr
+ 114:	adds r0, #9
+ 116:	adds r0, #9
+00000120 <up_core::next_fn>:
+ 120:	movs r0, #2
+ 122:	bx lr
+"#;
+        let bad_span =
+            analyze_stack_from_disasm(&sized_audit, trailing_unmapped, thumb, 4096, "span.elf");
+        assert!(
+            bad_span
+                .errors
+                .iter()
+                .any(|e| e.code == "UNMAPPED_TEXT_INSN")
+        );
+        assert_eq!(bad_span.reachability.func_insn_counts.get(&0x110), Some(&2));
     }
 }

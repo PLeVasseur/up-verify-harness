@@ -873,87 +873,87 @@ else
   printf 'FAIL [poison_spec_rejected]: unexpected error:\n%s\n' "$out" >&2
 fi
 
-# Verify that adding an out-of-defaultTargets `[[lean_exe]] up-spec-oracle` outside
+# Verify that adding an out-of-defaultTargets auxiliary `[[lean_exe]]` outside
 # `UPProtocol.*` passes `up-lean-check spec-audit --project` untouched, while importing
-# that oracle back into `UPProtocol.Spec.*` is still rejected fail-closed.
-ORACLE_PROJ="$WORK/oracle-proj"
-mkdir -p "$ORACLE_PROJ/UPProtocol/Spec/Basics"
-cp "$ULC_DIR/lean-toolchain" "$ORACLE_PROJ/lean-toolchain"
-cat <<'EOF' >"$ORACLE_PROJ/lakefile.toml"
-name = "oracle-proj"
+# that external tool back into `UPProtocol.Spec.*` is still rejected fail-closed.
+AUX_EXE_PROJ="$WORK/aux-exe-proj"
+mkdir -p "$AUX_EXE_PROJ/UPProtocol/Spec/Basics"
+cp "$ULC_DIR/lean-toolchain" "$AUX_EXE_PROJ/lean-toolchain"
+cat <<'EOF' >"$AUX_EXE_PROJ/lakefile.toml"
+name = "aux-exe-proj"
 version = "0.1.0"
 defaultTargets = ["UPProtocol"]
 [[lean_lib]]
 name = "UPProtocol"
 roots = ["UPProtocol.Spec.Basics.Core"]
 [[lean_exe]]
-name = "up-spec-oracle"
-root = "UpSpecOracle"
+name = "aux-exe"
+root = "AuxExe"
 EOF
-cat <<'EOF' >"$ORACLE_PROJ/UPProtocol/Spec/Basics/Core.lean"
+cat <<'EOF' >"$AUX_EXE_PROJ/UPProtocol/Spec/Basics/Core.lean"
 namespace UPProtocol.Spec.Basics.Core
 def evalDouble (n : Nat) : Nat := n + n
 end UPProtocol.Spec.Basics.Core
 EOF
-cat <<'EOF' >"$ORACLE_PROJ/UpSpecOracle.lean"
+cat <<'EOF' >"$AUX_EXE_PROJ/AuxExe.lean"
 import UPProtocol.Spec.Basics.Core
 partial def loopEval (n : Nat) : Nat :=
   if n == 0 then 0 else UPProtocol.Spec.Basics.Core.evalDouble n
 def main : IO Unit :=
   IO.println (toString (loopEval 3))
 EOF
-if ! (cd "$ORACLE_PROJ" && lake --no-cache --wfail build && lake --no-cache --wfail build up-spec-oracle) \
-    >"$ORACLE_PROJ/lake.log" 2>&1; then
-  printf 'FAIL [setup-oracle]: lake build of oracle fixture failed:\n' >&2
-  cat "$ORACLE_PROJ/lake.log" >&2
+if ! (cd "$AUX_EXE_PROJ" && lake --no-cache --wfail build && lake --no-cache --wfail build aux-exe) \
+    >"$AUX_EXE_PROJ/lake.log" 2>&1; then
+  printf 'FAIL [setup-aux-exe]: lake build of external-tool fixture failed:\n' >&2
+  cat "$AUX_EXE_PROJ/lake.log" >&2
   exit 1
 fi
-if out="$("$ULC" spec-audit --project "$ORACLE_PROJ" --json 2>&1)"; then
+if out="$("$ULC" spec-audit --project "$AUX_EXE_PROJ" --json 2>&1)"; then
   PASS=$((PASS + 1))
-  printf 'PASS [spec_audit_with_external_up_spec_oracle]: %s\n' "$out"
+  printf 'PASS [spec_audit_with_external_aux_exe]: %s\n' "$out"
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL [spec_audit_with_external_up_spec_oracle]: unexpected failure:\n%s\n' "$out" >&2
+  printf 'FAIL [spec_audit_with_external_aux_exe]: unexpected failure:\n%s\n' "$out" >&2
 fi
 
-ORACLE_LEAK="$WORK/oracle-leak"
-mkdir -p "$ORACLE_LEAK/UPProtocol/Spec/Basics"
-cp "$ULC_DIR/lean-toolchain" "$ORACLE_LEAK/lean-toolchain"
-cat <<'EOF' >"$ORACLE_LEAK/lakefile.toml"
-name = "oracle-leak"
+AUX_EXE_LEAK="$WORK/aux-exe-leak"
+mkdir -p "$AUX_EXE_LEAK/UPProtocol/Spec/Basics"
+cp "$ULC_DIR/lean-toolchain" "$AUX_EXE_LEAK/lean-toolchain"
+cat <<'EOF' >"$AUX_EXE_LEAK/lakefile.toml"
+name = "aux-exe-leak"
 version = "0.1.0"
 defaultTargets = ["UPProtocol"]
 [[lean_lib]]
-name = "UpSpecOracle"
-roots = ["UpSpecOracle"]
+name = "ExternalTool"
+roots = ["ExternalTool"]
 [[lean_lib]]
 name = "UPProtocol"
 roots = ["UPProtocol.Spec.Basics.Leak"]
 EOF
-cat <<'EOF' >"$ORACLE_LEAK/UpSpecOracle.lean"
-partial def oraclePartial (n : Nat) : Nat := oraclePartial n
+cat <<'EOF' >"$AUX_EXE_LEAK/ExternalTool.lean"
+partial def externalToolPartial (n : Nat) : Nat := externalToolPartial n
 EOF
-cat <<'EOF' >"$ORACLE_LEAK/UPProtocol/Spec/Basics/Leak.lean"
-import UpSpecOracle
+cat <<'EOF' >"$AUX_EXE_LEAK/UPProtocol/Spec/Basics/Leak.lean"
+import ExternalTool
 namespace UPProtocol.Spec.Basics.Leak
-def leaked (n : Nat) : Nat := oraclePartial n
+def leaked (n : Nat) : Nat := externalToolPartial n
 end UPProtocol.Spec.Basics.Leak
 EOF
-if ! (cd "$ORACLE_LEAK" && lake --no-cache --wfail build) >"$ORACLE_LEAK/lake.log" 2>&1; then
-  printf 'FAIL [setup-oracle-leak]: lake build failed:\n' >&2
-  cat "$ORACLE_LEAK/lake.log" >&2
+if ! (cd "$AUX_EXE_LEAK" && lake --no-cache --wfail build) >"$AUX_EXE_LEAK/lake.log" 2>&1; then
+  printf 'FAIL [setup-aux-exe-leak]: lake build failed:\n' >&2
+  cat "$AUX_EXE_LEAK/lake.log" >&2
   exit 1
 fi
-if out="$("$ULC" spec-audit --project "$ORACLE_LEAK" 2>&1)"; then
+if out="$("$ULC" spec-audit --project "$AUX_EXE_LEAK" 2>&1)"; then
   FAIL=$((FAIL + 1))
-  printf 'FAIL [spec_audit_rejects_oracle_back_import]: expected FAIL, got PASS:\n%s\n' "$out" >&2
+  printf 'FAIL [spec_audit_rejects_external_tool_back_import]: expected FAIL, got PASS:\n%s\n' "$out" >&2
 elif grep -Fq -- "TRANSITIVE_FORBIDDEN_OPAQUE" <<<"$out" \
     && grep -Fq -- "SPEC_NONEXECUTABLE_DEP" <<<"$out"; then
   PASS=$((PASS + 1))
-  printf 'PASS [spec_audit_rejects_oracle_back_import]: rejected partial/opaque oracle import into UPProtocol.Spec\n'
+  printf 'PASS [spec_audit_rejects_external_tool_back_import]: rejected partial/opaque external-tool import into UPProtocol.Spec\n'
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL [spec_audit_rejects_oracle_back_import]: unexpected error:\n%s\n' "$out" >&2
+  printf 'FAIL [spec_audit_rejects_external_tool_back_import]: unexpected error:\n%s\n' "$out" >&2
 fi
 
 # Verify minimal Nanoda CLI roots export + real leanexport | nanoda_bin replay.
