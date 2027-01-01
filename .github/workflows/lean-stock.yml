@@ -404,6 +404,14 @@ jobs:
             echo "::error::both frozen base and HEAD must contain lakefile.toml for comparator verification"
             exit 1
           fi
+          if [ -e "${base_proj}/lakefile.lean" ] || [ -L "${base_proj}/lakefile.lean" ]; then
+            echo "::error::competing lakefile.lean present in frozen base ${base_sha} (${PROJ_DIR}/lakefile.lean); comparator verification requires lakefile.toml only"
+            exit 1
+          fi
+          if [ -e "${proj_abs}/lakefile.lean" ] || [ -L "${proj_abs}/lakefile.lean" ]; then
+            echo "::error::competing lakefile.lean present in HEAD (${PROJ_DIR}/lakefile.lean); comparator verification requires lakefile.toml only"
+            exit 1
+          fi
           if [ "$allow_pin_update" -eq 0 ]; then
             if ! cmp -s "${base_proj}/lakefile.toml" "${proj_abs}/lakefile.toml"; then
               echo "::error::lakefile.toml differs from frozen base ${base_sha}; refusing unfrozen comparator build"
@@ -539,7 +547,7 @@ jobs:
                 and (has("external_kernels") | not)
                 and (.theorem_names | type == "array" and length > 0 and all(type == "string" and length > 0))
                 and ((.theorem_names | unique | length) == (.theorem_names | length))
-                and (.permitted_axioms | type == "array" and length > 0 and all(. as $a | allowed_axioms | index($a) != null));
+                and (.permitted_axioms | type == "array" and length > 0 and all(type == "string" and (. as $a | allowed_axioms | index($a) != null)));
               . as $base | $head_cfg[0] as $head |
               ($base | valid_cfg)
               and ($head | valid_cfg)
@@ -575,7 +583,7 @@ jobs:
               and (has("external_kernels") | not)
               and (.theorem_names | type == "array" and length > 0 and all(type == "string" and length > 0))
               and ((.theorem_names | unique | length) == (.theorem_names | length))
-              and (.permitted_axioms | type == "array" and length > 0 and all(. as $a | allowed_axioms | index($a) != null))
+              and (.permitted_axioms | type == "array" and length > 0 and all(type == "string" and (. as $a | allowed_axioms | index($a) != null)))
               and (if $req_chal != "" then .challenge_module == $req_chal else true end)
               and (if $req_sol != "" then .solution_module == $req_sol else true end)
             ' "${proj_abs}/comparator.json" >/dev/null; then
@@ -763,14 +771,35 @@ jobs:
             fi
           fi
 
+          proj_lake_cfg=()
+          base_lake_cfg=()
+          if [ "$RUN_COMPARATOR" = "1" ]; then
+            if [ ! -f "${proj_abs}/lakefile.toml" ] \
+                || [ -e "${proj_abs}/lakefile.lean" ] \
+                || [ -L "${proj_abs}/lakefile.lean" ]; then
+              echo "::error::HEAD must contain lakefile.toml without competing lakefile.lean for comparator verification"
+              exit 1
+            fi
+            proj_lake_cfg=(-f lakefile.toml)
+            if [ -n "$base_proj" ]; then
+              if [ ! -f "${base_proj}/lakefile.toml" ] \
+                  || [ -e "${base_proj}/lakefile.lean" ] \
+                  || [ -L "${base_proj}/lakefile.lean" ]; then
+                echo "::error::frozen base must contain lakefile.toml without competing lakefile.lean for comparator verification"
+                exit 1
+              fi
+              base_lake_cfg=(-f lakefile.toml)
+            fi
+          fi
+
           (
             cd "$proj_abs"
             if [ "$MODE" = "proofs" ] && [ -f lake-manifest.json ] \
                 && jq -e '(.packages // []) | any(((.name // "") | gsub("^«|»$"; "")) == "mathlib")' lake-manifest.json >/dev/null; then
               clean_lake env -u LAKE_NO_CACHE -u LAKE_ARTIFACT_CACHE -u LAKE_RESTORE_ARTIFACTS \
-                lake exe cache get
+                lake "${proj_lake_cfg[@]}" exe cache get
             fi
-            clean_lake lake --no-cache --wfail build
+            clean_lake lake "${proj_lake_cfg[@]}" --no-cache --wfail build
           )
           (
             cd tools/UpLeanCheck
@@ -824,7 +853,7 @@ jobs:
           fi
           args+=(--export-roots "$roots_file" --json)
 
-          if ! (cd "$proj_abs" && clean_lake lake env "$tools_bin" "${args[@]}") >"$json_out"; then
+          if ! (cd "$proj_abs" && clean_lake lake "${proj_lake_cfg[@]}" env "$tools_bin" "${args[@]}") >"$json_out"; then
             cat "$json_out" >&2
             exit 1
           fi
@@ -863,7 +892,7 @@ jobs:
             exit 1
           fi
 
-          proj_lean_path="$(cd "$proj_abs" && clean_lake lake env printenv LEAN_PATH)"
+          proj_lean_path="$(cd "$proj_abs" && clean_lake lake "${proj_lake_cfg[@]}" env printenv LEAN_PATH)"
           if [ -n "$spec_dir" ]; then
             export_lean_path="${spec_dir}/.lake/build/lib/lean:${proj_lean_path}"
           else
@@ -913,7 +942,7 @@ jobs:
                 >"$paranoid_export"
               (
                 cd "$proj_abs"
-                clean_lake lake check --from-export="$paranoid_export" --paranoid
+                clean_lake lake "${proj_lake_cfg[@]}" check --from-export="$paranoid_export" --paranoid
               )
               rm -f "$paranoid_export"
             }
@@ -964,7 +993,7 @@ jobs:
               (has("definition_names") and (.definition_names | type == "array") and (.definition_names | length == 0))
               and (has("external_kernels") | not)
               and (.theorem_names | type == "array" and length > 0)
-              and (.permitted_axioms | type == "array" and length > 0 and all(. as $a | allowed_axioms | index($a) != null))
+              and (.permitted_axioms | type == "array" and length > 0 and all(type == "string" and (. as $a | allowed_axioms | index($a) != null)))
             ' "$effective_cfg" >/dev/null; then
               echo "::error::effective comparator config failed non-waivable invariants (definition_names must be [])"
               exit 1
@@ -992,7 +1021,7 @@ jobs:
               echo "::warning::Exporting comparator challenge module ${cfg_chal} from candidate HEAD for reviewed update (reviewed-spec-pin-commit=${REVIEWED_SPEC_PIN:-none}, reviewed-contract-base-ref=${REVIEWED_CONTRACT_BASE:-none}); definition_names=[] and 3-axiom allowlist strictly enforced"
               (
                 cd "$proj_abs"
-                clean_lake lake --no-cache --wfail build "$cfg_chal"
+                clean_lake lake "${proj_lake_cfg[@]}" --no-cache --wfail build "$cfg_chal"
               )
               LEAN_PATH="$export_lean_path" "$leanexport" "$cfg_chal" -- \
                 "${comparator_builtins[@]}" "${comp_axioms[@]}" "${comp_thms[@]}" \
@@ -1004,9 +1033,9 @@ jobs:
                 if [ "$MODE" = "proofs" ] && [ -f lake-manifest.json ] \
                     && jq -e '(.packages // []) | any(((.name // "") | gsub("^«|»$"; "")) == "mathlib")' lake-manifest.json >/dev/null; then
                   clean_lake env -u LAKE_NO_CACHE -u LAKE_ARTIFACT_CACHE -u LAKE_RESTORE_ARTIFACTS \
-                    lake exe cache get
+                    lake "${base_lake_cfg[@]}" exe cache get
                 fi
-                clean_lake lake --no-cache --wfail build "$cfg_chal"
+                clean_lake lake "${base_lake_cfg[@]}" --no-cache --wfail build "$cfg_chal"
               )
 
               base_spec_dir=""
@@ -1028,7 +1057,7 @@ jobs:
                 fi
               fi
 
-              base_lean_path="$(cd "$base_proj" && clean_lake lake env printenv LEAN_PATH)"
+              base_lean_path="$(cd "$base_proj" && clean_lake lake "${base_lake_cfg[@]}" env printenv LEAN_PATH)"
               if [ -n "$base_spec_dir" ]; then
                 base_export_lean_path="${base_spec_dir}/.lake/build/lib/lean:${base_lean_path}"
               else
@@ -1042,7 +1071,7 @@ jobs:
 
             (
               cd "$proj_abs"
-              clean_lake lake comparator --config "$effective_cfg" \
+              clean_lake lake "${proj_lake_cfg[@]}" comparator --config "$effective_cfg" \
                 --challenge-from-export "$tmp/comparator-challenge.ndjson" \
                 --solution-from-export "$tmp/comparator-solution.ndjson" \
                 --paranoid
