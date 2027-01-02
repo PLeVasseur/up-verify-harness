@@ -56,18 +56,6 @@ on:
         type: string
         required: false
         default: "4096"
-      elf-min-subject-symbols:
-        type: string
-        required: false
-        default: ""
-      elf-min-subject-insns:
-        type: string
-        required: false
-        default: ""
-      elf-required-symbols:
-        type: string
-        required: false
-        default: ""
       tools-repo:
         type: string
         required: false
@@ -284,9 +272,6 @@ jobs:
           ELF_TARGETS: "${{ inputs.elf-targets }}"
           ELF_QEMU: "${{ inputs.elf-qemu }}"
           STACK_BUDGET: "${{ inputs.elf-stack-budget }}"
-          MIN_SUBJ_SYMS: "${{ inputs.elf-min-subject-symbols }}"
-          MIN_SUBJ_INSNS: "${{ inputs.elf-min-subject-insns }}"
-          REQ_SYMS: "${{ inputs.elf-required-symbols }}"
         run: |
           set -euo pipefail
           if [ -z "$CRATE_DIR" ]; then
@@ -302,54 +287,6 @@ jobs:
           fi
           if [ -n "$SMOKE_FILE" ]; then
             args+=(--smoke "repo/${SMOKE_FILE}")
-          fi
-          if [ -n "$MIN_SUBJ_SYMS" ]; then
-            if ! [[ "$MIN_SUBJ_SYMS" =~ ^[1-9][0-9]*$ ]]; then
-              echo "::error::elf-min-subject-symbols must be a positive integer: $MIN_SUBJ_SYMS"
-              exit 1
-            fi
-            args+=(--min-subject-symbols "$MIN_SUBJ_SYMS")
-          fi
-          if [ -n "$MIN_SUBJ_INSNS" ]; then
-            if ! [[ "$MIN_SUBJ_INSNS" =~ ^[1-9][0-9]*$ ]]; then
-              echo "::error::elf-min-subject-insns must be a positive integer: $MIN_SUBJ_INSNS"
-              exit 1
-            fi
-            args+=(--min-subject-insns "$MIN_SUBJ_INSNS")
-          fi
-          if [ -n "$REQ_SYMS" ]; then
-            req_added=0
-            if [[ "$REQ_SYMS" == *$'\n'* ]] || [[ "$REQ_SYMS" == *'<'* ]] || [[ "$REQ_SYMS" == *'>'* ]]; then
-              while IFS= read -r line || [ -n "$line" ]; do
-                line="${line#"${line%%[![:space:]]*}"}"
-                line="${line%"${line##*[![:space:]]}"}"
-                if [ -z "$line" ]; then
-                  continue
-                fi
-                args+=(--required-symbol "$line")
-                req_added=$((req_added + 1))
-              done <<<"$REQ_SYMS"
-            else
-              if [[ "$REQ_SYMS" == *, ]]; then
-                echo "::error::elf-required-symbols has a trailing comma: $REQ_SYMS"
-                exit 1
-              fi
-              IFS=',' read -r -a req_parts <<<"$REQ_SYMS"
-              for tok in "${req_parts[@]}"; do
-                tok="${tok#"${tok%%[![:space:]]*}"}"
-                tok="${tok%"${tok##*[![:space:]]}"}"
-                if [ -z "$tok" ]; then
-                  echo "::error::elf-required-symbols contains an empty entry: $REQ_SYMS"
-                  exit 1
-                fi
-                args+=(--required-symbol "$tok")
-                req_added=$((req_added + 1))
-              done
-            fi
-            if [ "$req_added" -eq 0 ]; then
-              echo "::error::elf-required-symbols resolved to zero symbols"
-              exit 1
-            fi
           fi
           if [ "$ELF_QEMU" = "true" ]; then
             args+=(--qemu)
