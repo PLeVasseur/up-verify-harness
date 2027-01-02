@@ -1306,7 +1306,7 @@ else
 }
 EOF
   mapfile -t clean_roots <"$ROOTS_FILE"
-  if LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
+  if LEAN_ABORT_ON_PANIC=1 LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
       "$LEANEXPORT" CaseClean.Proof -- "${clean_roots[@]}" >"$WORK/clean.ndjson" 2>"$WORK/exp.err" && \
      "$NANODA_BIN" "$WORK/nanoda.json" <"$WORK/clean.ndjson" >"$WORK/nan.out" 2>"$WORK/nan.err"; then
     PASS=$((PASS + 1))
@@ -1325,7 +1325,7 @@ EOF
     printf 'FAIL [lake_check_paranoid_from_export]: lake check --from-export --paranoid failed:\n%s\n%s\n' \
       "$(cat "$WORK/paranoid.out")" "$(cat "$WORK/paranoid.err")" >&2
   fi
-  if LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
+  if LEAN_ABORT_ON_PANIC=1 LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
       "$LEANEXPORT" CaseSorry.Proof -- double_sorry >"$WORK/sorry.ndjson" 2>"$WORK/exp_sorry.err" && \
      ! "$NANODA_BIN" "$WORK/nanoda.json" <"$WORK/sorry.ndjson" >"$WORK/nan_sorry.out" 2>"$WORK/nan_sorry.err"; then
     PASS=$((PASS + 1))
@@ -1333,6 +1333,52 @@ EOF
   else
     FAIL=$((FAIL + 1))
     printf 'FAIL [nanoda_replay_sorry_rejected]: nanoda_bin failed to reject sorryAx\n' >&2
+  fi
+  # Verify LEAN_ABORT_ON_PANIC=1 makes leanexport fail non-zero on missing root names
+  # (rather than exiting 0 with a silently dropped declaration) while restored valid roots pass.
+  missing_rc=0
+  if (
+    ulimit -c 0
+    rc=0
+    LEAN_ABORT_ON_PANIC=1 LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
+      "$LEANEXPORT" CaseClean.Proof -- nonexistent_missing_root \
+      >"$WORK/missing.ndjson" 2>"$WORK/exp_missing.err" || rc=$?
+    exit "$rc"
+  ) 2>/dev/null; then
+    missing_rc=0
+  else
+    missing_rc=$?
+  fi
+  mixed_rc=0
+  if (
+    ulimit -c 0
+    rc=0
+    LEAN_ABORT_ON_PANIC=1 LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
+      "$LEANEXPORT" CaseClean.Proof -- "${clean_roots[@]}" nonexistent_missing_root \
+      >"$WORK/missing_mixed.ndjson" 2>"$WORK/exp_missing_mixed.err" || rc=$?
+    exit "$rc"
+  ) 2>/dev/null; then
+    mixed_rc=0
+  else
+    mixed_rc=$?
+  fi
+  if [ "$missing_rc" -ne 0 ] && [ "$mixed_rc" -ne 0 ] && \
+     grep -Fq -- "not found in environment" "$WORK/exp_missing.err" && \
+     grep -Fq -- "not found in environment" "$WORK/exp_missing_mixed.err" && \
+     LEAN_ABORT_ON_PANIC=1 LEAN_PATH="$OLEAN_DIR:$LEAN_SYSROOT/lib/lean" \
+       "$LEANEXPORT" CaseClean.Proof -- "${clean_roots[@]}" >"$WORK/restored.ndjson" 2>"$WORK/exp_restored.err" && \
+     "$NANODA_BIN" "$WORK/nanoda.json" <"$WORK/restored.ndjson" >"$WORK/nan_restored.out" 2>"$WORK/nan_restored.err"; then
+    PASS=$((PASS + 1))
+    printf 'PASS [leanexport_missing_root_abort]: LEAN_ABORT_ON_PANIC=1 rejected missing roots (solo_rc=%d mixed_rc=%d) and accepted restored valid roots\n' \
+      "$missing_rc" "$mixed_rc"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [leanexport_missing_root_abort]: solo_rc=%d mixed_rc=%d\nmissing_err:\n%s\nmixed_err:\n%s\nrestored_err:\n%s\n%s\n' \
+      "$missing_rc" "$mixed_rc" \
+      "$(cat "$WORK/exp_missing.err" 2>/dev/null || true)" \
+      "$(cat "$WORK/exp_missing_mixed.err" 2>/dev/null || true)" \
+      "$(cat "$WORK/exp_restored.err" 2>/dev/null || true)" \
+      "$(cat "$WORK/nan_restored.err" 2>/dev/null || true)" >&2
   fi
 fi
 
